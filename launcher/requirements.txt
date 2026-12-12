@@ -1,0 +1,4 @@
+# Driftline asset-pack unpacking: zstandard decompresses the cached
+# content bundle, cryptography verifies its signatures.
+zstandard>=0.22,<0.26
+cryptography>=41

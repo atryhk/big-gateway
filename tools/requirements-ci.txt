@@ -1,0 +1,26 @@
+# CI-only Python dependencies, used by .github/workflows/main.yml and
+# .github/workflows/launcher.yml. One file, so a new check script does not
+# have to scatter another `pip install` into a workflow step and a later
+# reader does not have to grep every job to find out what a step needs.
+#
+# This is NOT the launcher's runtime dependency file: that is
+# launcher/requirements.txt (zstandard + cryptography, what a deployment
+# imports at boot). Nothing here is imported by the launcher.
+#
+# Where each package is used:
+#   zstandard    seal_module.py selftest, check_memfd.py, check_tunnel_default.py,
+#                the memfd-boot step, sealing in the so/release jobs
+#   pillow       check_assets.py (icon decoding)
+#   brotli       check_assets.py (font stream), check_woff2.py via fontTools
+#   fonttools    check_woff2.py (real WOFF2 decoder)
+#   cryptography seal_module.py / publish path in the so/release jobs
+#                (module-master.c7, default.c7)
+#   pyyaml       check_workflow_paths.py (workflow path-filter replay)
+#
+# Install: python3 -m pip install --quiet -r tools/requirements-ci.txt
+zstandard
+pillow
+brotli
+fonttools
+cryptography
+pyyaml

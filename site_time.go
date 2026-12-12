@@ -1,0 +1,537 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+// ---------------------------------------------------------------------------
+// Driftline live state: uptime, lobby sessions and the score store
+//
+// The cover is a small realtime shooter game server. Its observable
+// state has
+// to behave like one: uptime grows from boot, the lobby count follows
+// game sessions still inside their TTL plus joined presence sockets, and
+// submitted scores persist across restarts in the deployment's state
+// directory as driftline.json. A fresh deployment has an empty leaderboard:
+// no seeded scores, because invented pilots would be checkable against the
+// file on disk.
+// ---------------------------------------------------------------------------
+
+const (
+	driftlineCapacity    = 32
+	driftlineSessionTTL  = 45 * time.Second
+	driftlineScoreKeep   = 100
+	driftlineScoreRate   = 6
+	driftlineScoreWindow = time.Minute
+	driftlineStateFile   = "driftline.json"
+	// driftlineSessionCookie names one lobby browser. The game page issues
+	// it, status polls and score submissions present it back, and the
+	// lobby count keys on it -- so two browsers behind one address are
+	// two pilots, and one browser polling is still one.
+	driftlineSessionCookie = "driftline_session"
+	// driftlineSessionTable bounds the session table itself. The room
+	// cap is 32; the table holds a few rooms' worth of recently seen
+	// sessions so expiry, not eviction, is the normal way out.
+	driftlineSessionTable = 4 * driftlineCapacity
+)
+
+// scoreEntry is one leaderboard row, in the JSON shape every form of the
+// game serves and stores: {"name": ..., "score": ..., "at": ...}.
+type scoreEntry struct {
+	Name  string `json:"name"`
+	Score int    `json:"score"`
+	At    int64  `json:"at"`
+}
+
+// driftlineState is the mutable cover state. It is created lazily so a
+// runtimeState that never ran the full boot (unit tests, a failed start)
+// still answers the cover routes with a coherent, empty game.
+type driftlineState struct {
+	mu         sync.Mutex
+	started    time.Time
+	scores     []scoreEntry
+	loadedPath string
+	// loadedDir is the directory loadedPath was built from, so
+	// ensureLoaded's steady state is a string compare under the
+	// lock instead of a filepath.Join allocation on every
+	// driftState call -- several per cover request.
+	loadedDir string
+	sessions  map[string]time.Time
+	scoreHits map[string][]time.Time
+	// joinedSockets counts presence sockets that completed the /ws
+	// upgrade and are still spliced. It feeds playersOnline; see its
+	// definition there.
+	joinedSockets int
+}
+
+// driftState returns the cover state, creating it on first use and loading
+// the persisted scores once the state directory is known.
+func (s *runtimeState) driftState() *driftlineState {
+	s.driftMu.Lock()
+	if s.drift == nil {
+		s.drift = &driftlineState{
+			started:   time.Now(),
+			sessions:  make(map[string]time.Time),
+			scoreHits: make(map[string][]time.Time),
+		}
+	}
+	st := s.drift
+	s.driftMu.Unlock()
+	st.ensureLoaded(s.runtimeDir)
+	return st
+}
+
+// initDriftline marks the real boot: uptime counts from here and the score
+// store is loaded before the first request can arrive.
+func (s *runtimeState) initDriftline() {
+	st := s.driftState()
+	st.mu.Lock()
+	st.started = time.Now()
+	st.mu.Unlock()
+}
+
+// ensureLoaded reads driftline.json from the state directory, once per
+// directory. Scores already held in memory are merged in rather than
+// dropped, so a state directory that only becomes known after the first
+// submission cannot erase it. A missing or unreadable file is an empty
+// leaderboard, not an error: the game must still serve.
+func (st *driftlineState) ensureLoaded(dir string) {
+	if dir == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.loadedDir == dir {
+		return
+	}
+	path := filepath.Join(dir, driftlineStateFile)
+	st.loadedPath = path
+	st.loadedDir = dir
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var stored struct {
+		Scores []scoreEntry `json:"scores"`
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return
+	}
+	for _, e := range stored.Scores {
+		e.Name = sanitizeScoreName(e.Name)
+		e.Score = clampScore(e.Score)
+		st.scores = append(st.scores, e)
+	}
+	st.sortScoresLocked()
+}
+
+// sortScoresLocked orders the board best-first and trims it to the kept
+// size. Caller holds st.mu.
+func (st *driftlineState) sortScoresLocked() {
+	sort.SliceStable(st.scores, func(i, j int) bool {
+		if st.scores[i].Score != st.scores[j].Score {
+			return st.scores[i].Score > st.scores[j].Score
+		}
+		return st.scores[i].At < st.scores[j].At
+	})
+	if len(st.scores) > driftlineScoreKeep {
+		st.scores = st.scores[:driftlineScoreKeep]
+	}
+}
+
+// scoresSnapshot returns up to limit rows, best first.
+func (st *driftlineState) scoresSnapshot(limit int) []scoreEntry {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := len(st.scores)
+	if limit >= 0 && n > limit {
+		n = limit
+	}
+	out := make([]scoreEntry, n)
+	copy(out, st.scores[:n])
+	return out
+}
+
+func (st *driftlineState) scoreCount() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.scores)
+}
+
+// addScore records one score and persists the board, reporting whether
+// the board reached disk. Persistence is best-effort: a read-only state
+// directory still gets a working game for the life of the process, just
+// not across a restart -- but the caller logs the failure, so the two
+// cases never look the same on the console. An empty dir is in-memory
+// operation by design (unit tests, a state directory not yet known),
+// not a write failure.
+func (st *driftlineState) addScore(dir, name string, score int) (scoreEntry, bool) {
+	entry := scoreEntry{Name: name, Score: score, At: time.Now().Unix()}
+	st.mu.Lock()
+	st.scores = append(st.scores, entry)
+	st.sortScoresLocked()
+	persisted := st.persistLocked(dir)
+	st.mu.Unlock()
+	return entry, persisted
+}
+
+// persistLocked writes the board atomically: a sibling temp file renamed
+// over driftline.json, so a crash mid-write leaves the previous board.
+// It reports whether the board is on disk afterwards; an empty dir
+// counts as persisted (in-memory operation, see addScore). Caller holds
+// st.mu.
+func (st *driftlineState) persistLocked(dir string) bool {
+	if dir == "" {
+		return true
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return false
+	}
+	raw, err := json.Marshal(struct {
+		Scores []scoreEntry `json:"scores"`
+	}{Scores: st.scores})
+	if err != nil {
+		return false
+	}
+	path := filepath.Join(dir, driftlineStateFile)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0600); err != nil {
+		return false
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	st.loadedPath = path
+	st.loadedDir = dir
+	return true
+}
+
+// touchSession records lobby presence for one session key. The key is
+// the driftline_session cookie when the browser presents one and the
+// client address otherwise (see sessionKey in core.go). Only loading
+// the game page creates a session; status polls and score submissions are
+// refresh-only on both their cookie and address keys, so a lone API
+// probe -- cookie or not -- never invents a pilot.
+func (st *driftlineState) touchSession(key string, create bool) {
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.sessions[key]; !ok {
+		if !create {
+			return
+		}
+		st.admitSessionLocked(now)
+	}
+	st.sessions[key] = now
+}
+
+// forgetSession drops one presence entry outright. The game page uses
+// it to retire the address-keyed entry once the browser presents the
+// cookie its first load was issued, so the handover never counts one
+// browser as two pilots.
+func (st *driftlineState) forgetSession(key string) {
+	if key == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.sessions, key)
+	st.mu.Unlock()
+}
+
+// admitSessionLocked bounds the session table before a new key is
+// admitted: expired entries go first, then the oldest, so a client
+// rotating cookies (or addresses) cannot grow the map without
+// limit inside one TTL. Caller holds st.mu.
+func (st *driftlineState) admitSessionLocked(now time.Time) {
+	if len(st.sessions) >= driftlineSessionTable {
+		for k, seen := range st.sessions {
+			if now.Sub(seen) > driftlineSessionTTL {
+				delete(st.sessions, k)
+			}
+		}
+	}
+	for len(st.sessions) >= driftlineSessionTable {
+		oldestKey, oldest := "", now
+		for k, seen := range st.sessions {
+			if seen.Before(oldest) {
+				oldestKey, oldest = k, seen
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(st.sessions, oldestKey)
+	}
+}
+
+// socketJoined records one presence socket that completed the /ws
+// upgrade; socketLeft records its end. The pair is balanced by the
+// relay splice, which calls socketLeft exactly once per socketJoined.
+func (st *driftlineState) socketJoined() {
+	st.mu.Lock()
+	st.joinedSockets++
+	st.mu.Unlock()
+}
+
+func (st *driftlineState) socketLeft() {
+	st.mu.Lock()
+	if st.joinedSockets > 0 {
+		st.joinedSockets--
+	}
+	st.mu.Unlock()
+}
+
+// playersOnline is the lobby count every form of the game reports,
+// capped at the room capacity the status document advertises: game
+// sessions seen inside the TTL (keyed by distinct session cookie, else
+// by client; API polls and score submissions only refresh a session
+// the game page created) plus joined presence sockets still held. Held
+// frontend connections as such do not count: parallel connections from
+// one browser are one pilot, however many sockets they hold open.
+func (st *driftlineState) playersOnline() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.playersOnlineLocked(time.Now())
+}
+
+// playersOnlineLocked is playersOnline with st.mu held.
+func (st *driftlineState) playersOnlineLocked(now time.Time) int {
+	n := 0
+	for k, seen := range st.sessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.sessions, k)
+			continue
+		}
+		n++
+	}
+	n += st.joinedSockets
+	if n > driftlineCapacity {
+		n = driftlineCapacity
+	}
+	return n
+}
+
+// validSessionID reports whether id has the shape this server issues:
+// 16 random bytes, lowercase hex. Anything else presented as the
+// session cookie is ignored (and replaced on the game page), so a cookie
+// value can never become an unbounded or markup-bearing session key.
+func validSessionID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// newSessionID mints one session cookie value, or "" when the system
+// random source fails -- the caller then keys the session by client
+// address and sets no cookie, which is the pre-cookie behaviour.
+func newSessionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// sessionCookieFromRequest reads a valid driftline_session value from
+// the Cookie header, or "" when there is none. Pairs are
+// semicolon-separated; a duplicate Cookie header was joined with ", "
+// by the parser, so a leading comma on a pair is tolerated. Only the
+// strict issued shape is accepted (see validSessionID).
+func sessionCookieFromRequest(req *requestHead) string {
+	if req == nil {
+		return ""
+	}
+	// Pairs are scanned in place: Split allocated a slice per status
+	// poll and game-page load for substrings of a header already held.
+	cookie := req.headers["cookie"]
+	for cookie != "" {
+		var pair string
+		if idx := strings.IndexByte(cookie, ';'); idx >= 0 {
+			pair, cookie = cookie[:idx], cookie[idx+1:]
+		} else {
+			pair, cookie = cookie, ""
+		}
+		name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(strings.TrimPrefix(name, ",")) != driftlineSessionCookie {
+			continue
+		}
+		if value = strings.TrimSpace(value); validSessionID(value) {
+			return value
+		}
+	}
+	return ""
+}
+
+// sessionSetCookie is the Set-Cookie value issuing id: a session cookie
+// for the whole site, not readable from script (the client never needs
+// it -- the browser presents it on the status poll by itself).
+func sessionSetCookie(id string) string {
+	return driftlineSessionCookie + "=" + id + "; Path=/; HttpOnly; SameSite=Lax"
+}
+
+// driftlineRoom is one lobby room in the status document.
+type driftlineRoom struct {
+	Name     string `json:"name"`
+	Players  int    `json:"players"`
+	Capacity int    `json:"capacity"`
+}
+
+// driftlineStatus is the /api/status document, field order included: every
+// form of the game emits the same shape.
+type driftlineStatus struct {
+	Game          string          `json:"game"`
+	Version       string          `json:"version"`
+	UptimeS       int64           `json:"uptime_s"`
+	PlayersOnline int             `json:"players_online"`
+	Capacity      int             `json:"capacity"`
+	Rooms         []driftlineRoom `json:"rooms"`
+	AssetPack     string          `json:"asset_pack"`
+}
+
+// statusValues is the live part of the status document -- lobby
+// count and uptime -- read under one lock hold. status() built the
+// whole struct (rooms slice included) and the JSON encoder then
+// reflected over it, per poll; the append builders below spell the
+// same document from these two numbers.
+func (s *runtimeState) statusValues() (players int, uptime int64) {
+	st := s.driftState()
+	now := time.Now()
+	st.mu.Lock()
+	players = st.playersOnlineLocked(now)
+	uptime = int64(now.Sub(st.started).Seconds())
+	st.mu.Unlock()
+	if uptime < 0 {
+		uptime = 0
+	}
+	return players, uptime
+}
+
+// appendStatusFields appends the status document's fields (no
+// braces), in driftlineStatus's field order.
+func appendStatusFields(b []byte, players int, uptime int64) []byte {
+	b = append(b, `"game":"driftline","version":"1.0","uptime_s":`...)
+	b = strconv.AppendInt(b, uptime, 10)
+	b = append(b, `,"players_online":`...)
+	b = strconv.AppendInt(b, int64(players), 10)
+	b = append(b, `,"capacity":`...)
+	b = strconv.AppendInt(b, driftlineCapacity, 10)
+	b = append(b, `,"rooms":[{"name":"arena-1","players":`...)
+	b = strconv.AppendInt(b, int64(players), 10)
+	b = append(b, `,"capacity":`...)
+	b = strconv.AppendInt(b, driftlineCapacity, 10)
+	return append(b, `}],"asset_pack":"driftline-assets-1.0"`...)
+}
+
+func appendStatusJSON(b []byte, players int, uptime int64) []byte {
+	b = append(b, '{')
+	b = appendStatusFields(b, players, uptime)
+	return append(b, '}')
+}
+
+func appendRoomsJSON(b []byte, players int) []byte {
+	b = append(b, `{"rooms":[{"name":"arena-1","players":`...)
+	b = strconv.AppendInt(b, int64(players), 10)
+	b = append(b, `,"capacity":`...)
+	b = strconv.AppendInt(b, driftlineCapacity, 10)
+	return append(b, `}]}`...)
+}
+
+// appendScoresJSON appends the /api/leaderboard document straight
+// from the board under the lock: the snapshot copy it replaces
+// allocated the whole 20-row slice (864 B with the encoder,
+// measured) to spell rows the lock already guards. An empty board
+// is [], never null, as the snapshot's non-nil slice spelled it.
+func (st *driftlineState) appendScoresJSON(b []byte, limit int) []byte {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	n := len(st.scores)
+	if limit >= 0 && n > limit {
+		n = limit
+	}
+	b = append(b, `{"scores":[`...)
+	for i := 0; i < n; i++ {
+		e := st.scores[i]
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, `{"name":`...)
+		b = appendJSONString(b, e.Name)
+		b = append(b, `,"score":`...)
+		b = strconv.AppendInt(b, int64(e.Score), 10)
+		b = append(b, `,"at":`...)
+		b = strconv.AppendInt(b, e.At, 10)
+		b = append(b, '}')
+	}
+	return append(b, `]}`...)
+}
+
+// status builds the current status document from live state.
+func (s *runtimeState) status() driftlineStatus {
+	players, uptime := s.statusValues()
+	return driftlineStatus{
+		Game:          "driftline",
+		Version:       "1.0",
+		UptimeS:       uptime,
+		PlayersOnline: players,
+		Capacity:      driftlineCapacity,
+		Rooms: []driftlineRoom{
+			{Name: "arena-1", Players: players, Capacity: driftlineCapacity},
+		},
+		AssetPack: "driftline-assets-1.0",
+	}
+}
+
+// sanitizeScoreName strips control characters (newlines included), trims
+// surrounding space and caps the name at 24 runes. An empty result is the
+// default pilot name.
+func sanitizeScoreName(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	cleaned = strings.TrimSpace(cleaned)
+	if runes := []rune(cleaned); len(runes) > 24 {
+		cleaned = strings.TrimSpace(string(runes[:24]))
+	}
+	if cleaned == "" {
+		return "pilot"
+	}
+	return cleaned
+}
+
+// clampScore bounds a score to the range the game can produce.
+func clampScore(score int) int {
+	if score < 0 {
+		return 0
+	}
+	if score > 1000000 {
+		return 1000000
+	}
+	return score
+}

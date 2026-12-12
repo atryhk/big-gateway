@@ -1,0 +1,512 @@
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// ---------------------------------------------------------------------------
+// Sealed state files
+//
+// The runtime keeps seven files on the writable layer. Before this, only the
+// config was sealed; the rest were plaintext:
+//
+//	.c1  TLS certificate        PEM, harmless on its own
+//	.c2  TLS private key        PEM -- the key for every TLS session
+//	.c3  engine cache           the sing-box cache database (cache.db)
+//	.c4  instance UUID          the identity every node and every client uses
+//	.c5  reality state          the reality keypair plus the short id and
+//	                            spider path from every subscription (state.dat)
+//	.c7  config                 already sealed
+//
+// A directory listing said nothing (the names are neutral), but `cat .c5`
+// printed a working reality private key, and `cat .c4` printed the UUID that
+// every node in the subscription authenticates with. On a panel whose file
+// manager is one click away, that is the whole deployment in two commands.
+//
+// The seal below is the same construction the config already used: AES-256-GCM
+// under a key derived from a fixed label. Newly written files are the raw
+// nonce|ciphertext blob with no marker at all: the old form announced itself
+// ("enc:v2:" + base64), which told anyone listing the directory exactly which
+// files were sealed and how. A raw blob is just opaque data, like the engine
+// cache beside it. The old prefixed form is still read (and rewritten in the
+// new form on first read), so an existing deployment keeps its identity
+// across the upgrade; only the bytes on disk change shape.
+//
+// It is not a secret store. Anything running in this container can derive the
+// same key, so it raises the cost of `cat`, of an image layer, and of a support
+// bundle -- it does not stop code execution inside the container. That is the
+// same boundary the config seal already had, stated there and stated here.
+// ---------------------------------------------------------------------------
+
+const (
+	// legacyStateSealPrefix is the marker older builds wrote in front of a
+	// base64 blob. It is read-only now: sealState never writes it, but
+	// unsealState still accepts it so state written before this change
+	// loads unchanged (and readStateFile then rewrites it markerless).
+	legacyStateSealPrefix = "enc:v2:"
+	stateSealLabel        = "runtime-state-seal-v1"
+)
+
+// stateSealKey derives the key for the state files.
+//
+// A separate label from the config seal, so a file sealed as config cannot be
+// swapped in for a state file (the GCM tag would reject it anyway, but a
+// distinct key means the two cannot even be confused).
+//
+// ---------------------------------------------------------------------------
+// PROTOTYPE: fetched seal key (harden round 1, 2026-12-10).
+// NOT the default, and not a deployment-contract change: unless the launcher
+// supplies STATE_SEAL_KEY, everything below behaves exactly as before and
+// this key is the one in use. Do not "finish" this by flipping the default;
+// that needs Han's decision, because it changes what a deployment can read.
+//
+// Why it exists: this constant is public -- it is in the repository, and
+// anyone who reads the launcher or the core can derive it and unseal .c5 in
+// ~40 lines (red round 1, R6; the accepted cost of M5). A key fetched at
+// boot from Han's own server and held only in memory closes the cheap path
+// for one attacker: someone who copies the state files off disk after the
+// launcher has retired (no URL on disk any more, no key on disk at all).
+//
+// What it does NOT do (do not oversell it):
+//   - It does not stop a live host. The key must be in memory to be used,
+//     the fetch URL sits in the launcher file for the seconds before retire,
+//     and a host who reads either can fetch the key themselves. A memory
+//     dump still wins; this only raises the bar from `cat` to live memory
+//     forensics, same as everything else in this round.
+//   - It does not cover default.c7 / MODULE_KEY. That file is sealed by CI
+//     under the config label, which the build must be able to produce
+//     without Han's per-deployment key. Only files the deployment itself
+//     writes (.c1-.c5, the subscription file) use this key. The config
+//     file is now written markerless like the state files (CI, core
+//     sealEnv and tools/seal_settings.py flipped together; every reader
+//     in this tree dual-reads the legacy enc:v1: form). The accepted
+//     cost: a pre-dual-read launcher/core paired with a new pack reads
+//     the raw blob as plaintext and loses the codec key, so that
+//     combination is no longer supported.
+//   - It does not survive a failed fetch. If the key server is unreachable
+//     on a boot where a fetched-key .c5 already exists, the core falls back
+//     to the constant key, cannot read the file, and mints a fresh identity
+//     (new REALITY keypair, new subscription path). That is the price of
+//     the scheme: fail-open to the old key would silently hand the identity
+//     back to the constant, fail-closed (refuse to start) would take the
+//     service down on every network blip. The fallback below is the
+//     migration path, not a silent downgrade: an old constant-sealed file
+//     still reads, and readStateFile re-seals it under the fetched key.
+//
+// ---------------------------------------------------------------------------
+func stateSealKey() []byte {
+	sum := sha256.Sum256([]byte(stateSealLabel))
+	return sum[:]
+}
+
+// stateSealKeyEnv is the environment name the launcher uses to hand a
+// fetched key to the core. It must be set before dlopen: the Go runtime
+// copies the environment when the core loads, and the launcher fetches the
+// key before loading the core. The value is 64 lowercase hex chars (32
+// bytes). Anything else is ignored and the constant key is used.
+const stateSealKeyEnv = "STATE_SEAL_KEY"
+
+// fetchedSealKey returns the launcher-supplied key, if it is well-formed.
+func fetchedSealKey() ([]byte, bool) {
+	raw := strings.TrimSpace(os.Getenv(stateSealKeyEnv))
+	if len(raw) != 64 {
+		return nil, false
+	}
+	key, err := hex.DecodeString(raw)
+	if err != nil || len(key) != 32 {
+		return nil, false
+	}
+	return key, true
+}
+
+// sealKeys returns the keys sealState writes with, best first: the fetched
+// key when one was supplied, otherwise the public constant.
+func sealKeys() [][]byte {
+	if key, ok := fetchedSealKey(); ok {
+		return [][]byte{key}
+	}
+	return [][]byte{stateSealKey()}
+}
+
+// unsealKeys returns the keys unsealState tries, best first: the fetched key
+// when one was supplied, then the public constant (so a file sealed before
+// the key was fetched still reads, and readStateFile upgrades it).
+func unsealKeys() [][]byte {
+	if key, ok := fetchedSealKey(); ok {
+		return [][]byte{key, stateSealKey()}
+	}
+	return [][]byte{stateSealKey()}
+}
+
+// sealState encrypts raw and returns the raw nonce|ciphertext blob: no
+// prefix, no base64, nothing that says what the bytes are. The GCM tag is
+// the only authenticator, exactly as it was under the old prefixed form --
+// the prefix never authenticated anything, it only labelled the file.
+// The key is the fetched key when the launcher supplied one, else the
+// public constant (prototype: see stateSealKey).
+func sealState(raw []byte) ([]byte, error) {
+	block, err := aes.NewCipher(sealKeys()[0])
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(nonce, nonce, raw, nil), nil
+}
+
+// unsealState decrypts a sealed blob. ok is false when the input is not sealed
+// or the tag does not verify, which is how a plaintext file is recognised.
+// It tries the fetched key first and the public constant second, so files
+// sealed before a key was fetched still open (prototype: see stateSealKey).
+func unsealState(raw []byte) ([]byte, bool) {
+	plain, _, _, ok := unsealStateDetailed(raw)
+	return plain, ok
+}
+
+// unsealStateDetailed is unsealState plus how the blob was stored: legacy is
+// true for the old "enc:v2:" + base64 form, and keyIndex is which of
+// unsealKeys() opened it (0 is the best key; >0 means a fallback key did).
+// readStateFile uses both to decide whether the file on disk should be
+// rewritten in the current form under the current key.
+//
+// Two storage forms are accepted, and they cannot be confused: the legacy
+// form is ASCII text starting with the prefix, the current form is the raw
+// blob the legacy form base64-wrapped. A current-form blob is tried as-is;
+// its first bytes are a random nonce, so it does not start with the prefix
+// except with negligible probability -- and even then the legacy branch
+// fails its base64/tag check and the raw branch below still gets its turn,
+// because a legacy-prefixed input that does not open is retried raw before
+// giving up. (The reverse confusion -- a legacy file opening as raw --
+// cannot happen: its bytes are the ASCII prefix and base64 alphabet, and
+// the tag check over them fails.)
+func unsealStateDetailed(raw []byte) (plain []byte, legacy bool, keyIndex int, ok bool) {
+	if text := strings.TrimSpace(string(raw)); strings.HasPrefix(text, legacyStateSealPrefix) {
+		if blob, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, legacyStateSealPrefix)); err == nil {
+			for i, key := range unsealKeys() {
+				if plain, ok := unsealStateWithKey(blob, key); ok {
+					return plain, true, i, true
+				}
+			}
+		}
+		// Fall through to the raw attempt: see the comment above.
+	}
+	// Current form: the file is the blob. A trailing newline is tolerated
+	// (an operator who copied the file through a text editor), but only
+	// when stripping it is what makes the tag verify -- the unstripped
+	// bytes are tried first, so a blob that legitimately ends in 0x0a is
+	// never truncated into a different value.
+	for _, candidate := range trailingNewlineCandidates(raw) {
+		if len(candidate) == 0 {
+			continue
+		}
+		for i, key := range unsealKeys() {
+			if plain, ok := unsealStateWithKey(candidate, key); ok {
+				return plain, false, i, true
+			}
+		}
+	}
+	return nil, false, 0, false
+}
+
+// trailingNewlineCandidates returns raw plus the forms with one
+// trailing "\n" and one trailing "\r\n" removed. Both stripped forms
+// are needed: a blob whose last ciphertext byte happens to be '\r'
+// followed by an editor-added "\n" must lose only the "\n", while a
+// CRLF copy must lose both. The tag check decides which is right.
+func trailingNewlineCandidates(raw []byte) [][]byte {
+	candidates := [][]byte{raw}
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		return candidates
+	}
+	trimmed := raw[:len(raw)-1]
+	candidates = append(candidates, trimmed)
+	if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\r' {
+		candidates = append(candidates, trimmed[:len(trimmed)-1])
+	}
+	return candidates
+}
+
+// looksLikePlaintextState reports whether raw could be a plaintext state
+// file from a build that predates sealing. Every such format is text: a PEM
+// block (.c1/.c2), a UUID line (.c4), or "# state v1" plus a base64 line
+// (.c5). The engine cache (.c3) is binary but never passes through here --
+// the engine opens it directly and it is not sealed.
+//
+// This is the damaged-vs-plaintext discriminator now that sealed files carry
+// no marker. A sealed blob that fails its tag check is random-looking
+// binary; calling it plaintext would "wash" the damage into a fresh seal
+// (and, for .c4, publish the garbage as the identity). Non-text bytes are
+// therefore treated as damaged sealed data, never as plaintext. The only
+// overlap is a damaged blob that happens to be all printable ASCII, which
+// for a >=28-byte blob is a ~1e-12 coincidence on top of the damage itself;
+// a valid blob is recognised by its tag before this is ever consulted.
+func looksLikePlaintextState(raw []byte) bool {
+	for _, b := range raw {
+		if b == '\n' || b == '\r' || b == '\t' {
+			continue
+		}
+		if b < 0x20 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// unsealStateWithKey is the single-key attempt behind unsealState, exposed
+// so tests can prove a fetched-key blob does not open under the constant.
+func unsealStateWithKey(blob, key []byte) ([]byte, bool) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, false
+	}
+	if len(blob) < gcm.NonceSize() {
+		return nil, false
+	}
+	plain, err := gcm.Open(nil, blob[:gcm.NonceSize()], blob[gcm.NonceSize():], nil)
+	if err != nil {
+		return nil, false
+	}
+	return plain, true
+}
+
+// ---------------------------------------------------------------------------
+// Store merge (dual-read switch).
+//
+// The numbered fragments (.c1/.c2/.c4/.c5) merge into one ordinary
+// file, driftline-store.db, beside them in the state directory: a
+// small JSON container whose entries are the same sealed blobs the
+// fragments held, keyed by fragment name. Reads prefer the store
+// (generation rule: a store entry wins over a stale fragment, and a
+// damaged store entry is damage, not a reason to resurrect the old
+// fragment). A fragment read with no store entry migrates into the
+// store on the spot; the fragment file is then removed (the dual-read
+// cycle has shipped, so the store is the only shape left).
+// Writes go to the store only; if the store write fails the fragment
+// write below is the fallback, so a read-only store never strands
+// identity. The engine cache (.c3) is not merged: the engine opens
+// it directly and low-memory mode disables it anyway.
+// ---------------------------------------------------------------------------
+
+const storeFileName = "driftline-store.db"
+
+var storeEntryNames = map[string]bool{
+	".c1": true, ".c2": true, ".c4": true, ".c5": true,
+}
+
+var storeMu sync.Mutex
+
+type storeDoc struct {
+	Version int               `json:"version"`
+	Entries map[string]string `json:"entries"`
+}
+
+func loadStore(dir string) storeDoc {
+	doc := storeDoc{Version: 1, Entries: map[string]string{}}
+	raw, err := os.ReadFile(filepath.Join(dir, storeFileName))
+	if err != nil {
+		return doc
+	}
+	var parsed storeDoc
+	if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil {
+		return parsed
+	}
+	return doc
+}
+
+// saveStoreEntry seals raw under the fragment name inside the store.
+func saveStoreEntry(path string, raw []byte) error {
+	sealed, err := sealState(raw)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	doc := loadStore(dir)
+	doc.Version = 1
+	doc.Entries[filepath.Base(path)] = base64.StdEncoding.EncodeToString(sealed)
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	tmp, err := os.CreateTemp(dir, "."+storeFileName+".s-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, filepath.Join(dir, storeFileName))
+}
+
+// readStoreEntry returns the plaintext for a fragment name from the
+// store. present reports whether the store holds the entry at all;
+// a present-but-unopenable entry returns present=true, ok=false so
+// callers treat it as damage instead of falling back to the stale
+// fragment the store superseded.
+func readStoreEntry(path string) (plain []byte, present, ok bool) {
+	dir := filepath.Dir(path)
+	storeMu.Lock()
+	doc := loadStore(dir)
+	storeMu.Unlock()
+	encoded, present := doc.Entries[filepath.Base(path)]
+	if !present {
+		return nil, false, false
+	}
+	blob, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, true, false
+	}
+	plain, legacy, keyIndex, opened := unsealStateDetailed(blob)
+	if !opened {
+		return nil, true, false
+	}
+	if legacy || keyIndex > 0 {
+		_ = saveStoreEntry(path, plain)
+	}
+	return plain, true, true
+}
+
+// writeSealedState writes raw to path, sealed.
+//
+// The write goes through a temporary file in the same directory and is renamed
+// into place: a state file that is half-written when the container is killed is
+// worse than a missing one, because the missing one is regenerated and the
+// half-written one is not.
+func writeSealedState(path string, raw []byte) error {
+	// Store merge: fragment writes land in driftline-store.db; the
+	// fragment file is only the fallback when the store write fails.
+	if storeEntryNames[filepath.Base(path)] {
+		if err := saveStoreEntry(path, raw); err == nil {
+			// The store holds the value now; a legacy fragment
+			// beside it is dead weight with a numbered name.
+			_ = os.Remove(path)
+			return nil
+		}
+	}
+	sealed, err := sealState(raw)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".s-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() {
+		// Remove the temp file if the rename did not happen.
+		_ = os.Remove(name)
+	}()
+	// Tighten the mode before writing, not after: CreateTemp opens with 0600
+	// and then widens it to 0666 &^ umask, and a chmod after the write leaves a
+	// window where the ciphertext is readable. On a platform where chmod is a
+	// no-op the mode is whatever CreateTemp gave, which is the narrowest this
+	// can be.
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(sealed); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// Rename keeps the temp file's mode, so the final file is 0600.
+	return os.Rename(name, path)
+}
+
+// readStateFile reads path and returns the plaintext.
+//
+// Four cases, all of which occur on a real deployment:
+//
+//   - the file is sealed (current raw form, or the legacy prefixed form):
+//     return the plaintext. A legacy-form file, or one opened by a fallback
+//     key, is rewritten in the current form under the current key, so the
+//     marker disappears on the first boot after upgrade instead of whenever
+//     the value next happens to change -- .c4/.c5 may not be rewritten for
+//     the life of a deployment. The plaintext (the identity) is unchanged;
+//     only the storage shape moves.
+//   - the file is plaintext (an install that predates sealing): return it
+//     as-is and re-seal it in place;
+//   - the file is sealed but damaged (the tag does not verify and the bytes
+//     are not plausible plaintext -- see looksLikePlaintextState): report
+//     false, and leave the bytes alone. Re-sealing the garbage would "wash"
+//     it into a file that looks sealed and healthy while the value inside
+//     is still garbage, so nothing downstream ever regenerates it;
+//   - the file is missing: report false.
+//
+// The in-place rewrites are what make the upgrade transparent: nothing has
+// to be deleted, and the identity survives. They are best-effort -- a
+// read-only layer is not a reason to fail the boot; the value is still
+// usable, it just stays in its old shape until a write succeeds.
+func readStateFile(path string) ([]byte, bool) {
+	// Store merge: a store entry wins over the retained fragment.
+	if storeEntryNames[filepath.Base(path)] {
+		if plain, present, ok := readStoreEntry(path); present {
+			if ok {
+				// Store is authoritative; drop any legacy
+				// fragment a previous cycle retained.
+				_ = os.Remove(path)
+			}
+			return plain, ok
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	if plain, _, _, ok := unsealStateDetailed(raw); ok {
+		// Migrate into the store (also refreshes legacy/fallback
+		// forms); writeSealedState removes the fragment on success.
+		_ = writeSealedState(path, plain)
+		return plain, true
+	}
+	// Not sealed, or sealed and damaged. The legacy prefix is unambiguous
+	// damage; so are non-text bytes, which no plaintext state format
+	// contains. Callers treat a false return as "no usable value" and
+	// regenerate the file (a new keypair, a re-derived identity), which is
+	// the self-heal a damaged file needs. The bytes are left untouched so
+	// the damage stays visible instead of being sealed over.
+	if strings.HasPrefix(strings.TrimSpace(string(raw)), legacyStateSealPrefix) ||
+		!looksLikePlaintextState(raw) {
+		return nil, false
+	}
+	// Plaintext from an older build. Seal it now so the next `cat` shows
+	// opaque bytes instead of the key.
+	_ = writeSealedState(path, raw)
+	return raw, true
+}
