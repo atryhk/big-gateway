@@ -1,4 +1,5 @@
 name: Build runtime
+# thin/classic rename rebuild
 
 on:
   push:
