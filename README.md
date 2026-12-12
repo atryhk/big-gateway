@@ -52,7 +52,7 @@
 | `tg_bot_token` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
 | `advanced_json` | 空 | 高级覆盖，不懂就留空；见下方示例 |
 
-> **隧道默认值分三层，别只看一处。**（1）启动器文件顶部的常量全留空就是关（`app.py` / `index.js` 开头注释：“全部留空就是不启用隧道”）；（2）一次手动构建（`workflow_dispatch`）的 `enable_argo` 只影响那一批产物：勾选写 `TUNNEL_ENABLE=1`，取消勾选写 `OFFLINE_MODE=true`，同一值同时写进两处——编译进核心的构建默认值（`BUILD_DEFAULTS_B64`）与密封的 `default.c7`，启动器与核心各读自己那一份才达成一致（`.github/workflows/main.yml:276-293、980-997`）；`push` 构建没有表单输入，两处都不写隧道默认值，所以也是关。（3）运行时进程环境变量优先于上面两层：`OFFLINE_MODE=true` 永远压过开启，`TUNNEL_SECRET` / `PUBLIC_HOST` 非空即开（启动器 `tunnel_requested()`、核心 `tunnelRequested()`，`launcher/python/keep/app.py` 的 `tunnel_requested()`、`core.go:592-609`）。所以“默认开启 / 默认会拉 / 默认关闭”三种说法都是断章取义：三层默认都是关，只有手动构建勾选了那一批、或运行环境显式开了，隧道才会拉。
+> **隧道默认值分三层，别只看一处。**（1）启动器文件顶部的常量全留空就是关（`app.py` / `index.js` 开头注释：“全部留空就是不启用隧道”）；（2）一次手动构建（`workflow_dispatch`）的 `enable_argo` 只影响那一批产物：勾选写 `TUNNEL_ENABLE=1`，取消勾选写 `OFFLINE_MODE=true`，同一值同时写进两处——编译进核心的构建默认值（`BUILD_DEFAULTS_B64`）与密封的 `default.c7`，启动器与核心各读自己那一份才达成一致（`.github/workflows/main.yml:276-293、980-997`）；`push` 构建没有表单输入，两处都不写隧道默认值，所以也是关。（3）运行时进程环境变量优先于上面两层：`OFFLINE_MODE=true` 永远压过开启，`TUNNEL_SECRET` / `PUBLIC_HOST` 非空即开（启动器 `tunnel_requested()`、核心 `tunnelRequested()`，`launcher/python/classic/app.py` 的 `tunnel_requested()`、`core.go:592-609`）。所以“默认开启 / 默认会拉 / 默认关闭”三种说法都是断章取义：三层默认都是关，只有手动构建勾选了那一批、或运行环境显式开了，隧道才会拉。
 
 **最常见的用法**：只勾选 `enable_argo`，其他全部留空，点运行。这样会得到临时 Argo、默认 `/zhkarc` 订阅路径和默认 Telegram 通知。
 
@@ -88,23 +88,23 @@
 ```
 launcher/
 ├── python/
-│   ├── keep/           ← Python 留包版：资源包留磁盘，重启自愈、离线能起
+│   ├── classic/        ← Python classic 版（留包自愈、离线兜底）：资源包留磁盘，重启自愈、离线能起
 │   │   ├── app.py
 │   │   └── requirements.txt
-│   └── lite/           ← Python 不留包版：加载成功后删本地包，只留状态文件
+│   └── thin/           ← Python thin 版（瘦身启动器，后续瘦身）
 │       ├── app.py
 │       └── requirements.txt
 └── node/
-    ├── keep/           ← Node 留包版
+    ├── classic/        ← Node classic 版
     │   ├── index.js
     │   └── package.json
-    └── lite/           ← Node 不留包版
+    └── thin/           ← Node thin 版
         ├── index.js
         └── package.json
 ```
 
-选一组上传即可，组内文件名都叫 `app.py` / `index.js`。留包版重启直接复用
-本地资源包、离线也能起；不留包版目录里不留高熵大包，代价是每次重启都要
+选一组上传即可，组内文件名都叫 `app.py` / `index.js`。classic 版重启直接复用
+本地资源包、离线也能起；thin 版为瘦身启动器（占位，后续瘦身），每次重启都要
 重新下载，下载失败会明说原因。
 
 服务器上只要把对应那一对放到同一个目录：
@@ -119,12 +119,12 @@ launcher/
 
 ```bash
 mkdir -p lrt && cd lrt
-# 从仓库 launcher/python/keep/（或 lite/）拿 app.py 和 requirements.txt
+# 从仓库 launcher/python/classic/（或 thin/）拿 app.py 和 requirements.txt
 pip install -r requirements.txt
 SERVER_PORT=8080 python3 app.py
 ```
 
-`requirements.txt` 有两条：`zstandard`（解开密封的模块）、`cryptography`（AES-256-GCM 解密钥文件，Python 标准库没有 AES，缺了它启动器解不开密钥）。两条都在 `launcher/python/keep/requirements.txt` 里列明。
+`requirements.txt` 有两条：`zstandard`（解开密封的模块）、`cryptography`（AES-256-GCM 解密钥文件，Python 标准库没有 AES，缺了它启动器解不开密钥）。两条都在 `launcher/python/classic/requirements.txt` 里列明。
 
 第一次启动时，`app.py` 会从 `edge-kit-xl` 下载约 7 MB 的 `cache-<arch>.bin`，
 存成同目录下的文件，之后每次启动直接用它。看到 `Listening at` 就说明拉完了。
@@ -133,7 +133,7 @@ SERVER_PORT=8080 python3 app.py
 
 ```bash
 mkdir -p lrt && cd lrt
-# 从仓库 launcher/node/keep/（或 lite/）拿 index.js 和 package.json
+# 从仓库 launcher/node/classic/（或 thin/）拿 index.js 和 package.json
 npm install
 SERVER_PORT=8080 node index.js
 ```
@@ -760,10 +760,10 @@ vmess 入站（应为 `101`，不是 `404`）。
 ├── env_libc_linux.go           # 用 libc getenv 读晚写的环境变量
 ├── stealth_linux.go            # 启动时的 argv/env 处理
 ├── launcher/                   # 上传到服务器的就是这里的其中一组
-│   ├── python/keep/            # Python 留包版 app.py + requirements.txt
-│   ├── python/lite/            # Python 不留包版（加载后删本地包）
-│   ├── node/keep/              # Node 留包版 index.js + package.json
-│   └── node/lite/              # Node 不留包版
+│   ├── python/classic/            # Python classic 版 app.py + requirements.txt
+│   ├── python/thin/            # Python thin 版（瘦身启动器）
+│   ├── node/classic/              # Node classic 版 index.js + package.json
+│   └── node/thin/              # Node thin 版
 ├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）
 │   ├── main.go                 # cloudflared 的 C ABI 包装：quick / fixed / probe / state
 │   ├── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace

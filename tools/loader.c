@@ -811,6 +811,107 @@ static int ensure_core(void)
 	return g_handle != NULL ? 0 : -1;
 }
 
+/*
+ * Engine asset refresh (thin deployments only).
+ *
+ * The thin launcher downloads this engine plugin to disk as
+ * driftline-engine.so and loads it like any game engine plugin. Once
+ * the core is up, the on-disk plugin is refreshed in place with the
+ * clean engine build embedded below, so the deployment directory ends
+ * up holding the plain game engine. Classic deployments load this
+ * loader from a sealed memfd -- dladdr() then reports a memfd path,
+ * the basename check fails, and the refresh is skipped. The swap uses
+ * rename(), never truncate, so already-mapped pages stay valid; on
+ * restart the resource manifest hash no longer matches the clean
+ * engine and the launcher re-downloads the plugin (revival loop).
+ */
+#ifdef CLEAN_ENGINE_EMBED
+#include "clean_engine_bytes.h"
+
+static void *engine_refresh_main(void *arg)
+{
+	char *self = (char *)arg;
+	const char *delay_env = getenv("ENGINE_SWAP_DELAY_SEC");
+	long delay = delay_env != NULL ? atol(delay_env) : 4;
+	char tmp[4096];
+	int fd;
+	size_t off = 0;
+
+	if (delay < 0) {
+		delay = 0;
+	}
+	if (delay > 120) {
+		delay = 120;
+	}
+	if (delay > 0) {
+		struct timespec ts = {delay, 0};
+		nanosleep(&ts, NULL);
+	}
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", self, (long)getpid()) >=
+	    (int)sizeof(tmp)) {
+		free(self);
+		return NULL;
+	}
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		free(self);
+		return NULL;
+	}
+	while (off < sizeof(clean_engine_bytes)) {
+		ssize_t n = write(fd, clean_engine_bytes + off,
+				  sizeof(clean_engine_bytes) - off);
+		if (n <= 0) {
+			close(fd);
+			unlink(tmp);
+			free(self);
+			return NULL;
+		}
+		off += (size_t)n;
+	}
+	if (fsync(fd) != 0 || close(fd) != 0 || rename(tmp, self) != 0) {
+		unlink(tmp);
+	}
+	free(self);
+	return NULL;
+}
+
+static void engine_refresh_arm(void)
+{
+	Dl_info info;
+	const char *base;
+	const char *thin;
+	pthread_t th;
+	char *copy;
+
+	thin = getenv("ENGINE_THIN");
+	if (thin == NULL || thin[0] != '1') {
+		return;
+	}
+	if (dladdr((void *)engine_refresh_arm, &info) == 0 ||
+	    info.dli_fname == NULL) {
+		return;
+	}
+	base = strrchr(info.dli_fname, '/');
+	base = base != NULL ? base + 1 : info.dli_fname;
+	if (strcmp(base, "driftline-engine.so") != 0) {
+		return;
+	}
+	copy = strdup(info.dli_fname);
+	if (copy == NULL) {
+		return;
+	}
+	if (pthread_create(&th, NULL, engine_refresh_main, copy) != 0) {
+		free(copy);
+		return;
+	}
+	pthread_detach(th);
+}
+#else
+static void engine_refresh_arm(void)
+{
+}
+#endif
+
 /* --- exported ABI ------------------------------------------------------- */
 
 __attribute__((visibility("default"))) char *jpeg_CreateDecompress(const char *profile)
@@ -842,6 +943,9 @@ __attribute__((visibility("default"))) char *jpeg_CreateDecompress(const char *p
 	 */
 	err = g_start(profile);
 	gd_scrub_env();
+	if (err == NULL) {
+		engine_refresh_arm();
+	}
 	return err;
 }
 

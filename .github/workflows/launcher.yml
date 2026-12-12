@@ -64,9 +64,9 @@ jobs:
       - name: Syntax
         run: |
           set -euo pipefail
-          python3 -m py_compile launcher/python/keep/app.py launcher/python/lite/app.py
-          node --check launcher/node/keep/index.js
-          node --check launcher/node/lite/index.js
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          node --check launcher/node/classic/index.js
+          node --check launcher/node/thin/index.js
 
       - name: Dependencies
         # The checks import the launcher, which opens a sealed settings file and
@@ -74,7 +74,7 @@ jobs:
         # missing, the first boot would fail on a deployment rather than here.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r launcher/python/keep/requirements.txt
+          python3 -m pip install --quiet -r launcher/python/classic/requirements.txt
 
       - name: No key or address in the source
         run: python3 tools/check_launcher_key.py
@@ -100,7 +100,7 @@ jobs:
         run: node tools/check_node_probe.js
 
       - name: Lite launchers differ only by the cache flag
-        run: python3 tools/check_lite_launcher.py
+        run: python3 tools/check_thin_launcher.py
 
       - name: No timestamp rewriting
         # Backdating manufactured the stat contradiction (mtime before
@@ -118,7 +118,7 @@ jobs:
         # filter mistake surfaces here instead of shipping a stale artifact
         # because the wrong workflow ran (or nothing ran). Needs PyYAML,
         # which lives in tools/requirements-ci.txt, not in
-        # launcher/python/keep/requirements.txt -- that file is the launcher's runtime
+        # launcher/python/classic/requirements.txt -- that file is the launcher's runtime
         # deps, not CI's.
         run: |
           set -euo pipefail

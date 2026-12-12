@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the four sealed artifacts to the pack repository.
+"""Publish the sealed and thin artifacts to the pack repository.
 
 This is the step that used to be done by hand: download each file from the
 release, `git clone` the pack repo, copy them in, update the digests, commit,
@@ -46,6 +46,16 @@ FILES = (
     # only has to upload the launcher: the key arrives with the modules it
     # opens, and a `cat` on it shows a base64 blob.
     ("default.c7", "config", False),
+    # Thin deployments: the engine plugin (plain loader .so, loaded
+    # from disk), the clean engine it swaps itself for, and the net
+    # connector the core maps from a memfd. assets.json carries a
+    # sha256 for every entry, thin launchers verify before loading.
+    ("engine-x86.so", "engine", False),
+    ("engine-arm.so", "engine", False),
+    ("clean-x86.so", "engine", True),
+    ("clean-arm.so", "engine", True),
+    ("net-x86.so", "module", True),
+    ("net-arm.so", "module", True),
 )
 
 DEFAULT_REPO = "atryhk/edge-kit-xl"

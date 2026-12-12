@@ -1,5 +1,3 @@
-// 不留包版启动器：资源包加载成功后删掉本地包文件，只留状态文件，
-// 重启时重新下载。部署方式与留包版相同，上传本文件加 package.json。
 'use strict';
 
 // 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
@@ -152,11 +150,11 @@ const _M = {
     'LINK_FAIL': 'TElOS19GQUlM',
 };
 
-// 资源包缓存策略。false 是留包版：资源包留在磁盘上，重启直接复用、
-// 离线也能起。true 是不留包版（launcher/node/lite/index.js）：资源包加载成功、服务
+// 资源包缓存策略。false 是 classic 版：资源包留在磁盘上，重启直接复用、
+// 离线也能起。true 是清包模式：资源包加载成功、服务
 // 健康之后删掉本地包文件，只留状态文件，重启时重新下载。两版共用
 // 同一套逻辑，只差这一行，免得两份启动器慢慢长歪。
-const CLEAR_PACK_CACHE = true;
+const CLEAR_PACK_CACHE = false;
 
 function _r(value) {
     return Buffer.from(value, "base64").toString("utf8");
@@ -1603,7 +1601,7 @@ function packDiskPaths(name) {
 }
 
 function clearPack(name) {
-    // 不留包版：删掉一份已加载进内存的资源包的本地文件。
+    // 清包模式：删掉一份已加载进内存的资源包的本地文件。
     // 调用时机由调用方保证在加载成功之后——模块已经映射进进程，
     // 删文件不影响运行。状态文件不在删除名单里，身份和配置都留着。
     // 删不掉就算了：多留一份包只是占地方，不能因为清理失败把
@@ -1652,7 +1650,7 @@ function serviceHealthy(waitMs) {
 }
 
 function clearPackAfterHealth(name) {
-    // 不留包版：等服务健康了再清包，和启动期的文件生成错开一点。
+    // 清包模式：等服务健康了再清包，和启动期的文件生成错开一点。
     // 健康检查不过就不删——服务还没站稳时本地包是重启自愈的命，
     // 先留着，下次启动再说。清理在后台做，不挡主流程。
     if (!CLEAR_PACK_CACHE) return;
@@ -1824,7 +1822,7 @@ async function main() {
 
     let relayBusy = false;
     const startConnector = async () => {
-        // 下载（lite 版已删包时重新拉）、映射、cf_start 一个连接器。
+        // 下载（清包后重新拉）、映射、cf_start 一个连接器。
         // 启动时和后台保存开启中继时共用这一条路。
         if (relayBusy || state.down || state.connector) return;
         relayBusy = true;

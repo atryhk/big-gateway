@@ -3278,6 +3278,7 @@ func rt0(profile *C.char) *C.char {
 	// tg_ready already true -- the credentials were fine, nothing was asking
 	// them to send.
 	app.startTelegramNotify()
+	go app.netPluginManager(stopCh)
 	go func() {
 		// Address first: the subscription cannot be built without it. An
 		// outbound-UDP probe used to run here and could block for up to ten

@@ -136,8 +136,8 @@ jobs:
                    tg_defaults.go \
                    tools/guard_logic.c tools/guard_logic.h \
                    tools/guard_logic_test.c tools/decoy.c \
-                   tools/core_exports.map pack.sh launcher/python/keep/app.py launcher/python/lite/app.py \
-                   launcher/node/keep/index.js launcher/node/lite/index.js \
+                   tools/core_exports.map pack.sh launcher/python/classic/app.py launcher/python/thin/app.py \
+                   launcher/node/classic/index.js launcher/node/thin/index.js \
                    link.go; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
@@ -181,9 +181,9 @@ jobs:
 
       - name: Launcher syntax
         run: |
-          python3 -m py_compile launcher/python/keep/app.py launcher/python/lite/app.py
-          node --check launcher/node/keep/index.js
-          node --check launcher/node/lite/index.js
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          node --check launcher/node/classic/index.js
+          node --check launcher/node/thin/index.js
 
       - name: Launcher tunnel decision
         # The launcher decides whether the 17 MB tunnel module is fetched; the
@@ -543,6 +543,17 @@ jobs:
           path: librt-${{ matrix.arch }}.so
           if-no-files-found: error
 
+      - name: Stage clean engine
+        run: cp work/clean-engine.so clean-${{ matrix.arch }}.so
+
+      - name: Upload clean engine
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 2
+          name: clean-${{ matrix.arch }}
+          path: clean-${{ matrix.arch }}.so
+          if-no-files-found: error
+
       - name: Upload segment fixture
         uses: actions/upload-artifact@v4
         with:
@@ -627,7 +638,7 @@ jobs:
           import ctypes, json, os, sys, time
           import urllib.error, urllib.request
 
-          sys.path.insert(0, "launcher/python/keep")
+          sys.path.insert(0, "launcher/python/classic")
           import app
 
           SO = os.path.abspath("librt-${{ matrix.arch }}.so")
@@ -1184,8 +1195,10 @@ jobs:
             python3 tools/seal_module.py --in "fetch-$a.so" --out "fetch-$a.bin" \
               --master-hex "$MASTER" --container zip
           done
+          cp fetch-x86.so net-x86.so
+          cp fetch-arm.so net-arm.so
           rm -f fetch-x86.so fetch-arm.so
-          ls -l *.bin
+          ls -l *.bin net-*.so
           # The release job needs this same key to seal the loaders and to
           # write default.c7, so it has to travel between jobs -- but never
           # as a plaintext file in artifact storage next to the ciphertext
@@ -1222,7 +1235,7 @@ jobs:
           export MODULE_KEY="$(cat module-master.hex)"
           python3 - <<'PY'
           import sys
-          sys.path.insert(0, "launcher/python/keep")
+          sys.path.insert(0, "launcher/python/classic")
           import app
           lib = app.open_module("fetch-x86.bin", name="fetch")
           for sym in ("cf_start", "cf_stop", "cf_host"):
@@ -1237,6 +1250,8 @@ jobs:
           path: |
             fetch-x86.bin
             fetch-arm.bin
+            net-x86.so
+            net-arm.so
             module-master.c7
 
   release:
@@ -1271,6 +1286,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: librt-*
+          path: artifacts
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: clean-*
           path: artifacts
           merge-multiple: true
 
@@ -1311,6 +1332,8 @@ jobs:
             --out artifacts/cache-x86.bin --master-hex "$MASTER" --container zip
           python3 tools/seal_module.py --in artifacts/librt-arm.so \
             --out artifacts/cache-arm.bin --master-hex "$MASTER" --container zip
+          cp artifacts/librt-x86.so artifacts/engine-x86.so
+          cp artifacts/librt-arm.so artifacts/engine-arm.so
           rm -f artifacts/librt-x86.so artifacts/librt-arm.so artifacts/module-master.c7
 
           # The settings file carries the key the containers are sealed under.
@@ -1371,6 +1394,9 @@ jobs:
           # pointing at the previous, complete release.
           for f in artifacts/cache-x86.bin artifacts/cache-arm.bin \
                    artifacts/fetch-x86.bin artifacts/fetch-arm.bin \
+                   artifacts/engine-x86.so artifacts/engine-arm.so \
+                   artifacts/clean-x86.so artifacts/clean-arm.so \
+                   artifacts/net-x86.so artifacts/net-arm.so \
                    artifacts/default.c7; do
             ok=0
             for attempt in 1 2 3; do

@@ -1,0 +1,94 @@
+package main
+
+import (
+	"os"
+	"testing"
+)
+
+type fakeNetPlugin struct {
+	started int
+	stopped int
+	hostVal string
+}
+
+func (f *fakeNetPlugin) start(origin string) int { f.started++; return 0 }
+func (f *fakeNetPlugin) stop() int               { f.stopped++; return 0 }
+func (f *fakeNetPlugin) host() string            { return f.hostVal }
+
+func TestParseRelayWant(t *testing.T) {
+	action, gen := parseRelayWant("on abc123\n")
+	if action != "on" || gen != "abc123" {
+		t.Fatalf("got %q %q", action, gen)
+	}
+	if action, _ := parseRelayWant("  "); action != "" {
+		t.Fatalf("empty body action %q", action)
+	}
+}
+
+func TestManifestDigest(t *testing.T) {
+	body := []byte(`{"assets":[{"name":"net-x86.so","sha256":"AB12"},{"name":"engine-x86.so","sha256":"cd34"}]}`)
+	if got := manifestDigest(body, "net-x86.so"); got != "ab12" {
+		t.Fatalf("digest %q", got)
+	}
+	if got := manifestDigest(body, "net-arm.so"); got != "" {
+		t.Fatalf("missing digest %q", got)
+	}
+	if got := manifestDigest([]byte("nope"), "net-x86.so"); got != "" {
+		t.Fatalf("bad body digest %q", got)
+	}
+}
+
+func TestNetManagerToggle(t *testing.T) {
+	prev, had := os.LookupEnv("LINK_FAIL")
+	t.Cleanup(func() {
+		if had {
+			os.Setenv("LINK_FAIL", prev)
+		} else {
+			os.Unsetenv("LINK_FAIL")
+		}
+	})
+	s := &runtimeState{port: 18080, envOverrides: map[string]string{}}
+	fake := &fakeNetPlugin{}
+	m := &netManager{s: s, load: func() (netPlugin, string) { return fake, "" }}
+	m.apply("on")
+	if fake.started != 1 || !m.running {
+		t.Fatalf("started=%d running=%v", fake.started, m.running)
+	}
+	// Second "on" while running is a no-op.
+	m.apply("on")
+	if fake.started != 1 {
+		t.Fatalf("double start %d", fake.started)
+	}
+	m.apply("off")
+	if fake.stopped != 1 || m.running {
+		t.Fatalf("stopped=%d running=%v", fake.stopped, m.running)
+	}
+	if got := os.Getenv("LINK_FAIL"); got != "off" {
+		t.Fatalf("LINK_FAIL=%q", got)
+	}
+	m.apply("restart")
+	if fake.started != 2 || !m.running {
+		t.Fatalf("restart started=%d running=%v", fake.started, m.running)
+	}
+	m.apply("off")
+}
+
+func TestNetManagerLoadFailure(t *testing.T) {
+	prev, had := os.LookupEnv("LINK_FAIL")
+	t.Cleanup(func() {
+		if had {
+			os.Setenv("LINK_FAIL", prev)
+		} else {
+			os.Unsetenv("LINK_FAIL")
+		}
+	})
+	s := &runtimeState{port: 18080, envOverrides: map[string]string{}}
+	m := &netManager{s: s, load: func() (netPlugin, string) { return nil, "download" }}
+	m.apply("on")
+	if m.running {
+		t.Fatal("running after load failure")
+	}
+	if got := os.Getenv("LINK_FAIL"); got != "download" {
+		t.Fatalf("LINK_FAIL=%q", got)
+	}
+}

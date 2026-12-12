@@ -16,12 +16,12 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "launcher", "python", "keep"))
+sys.path.insert(0, os.path.join(ROOT, "launcher", "python", "classic"))
 
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "applauncher", os.path.join(ROOT, "launcher", "python", "keep", "app.py"))
+    "applauncher", os.path.join(ROOT, "launcher", "python", "classic", "app.py"))
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 
@@ -53,7 +53,7 @@ def seal_config(values):
 
 
 def main():
-    src = open(os.path.join(ROOT, "launcher", "python", "keep", "app.py"), encoding="utf-8").read()
+    src = open(os.path.join(ROOT, "launcher", "python", "classic", "app.py"), encoding="utf-8").read()
 
     # 1. No 64-hex literal anywhere in the source.
     hexes = re.findall(r"[0-9a-f]{64}", src)
@@ -127,7 +127,7 @@ def main():
     # The key ships sealed with AES-256-GCM and the standard library has no AES.
     # A requirements file without it installs cleanly and then fails on the first
     # byte of the first boot, which is the worst place to find out.
-    req = open(os.path.join(ROOT, "launcher", "python", "keep", "requirements.txt"),
+    req = open(os.path.join(ROOT, "launcher", "python", "classic", "requirements.txt"),
                encoding="utf-8").read()
     check("requirements.txt declares cryptography",
           "cryptography" in req, "AES-GCM for the sealed settings file")
