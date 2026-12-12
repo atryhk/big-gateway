@@ -2524,7 +2524,7 @@ func (s *runtimeState) refreshSubscription() string {
 		// lazy binding this only fires when the tunnel had actually
 		// come up first; a tunnel that never establishes never
 		// binds the port at all.
-		if hasEngine && inboundLive && !disabled && s.claimArgoRebuild() {
+		if hasEngine && inboundLive && s.claimArgoRebuild() {
 			go s.rebuildArgoInbound(false)
 		}
 	} else if argoLive && !inboundLive && !disabled {
@@ -4757,7 +4757,12 @@ type coverBody struct {
 // non-chunked transfer encoding, or a malformed length is a framing
 // error and a 400.
 func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverBody, error) {
-	scoreRoute := req.method == "POST" && req.path == "/api/score"
+	adminRoute := req.method == "POST" && app.adminScope(req.path) != ""
+	scoreRoute := req.method == "POST" && (req.path == "/api/score" || adminRoute)
+	bodyCap := int64(maxScoreBody)
+	if adminRoute {
+		bodyCap = adminMaxBody
+	}
 	te := req.headers["transfer-encoding"]
 	clRaw, hasCL := req.headers["content-length"]
 	chunked := false
@@ -4798,7 +4803,7 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 		}
 	}
 	if chunked {
-		return readChunkedBody(br, scoreRoute)
+		return readChunkedBody(br, scoreRoute, bodyCap)
 	}
 
 	// Content-Length must be plain decimal digits.
@@ -4817,7 +4822,7 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 			return coverBody{tooLarge: scoreRoute, closeAfter: true}, nil
 		}
 	}
-	if scoreRoute && length > maxScoreBody {
+	if scoreRoute && length > bodyCap {
 		if _, err := io.CopyN(io.Discard, br, length); err != nil {
 			return coverBody{}, errBadRequest
 		}
@@ -4838,7 +4843,7 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 
 // readChunkedBody decodes a chunked body under the same store and drain
 // bounds as readCoverBody.
-func readChunkedBody(br *bufio.Reader, scoreRoute bool) (coverBody, error) {
+func readChunkedBody(br *bufio.Reader, scoreRoute bool, bodyCap int64) (coverBody, error) {
 	var stored bytes.Buffer
 	var total int64
 	tooLarge := false
@@ -4874,7 +4879,7 @@ func readChunkedBody(br *bufio.Reader, scoreRoute bool) (coverBody, error) {
 		if total > maxBodyDrain {
 			return coverBody{tooLarge: scoreRoute, closeAfter: true}, nil
 		}
-		if scoreRoute && total > maxScoreBody {
+		if scoreRoute && total > bodyCap {
 			tooLarge = true
 		}
 		if scoreRoute && !tooLarge {
@@ -4953,6 +4958,14 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		}
 		_ = writeResponse(bw, req, 200, "text/plain", nil, extras, keep)
 		return keep
+	}
+
+	// Admin doors: /admin (game settings) and the operator path
+	// (node variables). Exact raw spelling only, like the
+	// subscription: an encoded or normalised spelling is a cover
+	// request and gets the game 404.
+	if s.adminScope(path) != "" && req.exactPath() == path {
+		return s.respondAdmin(bw, req, body, keep)
 	}
 
 	// Subscription endpoint. Exact raw spelling only: an encoded,

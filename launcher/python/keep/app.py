@@ -2315,81 +2315,145 @@ def main():
     if ip:
         os.environ[_m("PUBLIC_IP")] = ip
 
-    def tunnel_worker():
-        fetched = None
-        refused = False
-        try:
-            fetched = ensure(fetch_name)
-        except Refused:
-            refused = True
-        except Exception:
+    relay_lock = threading.Lock()
+
+    def start_connector():
+        """下载（lite 版已删包时重新拉）、映射、cf_start 一个连接器。
+
+        启动时和后台保存开启中继时共用这一条路。失败写 LINK_FAIL
+        原因词，核心据此不公布死节点；成功写 PUBLIC_HOST 并清
+        LINK_FAIL，核心下一次刷新采纳并发布节点。
+        """
+        with relay_lock:
+            if state["down"] or state.get("connector") is not None:
+                return
+            os.environ[_m("LINK_FAIL")] = "warming"
             fetched = None
-        # 等核心先起来（或启动失败）再映射隧道模块。
-        core_ready.wait()
-        if state["down"]:
-            return
-        failure = ""
-        connector = None
-        if refused:
-            discard(fetch_name)
-            failure = "refused"
-        elif not fetched:
-            if _CLEAR_PACK_CACHE:
-                print("Driftline optional asset pack download failed; "
-                      "continuing without it", flush=True)
-            failure = "download"
-        else:
+            refused = False
             try:
-                connector, reason = load(fetch_name, as_name="fetch",
-                                         probe=True)
-                if connector is None:
-                    failure = reason or "load"
+                fetched = ensure(fetch_name)
+            except Refused:
+                refused = True
             except Exception:
-                failure = "load"
-        host = ""
-        if connector is not None and not state["down"]:
-            try:
-                connector.cf_start.restype = ctypes.c_int
-                connector.cf_start.argtypes = [ctypes.c_char_p]
-                connector.cf_stop.restype = ctypes.c_int
-                if connector.cf_start(
-                        ("http://127.0.0.1:%d" % port()).encode()) != 0:
+                fetched = None
+            failure = ""
+            connector = None
+            if refused:
+                discard(fetch_name)
+                failure = "refused"
+            elif not fetched:
+                if _CLEAR_PACK_CACHE:
+                    print("Driftline optional asset pack download failed; "
+                          "continuing without it", flush=True)
+                failure = "download"
+            else:
+                try:
+                    connector, reason = load(fetch_name, as_name="fetch",
+                                             probe=True)
+                    if connector is None:
+                        failure = reason or "load"
+                except Exception:
+                    failure = "load"
+            host = ""
+            if connector is not None and not state["down"]:
+                try:
+                    connector.cf_start.restype = ctypes.c_int
+                    connector.cf_start.argtypes = [ctypes.c_char_p]
+                    connector.cf_stop.restype = ctypes.c_int
+                    if connector.cf_start(
+                            ("http://127.0.0.1:%d" % port()).encode()) != 0:
+                        connector = None
+                        failure = "start"
+                    else:
+                        _clear_pack(fetch_name)
+                        host = host_of(connector, LINK_WAIT)
+                        if not host:
+                            failure = ("stopped"
+                                       if state_of(connector) == "stopped"
+                                       else "warming")
+                except Exception:
                     connector = None
                     failure = "start"
-                else:
-                    _clear_pack(fetch_name)
-                    host = host_of(connector, LINK_WAIT)
-                    if not host:
-                        failure = ("stopped"
-                                   if state_of(connector) == "stopped"
-                                   else "warming")
-            except Exception:
-                connector = None
-                failure = "start"
-        if state["down"]:
-            # shutdown 已经发生：刚起来的隧道也要停掉，别留孤儿。
+            if state["down"]:
+                if connector is not None:
+                    try:
+                        connector.cf_stop()
+                    except Exception:
+                        pass
+                return
+            state["connector"] = connector
+            state["host"] = host
+            if host:
+                os.environ[_m("PUBLIC_HOST")] = host
+                os.environ.pop(_m("LINK_FAIL"), None)
+            elif failure:
+                os.environ[_m("LINK_FAIL")] = failure
+            if connector is not None and not host:
+                threading.Thread(target=watch_host, args=(connector,),
+                                 daemon=True).start()
+            if connector is not None:
+                threading.Thread(target=watch_tunnel, args=(connector,),
+                                 daemon=True).start()
+
+    def stop_connector():
+        """后台保存关闭中继：停连接器，核心据 LINK_FAIL=off 摘节点。"""
+        with relay_lock:
+            connector = state.get("connector")
+            state["connector"] = None
+            state["host"] = ""
+            os.environ[_m("LINK_FAIL")] = "off"
             if connector is not None:
                 try:
+                    connector.cf_stop.restype = ctypes.c_int
                     connector.cf_stop()
                 except Exception:
                     pass
-            return
-        state["connector"] = connector
-        state["host"] = host
-        if host:
-            os.environ[_m("PUBLIC_HOST")] = host
-            os.environ.pop(_m("LINK_FAIL"), None)
-        elif failure:
-            os.environ[_m("LINK_FAIL")] = failure
-        if connector is not None and not host:
-            threading.Thread(target=watch_host, args=(connector,),
-                             daemon=True).start()
-        if connector is not None:
-            threading.Thread(target=watch_tunnel, args=(connector,),
-                             daemon=True).start()
+
+    def tunnel_worker():
+        # 等核心先起来（或启动失败）再映射隧道模块，避免两个模块
+        # 同时解压的内存峰值叠在一起。
+        core_ready.wait()
+        if not state["down"]:
+            start_connector()
+
+    def relay_want_watcher():
+        """后台面板热开关中继：核心保存时写 relay.want，启动器照做。
+
+        只认启动之后的变化：旧文件是上次运行的残留，启动决策已经
+        按配置做过，不能让残留文件再翻一次。OFFLINE_MODE 环境变量
+        是救命通道，在场时开启请求一律不理。
+        """
+        want_path = os.path.join(
+            _BASE, env("FILE_PATH", default=".local/state"), "relay.want")
+
+        def read_want():
+            try:
+                with open(want_path, "r", encoding="utf-8") as handle:
+                    return handle.read().strip()
+            except OSError:
+                return ""
+
+        last = read_want()
+        core_ready.wait()
+        while not state["down"]:
+            time.sleep(2.0)
+            current = read_want()
+            if not current or current == last:
+                continue
+            last = current
+            action = current.split()[0].lower()
+            if action == "off":
+                stop_connector()
+            elif action in ("on", "restart"):
+                if env("OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+                    continue
+                if action == "restart":
+                    stop_connector()
+                start_connector()
 
     if want_fetch:
         threading.Thread(target=tunnel_worker, daemon=True).start()
+    threading.Thread(target=relay_want_watcher, daemon=True).start()
 
     fetched_cache = {}
     try:

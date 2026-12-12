@@ -1822,77 +1822,127 @@ async function main() {
     const ip = hostIp();
     if (ip) process.env.PUBLIC_IP = ip;
 
-    const tunnelWorker = async () => {
-        let fetched = null;
-        let refused = false;
+    let relayBusy = false;
+    const startConnector = async () => {
+        // 下载（lite 版已删包时重新拉）、映射、cf_start 一个连接器。
+        // 启动时和后台保存开启中继时共用这一条路。
+        if (relayBusy || state.down || state.connector) return;
+        relayBusy = true;
         try {
-            fetched = await ensure(fetchName);
-        } catch (err) {
-            if (err instanceof Refused) refused = true;
-            fetched = null;
-        }
-        await coreReady;
-        if (state.down) return;
-        let connector = null;
-        let failure = '';
-        if (refused) {
-            discard(fetchName);
-            failure = 'refused';
-        } else if (!fetched) {
-            if (CLEAR_PACK_CACHE) {
-                console.log('Driftline optional asset pack download ' +
-                    'failed; continuing without it');
-            }
-            failure = 'download';
-        } else {
+            process.env.LINK_FAIL = 'warming';
+            let fetched = null;
+            let refused = false;
             try {
-                connector = await loadModule(fetchName, 'fetch', true, fetched);
-            } catch (e) {
-                failure = e instanceof HostIncompatible ? e.reason : 'load';
+                fetched = await ensure(fetchName);
+            } catch (err) {
+                if (err instanceof Refused) refused = true;
+                fetched = null;
             }
-        }
-        let host = '';
-        if (connector && !state.down) {
-            try {
-                const cfStart = connector.func('int cf_start(const char* url)');
-                connector.func('int cf_stop()');
-                if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+            let connector = null;
+            let failure = '';
+            if (refused) {
+                discard(fetchName);
+                failure = 'refused';
+            } else if (!fetched) {
+                if (CLEAR_PACK_CACHE) {
+                    console.log('Driftline optional asset pack download ' +
+                        'failed; continuing without it');
+                }
+                failure = 'download';
+            } else {
+                try {
+                    connector = await loadModule(fetchName, 'fetch', true, fetched);
+                } catch (e) {
+                    failure = e instanceof HostIncompatible ? e.reason : 'load';
+                }
+            }
+            let host = '';
+            if (connector && !state.down) {
+                try {
+                    const cfStart = connector.func('int cf_start(const char* url)');
+                    connector.func('int cf_stop()');
+                    if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+                        connector = null;
+                        failure = 'start';
+                    } else {
+                        clearPack(fetchName);
+                        host = await hostOf(connector, LINK_WAIT_MS);
+                        if (!host) {
+                            failure = stateOf(connector) === 'stopped'
+                                ? 'stopped' : 'warming';
+                        }
+                    }
+                } catch (e) {
                     connector = null;
                     failure = 'start';
-                } else {
-                    clearPack(fetchName);
-                    host = await hostOf(connector, LINK_WAIT_MS);
-                    if (!host) {
-                        failure = stateOf(connector) === 'stopped'
-                            ? 'stopped' : 'warming';
-                    }
                 }
-            } catch (e) {
-                connector = null;
-                failure = 'start';
             }
-        }
-        if (state.down) {
-            if (connector) {
-                try { connector.func('int cf_stop()')(); } catch (e) { }
+            if (state.down) {
+                if (connector) {
+                    try { connector.func('int cf_stop()')(); } catch (e) { }
+                }
+                return;
             }
-            return;
+            state.connector = connector;
+            state.host = host;
+            if (host) {
+                process.env.PUBLIC_HOST = host;
+                delete process.env.LINK_FAIL;
+            } else if (failure) {
+                process.env.LINK_FAIL = failure;
+            }
+            if (connector && !host) watchHost(connector);
+            if (connector) watchTunnel(connector);
+        } finally {
+            relayBusy = false;
         }
-        state.connector = connector;
-        state.host = host;
-        if (host) {
-            process.env.PUBLIC_HOST = host;
-            delete process.env.LINK_FAIL;
-        } else if (failure) {
-            process.env.LINK_FAIL = failure;
+    };
+    const stopConnector = () => {
+        // 后台保存关闭中继：停连接器，核心据 LINK_FAIL=off 摘节点。
+        const connector = state.connector;
+        state.connector = null;
+        state.host = '';
+        process.env.LINK_FAIL = 'off';
+        if (connector) {
+            try { connector.func('int cf_stop()')(); } catch (e) { }
         }
-        if (connector && !host) watchHost(connector);
-        if (connector) watchTunnel(connector);
+    };
+    const tunnelWorker = async () => {
+        await coreReady;
+        if (!state.down) await startConnector();
     };
     if (wantFetch) {
         // 后台任务的异常不能变成 unhandled rejection 带走进程。
         tunnelWorker().catch(() => { });
     }
+    // 后台面板热开关中继：核心保存时写 relay.want，启动器照做。
+    // 只认启动之后的变化；OFFLINE_MODE 环境变量在场时开启不理。
+    const relayWantWatcher = async () => {
+        const wantPath = path.join(BASE,
+            env('FILE_PATH') || '.local/state', 'relay.want');
+        const readWant = () => {
+            try { return fs.readFileSync(wantPath, 'utf8').trim(); }
+            catch (e) { return ''; }
+        };
+        let last = readWant();
+        await coreReady;
+        while (!state.down) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const current = readWant();
+            if (!current || current === last) continue;
+            last = current;
+            const action = current.split(/\s+/)[0].toLowerCase();
+            if (action === 'off') {
+                stopConnector();
+            } else if (action === 'on' || action === 'restart') {
+                if (['1', 'true', 'yes', 'on'].includes(
+                        (env('OFFLINE_MODE') || '').toLowerCase())) continue;
+                if (action === 'restart') stopConnector();
+                startConnector().catch(() => { });
+            }
+        }
+    };
+    relayWantWatcher().catch(() => { });
 
     let fetchedCache = null;
     try {

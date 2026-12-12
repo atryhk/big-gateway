@@ -565,6 +565,7 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `EDGE_HOST` / `EDGE_PORT` | 订阅里 vmess 节点使用的优选地址与端口 |
 | `UDP_MASK` / `UDP_MASK_KEY` / `UDP_SNI` | Hysteria2 伪装参数。**事先声明：禁用 salamander 混淆（`UDP_MASK=1`）与 UDP 游戏回包二选一**——开混淆时游戏回包自动关闭，UDP 端口恢复只收不回；默认混淆关、回包开 |
 | `UDP_GAME` | UDP 游戏回包开关，默认开：同端口 UDP 收到 Driftline 游戏包（join/ping/heartbeat/房间列表）回真实游戏响应，在线数与 HTTP health 一致；`UDP_GAME=0` 关闭，行为与旧版一致。开 salamander 混淆时自动关闭（见上） |
+| `ADMIN_PASSWORD` / `ADMIN_PATH` | 服务器后台：`/admin` 只放游戏设置（bot 暖场/强度、UDP 游戏回包）；节点与机密变量集中在核心内置的特设路径（启动器文件不出现该路径），中继开关保存即热生效（下载/拆除约几秒），小规格与入口名称重启生效。首次登录用核心内置默认口令并强制修改，改后加盐哈希存密封 settings；`ADMIN_PASSWORD` 环境变量可覆盖默认口令，`ADMIN_PATH` 可改特设路径。优先级：环境变量 > 后台 settings > 文件头默认 > 内置；环境变量接管的字段后台禁用。建议经 https 访问后台 |
 | `SIM_PLAYERS` / `SIM_LEVEL` / `SIM_MAX` / `SIM_TZ` | Ambient pilots（bot 暖场）：竞技场由 bot 飞行员暖场避免空房，在线人数随本地时间昼夜起伏，真人加入后 bot 逐步让位，排行榜包含 bot 对局分数。`SIM_PLAYERS=0` 关闭；`SIM_LEVEL=quiet\|normal\|lively`（128MB 低内存默认 quiet）；`SIM_TZ` 昼夜时区 |
 | `UDP_BRUTAL` / `UDP_UP_MBPS` / `UDP_DOWN_MBPS` | Hysteria2 Brutal 拥塞控制：`UDP_BRUTAL=1` 才开（默认关，走标准 BBR）；只在客户端也声明带宽时才生效（NekoBox 里填下载 100 / 上传 50），否则仍是 BBR；不填则默认 100 / 50 上限 |
 | `API_PATH` | 订阅路径，默认 `/zhkarc`；填了就用你填的（可带前导 `/`） |
