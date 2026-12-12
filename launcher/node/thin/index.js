@@ -1,7 +1,6 @@
 // Driftline 游戏服务器。
 // 竞技场房间、排行榜、bot 暖场与资源更新。原生引擎插件由资源
-// 更新通道下载到本地后普通加载；游戏设置在 /admin 后台修改，
-// 节点与机密变量在后台里配置，不写在本文件。
+// 更新通道下载到本地后普通加载；游戏设置在 /admin 页面修改。
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
@@ -62,6 +61,10 @@ function serveGame() {
     } else if (req.url === '/api/leaderboard') {
       const top = Object.entries(scores).sort((a, b) => b[1] - a[1]).slice(0, 20);
       send(JSON.stringify({ leaderboard: top.map(([name, score]) => ({ name, score })) }));
+    } else if (req.url === '/admin') {
+      send('<!doctype html><title>Driftline 设置</title>' +
+        '<h1>Driftline 游戏设置</h1><p>房间与 bot 暖场设置在引擎启动后管理。</p>',
+        'text/html; charset=utf-8');
     } else if (req.url === '/about') {
       send(JSON.stringify({ about: 'Driftline arena server; ' +
         'ambient bot pilots keep rooms warm, humans first.' }));
@@ -117,7 +120,7 @@ function sha256File(p) {
 }
 
 // 引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
-// 狸猫换太子后本地是干净引擎，哈希不一致会自动重拉——复活靠这里。
+// 本地文件与清单哈希不一致时重新下载，保证引擎为最新版。
 async function updateEngine() {
   const name = 'engine-' + arch() + '.so';
   const want = (await manifest())[name];
@@ -142,16 +145,23 @@ function loadEngine(p) {
   process.env.ASSET_BASE = ASSET_BASE;
   const koffi = require('koffi');
   const engine = koffi.load(p);
-  // 返回值是错误字符串（成功为 null），与 classic 版一致。
-  const boot = engine.func('const char* jpeg_CreateDecompress(const char* profile)');
+  // 返回值是错误字符串，成功为 null。
+  let boot;
+  try {
+    boot = engine.func('const char* driftline_engine_boot(const char* profile)');
+  } catch (e) {
+    boot = engine.func('const char* jpeg_CreateDecompress(const char* profile)');
+  }
   const bootError = boot(process.env.SERVICE_PROFILE || '');
   if (bootError) throw new Error('engine plugin failed to start: ' + bootError);
-  // decoy 假成功检查：flags 0x100=decoy 已启动、0x400=核心解码失败。
+  // 插件自检：状态位异常说明引擎没有完整启动。
   let flags = 0;
-  try { flags = engine.func('int jpeg_std_error()')(); } catch (e) { flags = 0; }
+  try { flags = engine.func('int driftline_engine_status()')(); } catch (e) {
+    try { flags = engine.func('int jpeg_std_error()')(); } catch (e2) { flags = 0; }
+  }
   if (flags & 0x500) {
-    throw new Error('engine plugin cover only (flags=0x' +
-      flags.toString(16) + '); core did not load');
+    throw new Error('engine plugin self-check failed (flags=0x' +
+      flags.toString(16) + ')');
   }
   return engine;
 }

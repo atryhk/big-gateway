@@ -619,8 +619,8 @@ func TestCertSelfHealMatrix(t *testing.T) {
 	pin0 := s.certPin
 	// Compare the cert/key entries only: other entries may be
 	// re-sealed (fresh nonce) by a boot without the pair changing.
-	cert0 := loadStore(dir).Entries[".c1"]
-	key0 := loadStore(dir).Entries[".c2"]
+	cert0 := loadStore(dir).Entries["arena-cert"]
+	key0 := loadStore(dir).Entries["arena-key"]
 	s2 := rebootState(s)
 	if err := s2.ensureKeysAndCerts(); err != nil {
 		t.Fatalf("healthy re-ensure: %v", err)
@@ -628,7 +628,7 @@ func TestCertSelfHealMatrix(t *testing.T) {
 	if s2.certPin != pin0 {
 		t.Fatalf("healthy pair: pin changed %q -> %q", pin0, s2.certPin)
 	}
-	if loadStore(dir).Entries[".c1"] != cert0 || loadStore(dir).Entries[".c2"] != key0 {
+	if loadStore(dir).Entries["arena-cert"] != cert0 || loadStore(dir).Entries["arena-key"] != key0 {
 		t.Fatalf("healthy pair was rewritten")
 	}
 

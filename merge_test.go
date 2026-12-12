@@ -399,6 +399,7 @@ func removeStoreEntries(t *testing.T, base string, names ...string) {
 	doc := loadStore(dir)
 	for _, name := range names {
 		delete(doc.Entries, name)
+		delete(doc.Entries, storeEntryKeyFor(name))
 		_ = os.Remove(filepath.Join(dir, name))
 	}
 	body, err := json.Marshal(doc)
@@ -416,7 +417,8 @@ func corruptStoreEntry(t *testing.T, base, name string) {
 	t.Helper()
 	dir := filepath.Join(base, ".local", "state")
 	doc := loadStore(dir)
-	doc.Entries[name] = base64.StdEncoding.EncodeToString([]byte("enc:v2:AAAA"))
+	doc.Entries[storeEntryKeyFor(name)] = base64.StdEncoding.EncodeToString([]byte("enc:v2:AAAA"))
+	delete(doc.Entries, name)
 	body, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatalf("marshal store: %v", err)

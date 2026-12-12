@@ -425,14 +425,23 @@ func (s *runtimeState) verifyAssetPack() []driftlineAssetEntry {
 	// Current pack names first, legacy entry names as fallback so a
 	// deployment that has not restarted under the new launcher yet
 	// still counts its pack as present.
-	for _, names := range [][2]string{
-		{"driftline-assets-1.pack", "entry-0001.bin"},
-		{"driftline-assets-2.pack", "entry-0002.bin"},
+	// Pack 1 has three on-disk shapes across deployment forms: the
+	// cached pack, its legacy name, and the thin form's engine
+	// plugin file beside the launcher. Any of them present means
+	// the native engine content is on disk and rooms can serve;
+	// counting only the pack shapes reported present=0 on a thin
+	// deployment whose rooms were answering.
+	for _, names := range [][3]string{
+		{"driftline-assets-1.pack", "entry-0001.bin", "driftline-engine.so"},
+		{"driftline-assets-2.pack", "entry-0002.bin", ""},
 	} {
 		entry := driftlineAssetEntry{Name: names[0]}
 	dirs:
 		for _, assetDir := range assetDirs {
 			for _, name := range names {
+				if name == "" {
+					continue
+				}
 				if size, prefix, err := hashFile(filepath.Join(assetDir, name)); err == nil && size > 0 {
 					entry.Present, entry.Bytes, entry.SHA256 = true, size, prefix
 					break dirs

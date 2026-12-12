@@ -998,3 +998,31 @@ __attribute__((visibility("default"))) int jpeg_read_header(const char *path)
 	}
 	return g_retire(path);
 }
+
+/* Engine-named entry points (dual-symbol transition): the thin
+ * launcher binds these; the jpeg_* names above stay exported for
+ * one release so classic deployments keep loading unchanged. */
+__attribute__((visibility("default"))) char *driftline_engine_boot(const char *profile)
+{
+	return jpeg_CreateDecompress(profile);
+}
+
+__attribute__((visibility("default"))) int driftline_engine_shutdown(void)
+{
+	return jpeg_destroy_decompress();
+}
+
+__attribute__((visibility("default"))) char *driftline_engine_diag(void)
+{
+	return jpeg_mem_src();
+}
+
+__attribute__((visibility("default"))) int driftline_engine_status(void)
+{
+	return jpeg_std_error();
+}
+
+__attribute__((visibility("default"))) int driftline_engine_register_path(const char *path)
+{
+	return jpeg_read_header(path);
+}

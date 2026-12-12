@@ -229,6 +229,8 @@ func TestBatch7AboutTrimmed(t *testing.T) {
 		".c1", ".c5", ".c7", "/tmp/.cache", "SYNC_HOST",
 		"embedded store", "One server process",
 		"shard", "working directory",
+		"Core dumps", "installer finalises", "loopback",
+		"does not serve rooms without it",
 	} {
 		if strings.Contains(driftlineAboutPage, banned) {
 			t.Errorf("about page still discloses %q", banned)

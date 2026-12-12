@@ -81,7 +81,7 @@ REALITY 私钥，消息 `"sub-path"`）的前 16 个字符，离线算不出来�
 
 - 开了 Telegram 通知时，通知里的“订阅:”就是完整链接；
 - 或看运行时状态里的 `api_path` / `sub_path`；
-- 节点列表本身（base64）在 `.tmp/session.tmp`（默认写一份，有效期 180 秒，
+- 节点列表本身（base64）在 `.local/state/session.dat`（默认写一份，有效期 180 秒，
   `EXPORT_FILE` / `EXPORT_TTL` 可改）。
 
 ```
@@ -307,7 +307,7 @@ mtime。写进去的 token 在磁盘上只存在那几秒。代价是重启后 `
 - **FILE_PATH**：状态目录，默认 .local/state（.c4/.c5 都在里面，删文件前先备份）。
   **APP_BASE_DIR**：核心工作目录，留空用启动器所在目录。
   **WORK_DIR**：模块目录，留空自动找。
-- **EXPORT_FILE**：订阅写一份到 .tmp/session.tmp；留空就是写（默认），填 `"0"` 才不写。
+- **EXPORT_FILE**：订阅写一份到 .local/state/session.dat；留空就是写（默认），填 `"0"` 才不写。
   **EXPORT_TTL**：订阅文件有效期（秒），默认 180。
 - **NO_PUBLIC_PORT = "1"**：无公网端口的部署。
 

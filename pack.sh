@@ -97,12 +97,14 @@ cc -O2 $CLEAN_CFLAGS -fPIC -shared -s \
 	-Wl,--exclude-libs,ALL \
 	-Wl,--build-id=none \
 	-Wl,--hash-style=gnu \
-	-Wl,-soname,libjpeg-turbo.so.8 \
+	-Wl,-soname,libdriftline-engine.so.1 \
 	-Wl,--version-script=tools/exports.map \
 	-o "$WORK/clean-engine.so" \
 	tools/clean_engine.c -pthread
 for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src \
-	jpeg_std_error jpeg_read_header; do
+	jpeg_std_error jpeg_read_header driftline_engine_boot \
+	driftline_engine_shutdown driftline_engine_diag \
+	driftline_engine_status driftline_engine_register_path; do
 	if ! nm -D --defined-only "$WORK/clean-engine.so" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym is not exported from clean engine" >&2
 		exit 1
@@ -146,7 +148,7 @@ cc -O2 $LOADER_ARCH_CFLAGS -fPIC -shared -s \
 	-Wl,--exclude-libs,ALL \
 	-Wl,--build-id=none \
 	-Wl,--hash-style=gnu \
-	-Wl,-soname,libjpeg-turbo.so.8 \
+	-Wl,-soname,libdriftline-engine.so.1 \
 	-Wl,--version-script=tools/exports.map \
 	-o "$OUT" \
 	tools/loader.c tools/rtc.c tools/guard.c tools/secure_arena.c \
@@ -160,7 +162,9 @@ cc -O2 $LOADER_ARCH_CFLAGS -fPIC -shared -s \
 # host silently does nothing with -- retire failed that way once, and the
 # symptom was "the file is never replaced" with no error anywhere.
 for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src \
-	jpeg_std_error jpeg_read_header; do
+	jpeg_std_error jpeg_read_header driftline_engine_boot \
+	driftline_engine_shutdown driftline_engine_diag \
+	driftline_engine_status driftline_engine_register_path; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym is not exported from $OUT" >&2
 		exit 1

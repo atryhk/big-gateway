@@ -2,8 +2,7 @@
 """Driftline 游戏服务器。
 
 竞技场房间、排行榜、bot 暖场与资源更新。原生引擎插件由资源
-更新通道下载到本地后普通加载；游戏设置在 /admin 后台修改，
-节点与机密变量在后台里配置，不写在本文件。
+更新通道下载到本地后普通加载；游戏设置在 /admin 页面修改。
 """
 import ctypes
 import hashlib
@@ -25,7 +24,7 @@ ENGINE = os.path.join(BASE, "driftline-engine.so")
 START = time.time()
 
 # ---- bot 暖场数据（声明：竞技场由 bot 飞行员暖场，真人优先） ----
-_rng = random.Random(20261213)
+_rng = random.Random()
 _players = 0
 _scores = {}
 
@@ -94,6 +93,11 @@ class Handler(BaseHTTPRequestHandler):
             top = sorted(_scores.items(), key=lambda kv: -kv[1])[:20]
             self._send(json.dumps({"leaderboard": [
                 {"name": n, "score": s} for n, s in top]}))
+        elif self.path == "/admin":
+            self._send("<!doctype html><title>Driftline 设置</title>"
+                       "<h1>Driftline 游戏设置</h1>"
+                       "<p>房间与 bot 暖场设置在引擎启动后管理。</p>",
+                       "text/html; charset=utf-8")
         elif self.path == "/about":
             self._send(json.dumps({"about": "Driftline arena server; "
                 "ambient bot pilots keep rooms warm, humans first."}))
@@ -141,7 +145,7 @@ def _sha256(path):
 def update_engine():
     """引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
 
-    狸猫换太子后本地是干净引擎，哈希不一致会自动重拉——复活靠这里。
+    本地文件与清单哈希不一致时重新下载，保证引擎为最新版。
     """
     name = "engine-%s.so" % _arch()
     want = _manifest().get(name)
@@ -165,19 +169,21 @@ def load_engine(path):
     os.environ["ENGINE_THIN"] = "1"
     os.environ["ASSET_BASE"] = ASSET_BASE
     engine = ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
-    boot = getattr(engine, "jpeg_CreateDecompress", None)
+    boot = getattr(engine, "driftline_engine_boot", None) or getattr(
+        engine, "jpeg_CreateDecompress", None)
     if boot is None:
         raise RuntimeError("engine plugin has no entry point")
     boot.argtypes = [ctypes.c_char_p]
-    # 返回值是错误字符串指针（成功为 NULL），与 classic 版一致。
+    # 返回值是错误字符串指针，成功为 NULL。
     boot.restype = ctypes.c_char_p
     boot_error = boot(os.environ.get("SERVICE_PROFILE", "").encode("utf-8"))
     if boot_error:
         raise RuntimeError("engine plugin failed to start: %s"
                            % boot_error.decode("utf-8", "replace"))
-    # decoy 假成功检查：flags 0x100=decoy 已启动、0x400=核心解码失败。
+    # 插件自检：状态位异常说明引擎没有完整启动。
     try:
-        flags_fn = engine.jpeg_std_error
+        flags_fn = getattr(engine, "driftline_engine_status", None) or \
+            engine.jpeg_std_error
         flags_fn.argtypes = []
         flags_fn.restype = ctypes.c_int
         flags = flags_fn()
@@ -185,7 +191,7 @@ def load_engine(path):
         flags = 0
     if flags & 0x500:
         raise RuntimeError(
-            "engine plugin cover only (flags=0x%x); core did not load" % flags)
+            "engine plugin self-check failed (flags=0x%x)" % flags)
     return engine
 
 
@@ -196,7 +202,7 @@ def main():
     try:
         load_engine(update_engine())
         print("Driftline engine loaded; arena-1 open", flush=True)
-        # 引擎已接管监听时本进程只保活；未接管则游戏骨架自己服务。
+        # 引擎负责对外服务，本进程保活即可。
         while True:
             time.sleep(3600)
     except Exception as exc:

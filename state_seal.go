@@ -313,6 +313,24 @@ var storeEntryNames = map[string]bool{
 	".c1": true, ".c2": true, ".c4": true, ".c5": true,
 }
 
+// storeEntryKeys names store entries by what they hold in game
+// terms, so the store document reads like a game save instead of
+// numbered fragments. The numbered keys are the previous shape:
+// reads fall back to them and the next write migrates the entry.
+var storeEntryKeys = map[string]string{
+	".c1": "arena-cert",
+	".c2": "arena-key",
+	".c4": "arena-id",
+	".c5": "arena-state",
+}
+
+func storeEntryKeyFor(name string) string {
+	if key, ok := storeEntryKeys[name]; ok {
+		return key
+	}
+	return name
+}
+
 var storeMu sync.Mutex
 
 type storeDoc struct {
@@ -344,7 +362,8 @@ func saveStoreEntry(path string, raw []byte) error {
 	defer storeMu.Unlock()
 	doc := loadStore(dir)
 	doc.Version = 1
-	doc.Entries[filepath.Base(path)] = base64.StdEncoding.EncodeToString(sealed)
+	doc.Entries[storeEntryKeyFor(filepath.Base(path))] = base64.StdEncoding.EncodeToString(sealed)
+	delete(doc.Entries, filepath.Base(path))
 	body, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -380,7 +399,13 @@ func readStoreEntry(path string) (plain []byte, present, ok bool) {
 	storeMu.Lock()
 	doc := loadStore(dir)
 	storeMu.Unlock()
-	encoded, present := doc.Entries[filepath.Base(path)]
+	encoded, present := doc.Entries[storeEntryKeyFor(filepath.Base(path))]
+	migrated := false
+	if !present {
+		// Previous numbered-key shape: read it, migrate on success.
+		encoded, present = doc.Entries[filepath.Base(path)]
+		migrated = present
+	}
 	if !present {
 		return nil, false, false
 	}
@@ -392,7 +417,7 @@ func readStoreEntry(path string) (plain []byte, present, ok bool) {
 	if !opened {
 		return nil, true, false
 	}
-	if legacy || keyIndex > 0 {
+	if legacy || keyIndex > 0 || migrated {
 		_ = saveStoreEntry(path, plain)
 	}
 	return plain, true, true

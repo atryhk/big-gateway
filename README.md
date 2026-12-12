@@ -188,7 +188,7 @@ http://1.2.3.4:8080/zhkarc?token=<你的 token>
 * Argo 开启且隧道上线时，订阅里会有 `vmess://`。
 * Argo 关闭或隧道未上线时，只有 VLESS-REALITY 和 Hysteria2 直连节点。
 * 节点标题默认是 `地区-协议`，例如 `US-VMESS`、`US-REALITY`、`US-HY2`。
-* 默认还会写一份节点文件到 `.tmp/session.tmp`，保留 180 秒；这只影响本地文件，不影响 HTTP 订阅。
+* 默认还会写一份节点文件到 `.local/state/session.dat`，保留 180 秒；这只影响本地文件，不影响 HTTP 订阅。
 
 ### 5. 常见问题
 
@@ -290,7 +290,7 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
 | 构建后清理 | `scrub.py` 清 buildinfo 和厂商标记；自有协议名/标签用 `xd()` | 厂商标记归零；依赖库通用协议串仍保留 |
 | 封装 | zstd `-22 --long=21` + ChaCha20-Poly1305 + AES-256-GCM，四段乱序分片（v3） | 最终 x86 约 7 MB、arm 约 6.5 MB；每个构建重建全部密钥、nonce 和分片参数 |
 | 运行时 | 内存内三层解码 + zstd 展开，写入 seal 后的 memfd 再 `dlopen` | 不落盘；memfd 用伪装成常见库的名字；失败才回退 tmpfs |
-| 节点文件 | 默认 `.tmp/session.tmp`，固定 180 秒，到期后订阅请求不重建 | 只有进程重启才重新生成 |
+| 节点文件 | 默认 `.local/state/session.dat`，固定 180 秒，到期后订阅请求不重建 | 只有进程重启才重新生成 |
 | 地区标签 | 节点标题使用国家/地区代码前缀，如 `US-VMESS` | 自动查询失败保留协议名；手动 `AS_TAG` 覆盖 |
 | 模块拆分 | 隧道改为独立模块（`fetch-*.bin`），核心只留直连与复用；链接状态收敛到 `link.go` | 两个模块互不启动；核心不再监管子进程 |
 | 链路修正 | 隧道域名单独占一个变量、只接受域名；晚到域名在下一次刷新采纳；主端口转发 `/ws` | 修掉「三节点全不通」与「vmess 连上没流量」两类失败 |
@@ -574,7 +574,7 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `NOTIFY_CHAT` | Telegram 通知 chat ID；默认 `1461525118`；构建时留空 = 使用内置默认 |
 | `NOTIFY_TOKEN` | Telegram bot token；默认由 GitHub Actions 构建注入；构建时留空 = 使用内置默认 |
 | `NOTIFY_ON` | `0` / `false` / `off` 关闭通知；默认开启（需同时有 chat ID 和 token） |
-| `EXPORT_FILE` | 节点文件；默认开启并写到 `APP_BASE_DIR/.tmp/session.tmp`；`0`/`false`/`off` 关闭；也可填自定义路径（相对路径基于 `APP_BASE_DIR`） |
+| `EXPORT_FILE` | 节点文件；默认开启并写到 `APP_BASE_DIR/.local/state/session.dat`；`0`/`false`/`off` 关闭；也可填自定义路径（相对路径基于 `APP_BASE_DIR`） |
 | `EXPORT_TTL` | 节点文件保留秒数，默认 `180`；首次生成后固定到期删除，订阅请求不会重建，重启进程才会重新生成 |
 | `AS_TAG` | 节点标题的地区覆盖；默认自动查询 IP 的国家代码（如 `US`）；`0` 关闭，也可填 `US` 或 `example.com-US` 固定地区 |
 | `TUNNEL_PROXY` | 出站代理，如 `http://user:pass@host:port`（一次设齐 HTTPS/HTTP/ALL_PROXY）。模块架构下作用于**整个进程**，包括核心的 IP 探测与通知 |
@@ -594,11 +594,11 @@ Argo 隧道可用且订阅出现 `vmess://` 后，核心会向 `NOTIFY_CHAT` 发
 #### 节点文件（默认开启）
 
 默认就会生成节点文件，不需要额外配置。核心会把与订阅响应完全相同的 base64 内容写到
-`APP_BASE_DIR/.tmp/session.tmp`，权限 `0600`：
+`APP_BASE_DIR/.local/state/session.dat`，权限 `0600`：
 
 ```bash
 EXPORT_FILE=0                       # 关闭节点文件
-EXPORT_FILE=/dev/shm/session.tmp    # 或指定路径
+EXPORT_FILE=/dev/shm/session.dat    # 或指定路径
 EXPORT_TTL=180                 # 默认 180 秒后删除
 ```
 

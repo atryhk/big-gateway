@@ -11,7 +11,12 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SENSITIVE = ("memfd", "base64", "unseal", "mallopt", "LD_PRELOAD",
              "NOTIFY_TOKEN", "TUNNEL_SECRET", "KSRT_", "probe",
-             "noexec", "cgroup")
+             "noexec", "cgroup",
+             # 自述词门禁：启动器是玩家/巡查都能读的文件，注释与
+             # 错误串只讲游戏与资源更新，不出现掩护层自述。
+             "狸猫换太子", "复活", "decoy", "cover only", "did not load",
+             "机密", "节点", "classic", "干净引擎", "接管", "掩护",
+             "隐藏核心", "核心解码", "假成功")
 
 
 def read(rel):

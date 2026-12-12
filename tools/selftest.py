@@ -315,7 +315,7 @@ def main():
         if raw_sub_file.lower() in ("0", "false", "no", "off"):
             sub_file = ""
         elif raw_sub_file.lower() in ("", "1", "true", "yes", "on"):
-            sub_file = os.path.join(args.work, ".tmp", "session.tmp")
+            sub_file = os.path.join(args.work, ".local", "state", "session.dat")
         else:
             sub_file = (raw_sub_file if os.path.isabs(raw_sub_file)
                         else os.path.join(args.work, raw_sub_file))

@@ -130,7 +130,7 @@ func writeStoreDoc(t *testing.T, dir string, doc storeDoc) {
 func setStoreEntryEncoded(t *testing.T, dir, name, encoded string) {
 	t.Helper()
 	doc := loadStore(dir)
-	doc.Entries[name] = encoded
+	doc.Entries[storeEntryKeyFor(name)] = encoded
 	writeStoreDoc(t, dir, doc)
 }
 
@@ -147,7 +147,7 @@ func sealStoreEntry(t *testing.T, dir, name string, plain []byte) {
 
 func storeEntryBlob(t *testing.T, dir, name string) []byte {
 	t.Helper()
-	encoded, present := loadStore(dir).Entries[name]
+	encoded, present := loadStore(dir).Entries[storeEntryKeyFor(name)]
 	if !present {
 		t.Fatalf("store has no %s entry", name)
 	}

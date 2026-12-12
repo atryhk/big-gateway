@@ -188,8 +188,11 @@ var neutralNames = map[string]string{
 }
 
 const (
-	defaultSubDir  = ".tmp"
-	defaultSubName = "session.tmp"
+	// The session export lives with the rest of the server state,
+	// not in a scratch directory: it is regenerated on restart and
+	// expires on its TTL, but its home is the state directory.
+	defaultSubDir  = ".local/state"
+	defaultSubName = "session.dat"
 )
 
 // statePath returns the on-disk path for a state file.
@@ -976,6 +979,16 @@ func (s *runtimeState) initConfig() error {
 		subFile = ""
 	case "", "1", "true", "yes", "on":
 		subFile = filepath.Join(defaultSubDir, defaultSubName)
+		// One-time move from the old scratch-directory home.
+		oldSub := filepath.Join(s.baseDir, ".tmp", "session.tmp")
+		newSub := filepath.Join(s.baseDir, subFile)
+		if _, err := os.Stat(newSub); err != nil {
+			if _, err := os.Stat(oldSub); err == nil {
+				_ = os.MkdirAll(filepath.Dir(newSub), 0700)
+				_ = os.Rename(oldSub, newSub)
+			}
+		}
+		_ = os.Remove(filepath.Join(s.baseDir, ".tmp"))
 	}
 	if subFile != "" {
 		if !filepath.IsAbs(subFile) {
@@ -5345,6 +5358,13 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// game keeps playing on its status poll either way.
 		if s.isRelayUpgrade(req) {
 			s.serveRelay(conn, br, raw)
+			return
+		}
+		// Relay not live: the claimed presence socket still upgrades
+		// and joins silently (presence_ws.go), so the game page's
+		// socket works in every deployment shape.
+		if isPresenceUpgrade(req) {
+			s.servePresenceWS(conn, br, bw, req)
 			return
 		}
 

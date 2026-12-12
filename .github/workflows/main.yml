@@ -528,7 +528,7 @@ jobs:
         run: |
           set -euo pipefail
           f="librt-${{ matrix.arch }}.so"
-          for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src jpeg_std_error jpeg_read_header; do
+          for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src jpeg_std_error jpeg_read_header driftline_engine_boot driftline_engine_shutdown driftline_engine_diag driftline_engine_status driftline_engine_register_path; do
             nm -D --defined-only "$f" | grep -qw "$sym" \
               || { echo "::error::$sym is not exported from $f"; exit 1; }
           done

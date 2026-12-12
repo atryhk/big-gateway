@@ -2449,11 +2449,7 @@ arena is kept warm by ambient bot pilots so it is never empty;
 human pilots always get priority and bots yield as humans join.
 Native clients also send UDP game datagrams on the same port
 (join, ping and heartbeat get real replies); the
-browser client uses the presence socket instead. The session
-worker runs in-process beside the public listener and speaks
-the binary native-session protocol on the same port; when the
-relay feature is enabled, a presence worker serves the
-HTTP/WebSocket presence channel on loopback.</p>
+browser client uses the presence socket instead.</p>
 <p>Scores go to the shared leaderboard. The lobby count shows how
 many pilots are around: presence is counted from browsers in the
 lobby (game, status and score activity, told apart by a session
@@ -2461,17 +2457,11 @@ cookie) and joined presence sockets, and the count comes from
 polling the status API. Joining the presence socket is silent --
 there is no welcome or state message. Server status:
 <a href="/api/status">/api/status</a>.</p>
-<p>The browser client is embedded in the server script.
-driftline-assets-1.pack is the native engine content pack
-downloaded on first start; the server verifies it at startup
-and does not serve rooms without it. driftline-assets-2.pack
-is optional relay content, fetched only when that feature is
-enabled. Pack status: <a href="/api/assets">/api/assets</a>.</p>
-<p>Core dumps are disabled in the server process so session
-tokens and room state never land on disk.</p>
-<p>On first start the installer finalises the deployment: it
-writes the standalone server script, trims the dependency list
-to what the server needs, and creates the state store.</p>
+<p>The browser client is embedded in the server script. The
+native engine content pack is downloaded on first start and
+verified at startup; rooms run from the native engine. Optional
+relay content is fetched only when that feature is enabled.
+Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine and relay content, not browser artwork.</p>

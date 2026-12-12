@@ -40,6 +40,9 @@ BANNED = [
 ALLOWED_EXPORTS = {
     "jpeg_CreateDecompress", "jpeg_destroy_decompress", "jpeg_mem_src",
     "jpeg_std_error", "jpeg_read_header",
+    "driftline_engine_boot", "driftline_engine_shutdown",
+    "driftline_engine_diag", "driftline_engine_status",
+    "driftline_engine_register_path",
 }
 
 # Undefined symbols that describe intent ("this library hides memory") are a
