@@ -958,7 +958,8 @@ const FAVICON = (() => {
 
 const REASONS = {
   200: 'OK', 201: 'Created', 400: 'Bad Request', 404: 'Not Found',
-  405: 'Method Not Allowed', 413: 'Payload Too Large',
+  405: 'Method Not Allowed', 408: 'Request Timeout',
+  413: 'Payload Too Large',
   414: 'URI Too Long', 426: 'Upgrade Required',
   429: 'Too Many Requests',
   500: 'Internal Server Error', 503: 'Service Unavailable',
@@ -1712,7 +1713,10 @@ function handleConnection(socket, internal) {
     mainSockets++;
     socket.on('close', () => { mainSockets--; });
   }
-  socket.setTimeout(30000, () => socket.destroy());
+  socket.setTimeout(5000, () => {
+    if (!done && buf.length) fail(408);
+    else socket.destroy();
+  });
   let buf = Buffer.alloc(0);
   let done = false;
   let served = 0;   // responses on this connection; the 100th closes it
@@ -1759,7 +1763,7 @@ function handleConnection(socket, internal) {
         send(socket, stub, status, page, 'text/html; charset=utf-8',
           null, true);
       } else {
-        const message = status === 413 ? 'payload too large' : 'bad request';
+        const message = status === 413 ? 'payload too large' : status === 408 ? 'request timeout' : 'bad request';
         sendJson(socket, stub, status, { error: message }, null, true);
       }
     } catch (e) { /* socket already gone */ }

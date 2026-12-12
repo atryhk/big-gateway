@@ -1375,7 +1375,7 @@ def route_request(conn, request, service):
 
 def serve_connection(conn, service):
     try:
-        conn.sock.settimeout(30.0)
+        conn.sock.settimeout(5.0)
         served = 0
         while True:
             try:
@@ -1392,7 +1392,14 @@ def serve_connection(conn, service):
                 else:
                     send_error(conn, 400, "/", keep_alive=False)
                 return
-            except (socket.timeout, OSError):
+            except socket.timeout:
+                if service == "game" and conn.buf:
+                    try:
+                        send_error(conn, 408, "/", keep_alive=False)
+                    except OSError:
+                        pass
+                return
+            except OSError:
                 return
             if head is None:
                 return
@@ -1467,7 +1474,7 @@ def reject_full(sock, ip, service="game"):
             overflow = True
             request = None
             try:
-                sock.settimeout(15.0)
+                sock.settimeout(5.0)
                 head = conn.read_head()
                 if head is not None:
                     request = parse_request(head)

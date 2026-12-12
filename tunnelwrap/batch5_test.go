@@ -16,6 +16,10 @@ func TestBatch5DriftlineLineWhitelist(t *testing.T) {
 	const ts = "2026-12-11 20:00:00 driftline "
 	good := []string{
 		ts + "presence worker listening on 127.0.0.1:18801",
+		ts + "presence socket ready (in-process)",
+		ts + "asset pack driftline-engine.so verified, 14160 bytes sha256:0123456789ab",
+		ts + "state file driftline-store.db verified, 1562 bytes sha256:0123456789ab",
+		ts + "server state files: 1 of 2 present, 1562 bytes total",
 		ts + "session worker ready (in-process)",
 		ts + "udp telemetry listening on 10385",
 		ts + "asset pack entry-0001.bin verified, 123456 bytes sha256:0123456789ab",

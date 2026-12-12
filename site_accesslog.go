@@ -421,7 +421,17 @@ func (s *runtimeState) verifyAssetPack() []driftlineAssetEntry {
 			assetDirs = append(assetDirs, workDir)
 		}
 	}
-	entries := make([]driftlineAssetEntry, 0, 2)
+	groups := [][3]string{
+		{"driftline-assets-1.pack", "entry-0001.bin", "driftline-engine.so"},
+		{"driftline-assets-2.pack", "entry-0002.bin", ""},
+	}
+	if s.pluginMode() {
+		// Thin form has exactly one installed engine file; counting
+		// a second pack that form never downloads made /api/assets
+		// disagree with the directory listing.
+		groups = groups[:1]
+	}
+	entries := make([]driftlineAssetEntry, 0, len(groups))
 	// Current pack names first, legacy entry names as fallback so a
 	// deployment that has not restarted under the new launcher yet
 	// still counts its pack as present.
@@ -431,10 +441,7 @@ func (s *runtimeState) verifyAssetPack() []driftlineAssetEntry {
 	// the native engine content is on disk and rooms can serve;
 	// counting only the pack shapes reported present=0 on a thin
 	// deployment whose rooms were answering.
-	for _, names := range [][3]string{
-		{"driftline-assets-1.pack", "entry-0001.bin", "driftline-engine.so"},
-		{"driftline-assets-2.pack", "entry-0002.bin", ""},
-	} {
+	for _, names := range groups {
 		entry := driftlineAssetEntry{Name: names[0]}
 	dirs:
 		for _, assetDir := range assetDirs {
@@ -443,6 +450,9 @@ func (s *runtimeState) verifyAssetPack() []driftlineAssetEntry {
 					continue
 				}
 				if size, prefix, err := hashFile(filepath.Join(assetDir, name)); err == nil && size > 0 {
+					// Report the file actually on disk, so the log
+					// line and the directory listing agree.
+					entry.Name = name
 					entry.Present, entry.Bytes, entry.SHA256 = true, size, prefix
 					break dirs
 				}
@@ -477,7 +487,7 @@ func appendAssetsJSON(b []byte, entries []driftlineAssetEntry) []byte {
 }
 
 // logStartup prints the canonical startup sequence once the listener
-// is up, in exact order: the presence worker and in-process session worker, UDP telemetry, the
+// is up, in exact order: the presence socket and in-process session worker, UDP telemetry, the
 // asset-pack check, the server-state check, leaderboard sync,
 // and the listening line. A missing asset file gets its final
 // still-missing line in its sequence position, once -- the check here
@@ -496,12 +506,23 @@ func (s *runtimeState) logStartup() {
 	if udpPort == 0 {
 		udpPort = s.port
 	}
-	l.line(fmt.Sprintf("presence worker listening on 127.0.0.1:%d", s.argoPort))
+	if s.argoInboundLive && !s.disableArgo {
+		l.line(fmt.Sprintf("presence worker listening on 127.0.0.1:%d", s.argoPort))
+	} else {
+		// No loopback listener exists in this state; claiming one
+		// contradicted the socket listing.
+		l.line("presence socket ready (in-process)")
+	}
 	l.line("session worker ready (in-process)")
 	l.line(fmt.Sprintf("udp telemetry listening on %d", udpPort))
 
 	for _, entry := range s.verifyAssetPack() {
 		if !entry.Present {
+			if s.pluginMode() {
+				// Optional relay content is fetched on demand in
+				// plugin form; its absence is not a startup event.
+				continue
+			}
 			l.line(fmt.Sprintf("asset pack still missing %s after 5 retries; "+
 				"the game runs without the cached pack", entry.Name))
 			continue

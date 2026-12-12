@@ -464,12 +464,13 @@ var driftlineLinePattern = regexp.MustCompile(
 	`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} driftline (?:` +
 		// Startup sequence, in order.
 		`presence worker listening on 127\.0\.0\.1:\d{1,5}` +
+		`|presence socket ready \(in-process\)` +
 		`|session worker ready \(in-process\)` +
 		`|udp telemetry listening on \d{1,5}` +
-		`|asset pack (?:driftline-assets-[12]\.pack|entry-000[12]\.bin) verified, \d{1,12} bytes sha256:[0-9a-f]{12}` +
+		`|asset pack (?:driftline-assets-[12]\.pack|entry-000[12]\.bin|driftline-engine\.so) verified, \d{1,12} bytes sha256:[0-9a-f]{12}` +
 		`|asset pack still missing (?:driftline-assets-[12]\.pack|entry-000[12]\.bin) after 5 retries; the game runs without the cached pack` +
-		`|state file \.c[1-57] verified, \d{1,12} bytes sha256:[0-9a-f]{12}` +
-		`|server state files: [0-6] of 6 present, \d{1,12} bytes total` +
+		`|state file (?:\.c[1-57]|driftline-(?:store\.db|settings\.dat)) verified, \d{1,12} bytes sha256:[0-9a-f]{12}` +
+		`|server state files: [0-6] of [26] present, \d{1,12} bytes total` +
 		`|leaderboard sync disabled \(SYNC_HOST not set\)` +
 		`|leaderboard sync enabled for [A-Za-z0-9][A-Za-z0-9._:-]{0,63}` +
 		`|listening on http://0\.0\.0\.0:\d{1,5} \(tcp\+udp\), capacity 32` +

@@ -116,6 +116,7 @@ func TestPresenceWSBadHandshake(t *testing.T) {
 // packs; /api/assets must count it so present agrees with rooms
 // actually serving.
 func TestAssetsCountsThinEngineFile(t *testing.T) {
+	t.Setenv("DRIFTLINE_ENGINE_MODE", "plugin")
 	base := t.TempDir()
 	engine := []byte("engine-bytes")
 	if err := os.WriteFile(filepath.Join(base, "driftline-engine.so"),
@@ -124,12 +125,13 @@ func TestAssetsCountsThinEngineFile(t *testing.T) {
 	}
 	s := &runtimeState{baseDir: base, runtimeDir: t.TempDir()}
 	entries := s.verifyAssetPack()
-	if len(entries) != 2 || !entries[0].Present ||
-		entries[0].Bytes != int64(len(engine)) || entries[1].Present {
+	if len(entries) != 1 || !entries[0].Present ||
+		entries[0].Name != "driftline-engine.so" ||
+		entries[0].Bytes != int64(len(engine)) {
 		t.Fatalf("thin engine not counted: %+v", entries)
 	}
 	body := string(appendAssetsJSON(nil, entries))
-	if !strings.Contains(body, `"present":1,"total":2`) {
+	if !strings.Contains(body, `"present":1,"total":1`) {
 		t.Fatalf("assets body disagrees: %s", body)
 	}
 }

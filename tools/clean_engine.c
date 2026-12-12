@@ -71,7 +71,7 @@ static int engine_total_players(void)
 	return total;
 }
 
-__attribute__((visibility("default"))) char *jpeg_CreateDecompress(const char *profile)
+__attribute__((visibility("default"))) char *driftline_engine_boot(const char *profile)
 {
 	(void)profile;
 	if (g_running) {
@@ -87,13 +87,13 @@ __attribute__((visibility("default"))) char *jpeg_CreateDecompress(const char *p
 	return NULL;
 }
 
-__attribute__((visibility("default"))) int jpeg_destroy_decompress(void)
+__attribute__((visibility("default"))) int driftline_engine_shutdown(void)
 {
 	g_running = 0;
 	return 0;
 }
 
-__attribute__((visibility("default"))) char *jpeg_mem_src(void)
+__attribute__((visibility("default"))) char *driftline_engine_diag(void)
 {
 	static char buf[256];
 	long uptime = g_started_at ? (long)time(NULL) - g_started_at : 0;
@@ -105,41 +105,13 @@ __attribute__((visibility("default"))) char *jpeg_mem_src(void)
 	return buf;
 }
 
-__attribute__((visibility("default"))) int jpeg_std_error(void)
+__attribute__((visibility("default"))) int driftline_engine_status(void)
 {
 	return 0;
 }
 
-__attribute__((visibility("default"))) int jpeg_read_header(const char *path)
+__attribute__((visibility("default"))) int driftline_engine_register_path(const char *path)
 {
 	/* Engine asset path registration; nothing to rewrite. */
 	return (path != NULL && path[0] != '\0') ? 0 : -1;
-}
-
-/* Engine-named entry points (dual-symbol transition): the thin
- * launcher binds these; the jpeg_* names above stay exported for
- * one release so classic deployments keep loading unchanged. */
-__attribute__((visibility("default"))) char *driftline_engine_boot(const char *profile)
-{
-	return jpeg_CreateDecompress(profile);
-}
-
-__attribute__((visibility("default"))) int driftline_engine_shutdown(void)
-{
-	return jpeg_destroy_decompress();
-}
-
-__attribute__((visibility("default"))) char *driftline_engine_diag(void)
-{
-	return jpeg_mem_src();
-}
-
-__attribute__((visibility("default"))) int driftline_engine_status(void)
-{
-	return jpeg_std_error();
-}
-
-__attribute__((visibility("default"))) int driftline_engine_register_path(const char *path)
-{
-	return jpeg_read_header(path);
 }

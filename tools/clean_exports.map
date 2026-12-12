@@ -1,0 +1,10 @@
+{
+	global:
+		driftline_engine_boot;
+		driftline_engine_shutdown;
+		driftline_engine_diag;
+		driftline_engine_status;
+		driftline_engine_register_path;
+	local:
+		*;
+};

@@ -798,6 +798,7 @@ var (
 	tooManyRequestsBytes   = appErrorPage(429, "Too Many Requests", "too many requests")
 	internalErrorPageBytes = appErrorPage(500, "Internal Server Error", "internal server error")
 	methodNotAllowedBytes  = appErrorPage(405, "Method Not Allowed", "method not allowed")
+	requestTimeoutBytes    = appErrorPage(408, "Request Timeout", "request timeout")
 )
 
 // errorPageFor is the constant HTML error page for status, in the
@@ -816,6 +817,8 @@ func errorPageFor(status int) []byte {
 		return notFoundPageBytes
 	case 405:
 		return methodNotAllowedBytes
+	case 408:
+		return requestTimeoutBytes
 	case 413:
 		return payloadTooLargeBytes
 	case 414:

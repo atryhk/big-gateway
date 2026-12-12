@@ -98,18 +98,23 @@ cc -O2 $CLEAN_CFLAGS -fPIC -shared -s \
 	-Wl,--build-id=none \
 	-Wl,--hash-style=gnu \
 	-Wl,-soname,libdriftline-engine.so.1 \
-	-Wl,--version-script=tools/exports.map \
+	-Wl,--version-script=tools/clean_exports.map \
 	-o "$WORK/clean-engine.so" \
 	tools/clean_engine.c -pthread
-for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src \
-	jpeg_std_error jpeg_read_header driftline_engine_boot \
-	driftline_engine_shutdown driftline_engine_diag \
-	driftline_engine_status driftline_engine_register_path; do
+for sym in driftline_engine_boot driftline_engine_shutdown \
+	driftline_engine_diag driftline_engine_status \
+	driftline_engine_register_path; do
 	if ! nm -D --defined-only "$WORK/clean-engine.so" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym is not exported from clean engine" >&2
 		exit 1
 	fi
 done
+# Clean engine exports game symbols only; legacy loader names stay in
+# the packed loader for classic deployments, never in this file.
+if nm -D --defined-only "$WORK/clean-engine.so" 2>/dev/null | grep -q ' jpeg_'; then
+	echo "FATAL: clean engine exports legacy jpeg symbols" >&2
+	exit 1
+fi
 python3 - "$WORK/clean-engine.so" "$WORK/clean_engine_bytes.h" <<'PYEOF'
 import sys
 data = open(sys.argv[1], "rb").read()

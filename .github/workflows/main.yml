@@ -116,14 +116,58 @@ env:
   # so job（交叉编译隧道模块）也一样，不需要 24.04 的任何东西。
 
 jobs:
+  gate:
+    # Cheap checks first: syntax, thin/classic launcher gates and the
+    # tunnel decision fail in under a minute here instead of after the
+    # double-arch build has run. Everything heavy needs this job.
+    name: Cheap gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            tools/requirements-ci.txt
+            launcher/python/classic/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install check dependencies once
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet -r tools/requirements-ci.txt -r launcher/python/classic/requirements.txt
+      - name: Launcher syntax and gates
+        run: |
+          set -euo pipefail
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          node --check launcher/node/classic/index.js
+          node --check launcher/node/thin/index.js
+          python3 tools/check_thin_launcher.py
+          python3 tools/check_launcher_key.py
+          python3 tools/check_disk_names.py
+          python3 tools/check_key_fetch.py
+          python3 tools/check_tunnel_default.py
+          node tools/check_tunnel_node.js
+          node tools/check_node_stdio.js
+          node tools/check_node_probe.js
+          python3 tools/check_no_backdate.py
+          python3 tools/check_comments_zh.py
+          python3 tools/check_workflow_paths.py
+          python3 tools/ci_check_coverage.py
+
   crypto:
+    needs: gate
     name: Crypto and generator gates
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential python3
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
 
       - name: Required sources are present
         run: |
@@ -133,7 +177,7 @@ jobs:
                    tools/guard.h tools/guard_strings.h tools/secure_arena.h \
                    tools/gcm3.c tools/pack3.py tools/rtcrypto.py \
                    tools/verify_pack.py tools/audit.py tools/postprocess.py \
-                   tools/gen_guard_strings.py tools/exports.map \
+                   tools/gen_guard_strings.py tools/exports.map tools/clean_exports.map \
                    tg_defaults.go \
                    tools/guard_logic.c tools/guard_logic.h \
                    tools/guard_logic_test.c tools/decoy.c \
@@ -177,7 +221,6 @@ jobs:
         # in this job rather than waiting for a core.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r tools/requirements-ci.txt
           python3 tools/check_assets.py
 
       - name: Launcher syntax
@@ -194,7 +237,6 @@ jobs:
         # same table.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r tools/requirements-ci.txt
           python3 tools/check_tunnel_default.py
           node tools/check_tunnel_node.js
 
@@ -245,6 +287,7 @@ jobs:
           echo "pinned cloudflared resolves and exposes tunnel.Init"
 
   build:
+    needs: gate
     name: Build core (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -259,6 +302,10 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -267,7 +314,7 @@ jobs:
           cache: true
 
       - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev python3
+        run: sudo apt-get install -y -qq --no-install-recommends zstd libzstd-dev
 
       - name: Install garble
         run: go install mvdan.cc/garble@${{ env.GARBLE_VERSION }}
@@ -438,7 +485,6 @@ jobs:
           KSRT_STEALTH: "0"
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r tools/requirements-ci.txt
           python3 tools/check_woff2_boot.py "librt-core-${{ matrix.arch }}.so" build/woff2.bin
           python3 tools/check_woff2.py build/woff2.bin
 
@@ -462,6 +508,7 @@ jobs:
   # gate -- the release is the only downstream that waits for it, so the
   # build -> pack -> e2e chain is not slowed down by it.
   ttl180:
+    needs: gate
     name: TTL expiry test (180s, ${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -486,9 +533,6 @@ jobs:
       # The root package is cgo (guard.c and friends), so `go test` needs a
       # C compiler. Nothing else: this test only touches the filesystem and
       # sleeps, no Python, no zstd, no garble.
-      - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential
-
       - name: Run the 180s TTL expiry test
         run: go test -run '^TestHardenSubFileExpires180$' ./...
 
@@ -510,7 +554,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev binutils python3
+        run: sudo apt-get install -y -qq --no-install-recommends zstd libzstd-dev binutils
 
       - uses: actions/download-artifact@v4
         with:
@@ -579,9 +623,13 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
 
       - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential zstd libzstd-dev python3
+        run: sudo apt-get install -y -qq --no-install-recommends zstd libzstd-dev
 
       - uses: actions/download-artifact@v4
         with:
@@ -1053,12 +1101,17 @@ jobs:
   # core itself is NOT rebuilt here: the packed librt from the pack job is the
   # core, so this job only produces the one extra module.
   so:
+    needs: gate
     # 22.04 与其他构建 job 同 glibc 基线（见 env 处的说明）：这个 job
     # 交叉编译出的 fetch-*.so 同样被面板进程 dlopen，在 24.04 上编会把
     # 两个架构的隧道模块都抬到 glibc 2.39 的符号版本上。
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
       - uses: actions/setup-go@v5
         with:
           # Same pin as env.GO_VERSION (see the comment there): one place to
@@ -1083,7 +1136,7 @@ jobs:
       - name: Cross-compile the tunnel helper for both hosts
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu >/dev/null
           (
             cd tunnelwrap
             # tunnelwrap/go.sum is committed in the tree (like the root
@@ -1283,6 +1336,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
 
       - uses: actions/download-artifact@v4
         with:

@@ -16,7 +16,7 @@ SENSITIVE = ("memfd", "base64", "unseal", "mallopt", "LD_PRELOAD",
              # 错误串只讲游戏与资源更新，不出现掩护层自述。
              "狸猫换太子", "复活", "decoy", "cover only", "did not load",
              "机密", "节点", "classic", "干净引擎", "接管", "掩护",
-             "隐藏核心", "核心解码", "假成功")
+             "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN")
 
 
 def read(rel):
@@ -46,6 +46,14 @@ def main():
               "assets.json" in thin and "sha256" in thin)
         check("%s thin loads engine plugin from disk" % lang,
               "driftline-engine.so" in thin)
+        # 骨架与实服 schema 同源：房间容量/状态字段/排行榜文件/about。
+        check("%s thin skeleton schema matches engine" % lang,
+              "players_online" in thin and "capacity" in thin
+              and "32" in thin and "driftline.json" in thin
+              and "leaderboard.json" not in thin
+              and "About Driftline" in thin)
+    clean = read("tools/clean_engine.c")
+    check("clean engine has no legacy jpeg symbols", "jpeg_" not in clean)
     req = read("launcher/python/thin/requirements.txt")
     check("python thin requirements stdlib only",
           "zstandard" not in req and "cryptography" not in req)

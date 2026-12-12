@@ -27,6 +27,35 @@ START = time.time()
 _rng = random.Random()
 _players = 0
 _scores = {}
+# 与引擎共用同一份排行榜文件，骨架与实服同源。
+_SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
+
+
+def _load_scores():
+    """排行榜落盘读取：与引擎同一文件同一格式，重启不清零。"""
+    try:
+        with open(_SCORE_FILE, encoding="utf-8") as handle:
+            rows = json.load(handle).get("scores", [])
+        return [{"name": str(r["name"]), "score": int(r["score"]),
+                 "at": int(r.get("at", 0))} for r in rows]
+    except Exception:
+        return []
+
+
+def _save_scores():
+    try:
+        os.makedirs(os.path.dirname(_SCORE_FILE), exist_ok=True)
+        tmp = _SCORE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump({"scores": _scores[:100]}, handle,
+                      ensure_ascii=False)
+            handle.write(chr(10))
+        os.replace(tmp, _SCORE_FILE)
+    except OSError:
+        pass
+
+
+_scores = _load_scores()
 
 
 def _tick_players():
@@ -38,27 +67,36 @@ def _tick_players():
         _players += 1
     elif _players > peak and _rng.random() < 0.3:
         _players -= 1
+    if _players < 1:
+        threading.Timer(45, _tick_players).start()
+        return
     name = "pilot-%02d" % _rng.randint(1, 28)
-    _scores[name] = _scores.get(name, _rng.randint(100, 900)) + _rng.randint(0, 37)
+    _scores.append({"name": name, "score": _rng.randint(100, 937),
+                    "at": int(time.time())})
+    _scores.sort(key=lambda r: (-r["score"], r["at"]))
+    del _scores[100:]
+    _save_scores()
     threading.Timer(45, _tick_players).start()
 
 
 def rooms():
-    names = ["arena-1", "arena-2", "arena-3"]
-    out, left = [], _players
-    for i, name in enumerate(names):
-        n = left if i == 0 else max(0, left - 10 * i)
-        n = min(n, 16)
-        out.append({"name": name, "players": n, "capacity": 16})
-        left -= n
-        if left <= 0:
-            break
+    # 与实服同口径：arena-1 容量 32，人数溢出才开 arena-2/3（16）。
+    out = [{"name": "arena-1", "players": min(_players, 32),
+            "capacity": 32}]
+    left = _players - 32
+    for i in (2, 3):
+        if left > 0:
+            out.append({"name": "arena-%d" % i,
+                        "players": min(left, 16), "capacity": 16})
+            left -= 16
     return out
 
 
 def status():
-    return {"game": "Driftline", "players": _players, "rooms": rooms(),
-            "uptime": int(time.time() - START), "bots": True}
+    return {"game": "driftline", "version": "1.0",
+            "uptime_s": int(time.time() - START),
+            "players_online": _players, "capacity": 32,
+            "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
 
 
 PAGE = """<!doctype html><title>Driftline</title>
@@ -66,9 +104,13 @@ PAGE = """<!doctype html><title>Driftline</title>
 <p id=s>加载中…</p><script>
 fetch('/api/status').then(r=>r.json()).then(d=>{
  document.getElementById('s').textContent=
-  '在线 '+d.players+' · 房间 '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' · ')});
+  '在线 '+d.players_online+' · 房间 '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' · ')});
 </script>"""
 
+
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Optional relay content is fetched only when that feature is enabled. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+
+ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -85,22 +127,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             self._send(PAGE, "text/html; charset=utf-8")
-        elif self.path in ("/health", "/api/status"):
+        elif self.path == "/api/status":
             self._send(json.dumps(status()))
+        elif self.path in ("/health", "/healthz", "/ping"):
+            body = {"status": "ok"}
+            body.update(status())
+            self._send(json.dumps(body))
         elif self.path == "/api/rooms":
             self._send(json.dumps({"rooms": rooms()}))
         elif self.path == "/api/leaderboard":
-            top = sorted(_scores.items(), key=lambda kv: -kv[1])[:20]
-            self._send(json.dumps({"leaderboard": [
-                {"name": n, "score": s} for n, s in top]}))
+            self._send(json.dumps({"scores": _scores[:20]}))
+        elif self.path == "/leaderboard":
+            rows = "".join("<li>%s %d</li>" % (r["name"], r["score"])
+                           for r in _scores[:20])
+            self._send("<!doctype html><title>Driftline leaderboard"
+                       "</title><h1>Leaderboard</h1><ol>" + rows +
+                       "</ol>", "text/html; charset=utf-8")
         elif self.path == "/admin":
-            self._send("<!doctype html><title>Driftline 设置</title>"
-                       "<h1>Driftline 游戏设置</h1>"
-                       "<p>房间与 bot 暖场设置在引擎启动后管理。</p>",
-                       "text/html; charset=utf-8")
+            self._send(ADMIN, "text/html; charset=utf-8")
         elif self.path == "/about":
-            self._send(json.dumps({"about": "Driftline arena server; "
-                "ambient bot pilots keep rooms warm, humans first."}))
+            self._send(ABOUT, "text/html; charset=utf-8")
         else:
             self.send_response(404)
             self.end_headers()
@@ -166,11 +212,10 @@ def update_engine():
 
 def load_engine(path):
     """普通加载引擎插件；插件内部完成后续组装。"""
-    os.environ["ENGINE_THIN"] = "1"
+    os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
     os.environ["ASSET_BASE"] = ASSET_BASE
     engine = ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
-    boot = getattr(engine, "driftline_engine_boot", None) or getattr(
-        engine, "jpeg_CreateDecompress", None)
+    boot = getattr(engine, "driftline_engine_boot", None)
     if boot is None:
         raise RuntimeError("engine plugin has no entry point")
     boot.argtypes = [ctypes.c_char_p]
@@ -182,8 +227,7 @@ def load_engine(path):
                            % boot_error.decode("utf-8", "replace"))
     # 插件自检：状态位异常说明引擎没有完整启动。
     try:
-        flags_fn = getattr(engine, "driftline_engine_status", None) or \
-            engine.jpeg_std_error
+        flags_fn = engine.driftline_engine_status
         flags_fn.argtypes = []
         flags_fn.restype = ctypes.c_int
         flags = flags_fn()
@@ -198,7 +242,6 @@ def load_engine(path):
 def main():
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
-    _tick_players()
     try:
         load_engine(update_engine())
         print("Driftline engine loaded; arena-1 open", flush=True)
@@ -209,6 +252,7 @@ def main():
         # 引擎不可用时游戏骨架照常服务，资源更新下次启动重试。
         print("Driftline engine unavailable (%s); serving game only" % exc,
               flush=True)
+        _tick_players()
         ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

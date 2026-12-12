@@ -210,7 +210,7 @@ func TestBlue5RetiredTimeoutWiring(t *testing.T) {
 	for _, want := range []string{
 		"def read_body",              // body consumption before routing
 		"HTTP/1.1 100 Continue",      // Expect handling
-		"conn.sock.settimeout(30.0)", // head/body window
+		"conn.sock.settimeout(5.0)",  // head window
 		"conn.sock.settimeout(15.0)", // idle keep-alive window
 		"MAX_HEAD_TOTAL = 32768",     // head size limit
 		"MAX_HEAD_LINE = 8192",       // line size limit
@@ -224,7 +224,7 @@ func TestBlue5RetiredTimeoutWiring(t *testing.T) {
 		"handleConnection",        // one loop owns every head
 		"parseHead",               // head classifier
 		"HTTP/1.1 100 Continue",   // Expect handling
-		"socket.setTimeout(30000", // head/body deadline
+		"socket.setTimeout(5000", // head deadline
 		"MAX_HEAD = 32768",        // head size limit
 		"MAX_LINE = 8192",         // line size limit
 	} {

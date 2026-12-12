@@ -3552,7 +3552,7 @@ const (
 	maxHeaderLine   = 8 << 10
 	maxRequestsConn = 100
 	idleKeepAlive   = 65 * time.Second
-	headReadTimeout = 15 * time.Second
+	headReadTimeout = 5 * time.Second
 	writeTimeout    = 30 * time.Second
 
 	// Score submission: the body cap, and how much of an oversized or
@@ -4424,6 +4424,8 @@ func reasonPhrase(status int) string {
 		return "Not Found"
 	case 405:
 		return "Method Not Allowed"
+	case 408:
+		return "Request Timeout"
 	case 413:
 		return "Payload Too Large"
 	case 414:
@@ -4712,6 +4714,8 @@ func errorName(status int) string {
 		return "not found"
 	case 405:
 		return "method not allowed"
+	case 408:
+		return "request timeout"
 	case 413:
 		return "payload too large"
 	case 414:
@@ -5340,6 +5344,9 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 			if err == errBadRequest {
 				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				s.writeError(bw, nil, 400, false)
+			} else if isTimeoutErr(err) {
+				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+				s.writeError(bw, nil, 408, false)
 			}
 			return
 		}

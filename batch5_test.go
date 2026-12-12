@@ -86,7 +86,7 @@ func TestBatch5StartupSequence(t *testing.T) {
 	s.logStartup()
 	s.logStartup() // once only: a retried boot must not repeat it
 	want := []string{
-		"presence worker listening on 127.0.0.1:18801",
+		"presence socket ready (in-process)",
 		"session worker ready (in-process)",
 		"udp telemetry listening on 10385",
 		fmt.Sprintf("asset pack driftline-assets-1.pack verified, %d bytes sha256:%s",
@@ -121,7 +121,7 @@ func TestBatch5StartupMissingAssetAndSyncHost(t *testing.T) {
 	s.logStartup()
 	got := batch5Messages(t, buf.String())
 	want := []string{
-		"presence worker listening on 127.0.0.1:18802",
+		"presence socket ready (in-process)",
 		"session worker ready (in-process)",
 		"udp telemetry listening on 8080",
 		"asset pack still missing driftline-assets-1.pack after 5 retries; " +

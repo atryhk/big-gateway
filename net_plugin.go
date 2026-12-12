@@ -5,7 +5,7 @@ package main
 // In a thin deployment the launcher is a plain game-server skeleton: it
 // downloads the engine plugin, loads it, and stops there. Nobody is left
 // to run the relay connector the way the classic launcher does, so the
-// core does it itself when ENGINE_THIN=1:
+// core does it itself in plugin engine mode:
 //
 //   - the relay state comes from the same relay.want signal file the
 //     admin panel already writes for the classic launcher watcher;
@@ -17,7 +17,7 @@ package main
 //     refreshSubscription adopts the host and publishes the node;
 //   - turning it off calls cf_stop and writes LINK_FAIL=off.
 //
-// Classic deployments never set ENGINE_THIN and are untouched.
+// Classic deployments never set the plugin mode and are untouched.
 
 import (
 	"crypto/sha256"
@@ -250,9 +250,17 @@ func (m *netManager) watchHost(runID int) {
 	}
 }
 
-// netPluginManager is the ENGINE_THIN entry point, started from rt0.
+// pluginMode reports the thin form: the launcher loaded the engine
+// plugin from disk instead of a cached asset pack.
+func (s *runtimeState) pluginMode() bool {
+	return os.Getenv("DRIFTLINE_ENGINE_MODE") == "plugin" ||
+		s.getEnv("DRIFTLINE_ENGINE_MODE", "") == "plugin" ||
+		os.Getenv("ENGINE_THIN") == "1" || s.getEnv("ENGINE_THIN", "") == "1"
+}
+
+// netPluginManager is the plugin-mode entry point, started from rt0.
 func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
-	if os.Getenv("ENGINE_THIN") != "1" && s.getEnv("ENGINE_THIN", "") != "1" {
+	if !s.pluginMode() {
 		return
 	}
 	m := &netManager{s: s}
