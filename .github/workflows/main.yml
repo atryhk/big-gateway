@@ -1136,7 +1136,7 @@ jobs:
       - name: Cross-compile the tunnel helper for both hosts
         run: |
           set -euo pipefail
-          sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross >/dev/null
           (
             cd tunnelwrap
             # tunnelwrap/go.sum is committed in the tree (like the root
