@@ -33,7 +33,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "launcher"))
+sys.path.insert(0, os.path.join(ROOT, "launcher", "python", "keep"))
 sys.path.insert(0, HERE)
 
 # Import only the helpers; importing app.py runs the module docstring and the
@@ -41,7 +41,7 @@ sys.path.insert(0, HERE)
 import importlib.util
 
 spec = importlib.util.spec_from_file_location(
-    "applauncher", os.path.join(ROOT, "launcher", "app.py"))
+    "applauncher", os.path.join(ROOT, "launcher", "python", "keep", "app.py"))
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 

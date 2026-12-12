@@ -43,7 +43,7 @@ Module._load = function (request, parent, isMain) {
     return realLoad.call(this, request, parent, isMain);
 };
 
-const launcher = require(path.join(__dirname, '..', 'launcher', 'index.js'));
+const launcher = require(path.join(__dirname, '..', 'launcher', 'node', 'keep', 'index.js'));
 const inner = launcher._internals;
 
 let failed = 0;

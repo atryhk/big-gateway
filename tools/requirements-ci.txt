@@ -4,7 +4,7 @@
 # reader does not have to grep every job to find out what a step needs.
 #
 # This is NOT the launcher's runtime dependency file: that is
-# launcher/requirements.txt (zstandard + cryptography, what a deployment
+# launcher/python/keep/requirements.txt (zstandard + cryptography, what a deployment
 # imports at boot). Nothing here is imported by the launcher.
 #
 # Where each package is used:

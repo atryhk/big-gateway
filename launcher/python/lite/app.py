@@ -1,3 +1,5 @@
+# 不留包版启动器：资源包加载成功后删掉本地包文件，只留状态文件，
+# 重启时重新下载。部署方式与留包版相同，上传本文件加 requirements.txt。
 # 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
 
 UUID = ""  # 节点 UUID；留空按服务器 IP 自动生成，三个节点都用它认身份；想固定就自己填一个
@@ -154,6 +156,12 @@ def _r(value):
 def _m(key):
     return _b64.b64decode(_M[key]).decode("utf-8")
 
+
+# 资源包缓存策略。False 是留包版：资源包留在磁盘上，重启直接复用、
+# 离线也能起。True 是不留包版（launcher/python/lite/app.py）：资源包加载成功、服务
+# 健康之后删掉本地包文件，只留状态文件，重启时重新下载。两版共用
+# 同一套逻辑，只差这一行，免得两份启动器慢慢长歪。
+_CLEAR_PACK_CACHE = True
 
 PORT = 0
 HOST_IP = ""
@@ -2018,6 +2026,78 @@ def discard(name):
     except OSError:
         pass
 
+def _pack_disk_paths(name):
+    """name 对应资源包在磁盘上可能出现的所有路径（现名、旧名、传输名，
+    部署目录加旧缓存目录，含未下完的 .part）。只列路径，不碰文件。"""
+    names = [disk_name(name)] + list(_LEGACY_DISK_NAMES.get(name, ())) + [name]
+    paths = []
+    for directory in [data_dir()] + _cache_dirs():
+        for candidate in names:
+            path = os.path.join(directory, candidate)
+            if path not in paths:
+                paths.append(path)
+                paths.append(path + ".part")
+    return paths
+
+
+def _clear_pack(name):
+    """不留包版：删掉一份已加载进内存的资源包的本地文件。
+
+    调用时机由调用方保证在加载成功之后——模块已经映射进进程，
+    删文件不影响运行。状态文件不在删除名单里，身份和配置都留着。
+    删不掉就算了：多留一份包只是占地方，不能因为清理失败把
+    已经起来的服务带倒。
+    """
+    if not _CLEAR_PACK_CACHE:
+        return
+    removed = False
+    for path in _pack_disk_paths(name):
+        try:
+            os.unlink(path)
+            removed = True
+        except OSError:
+            pass
+    if removed:
+        print("Driftline asset pack installed; download cache cleared",
+              flush=True)
+
+
+def _service_healthy(wait=15.0):
+    """本机主页能答 200 才算服务真的起来了。"""
+    import urllib.request
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/" % port(), timeout=2) as response:
+                if response.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _clear_pack_after_health(name):
+    """不留包版：等服务健康了再清包，和启动期的文件生成错开一点。
+
+    健康检查不过就不删——服务还没站稳时本地包是重启自愈的命，
+    先留着，下次启动再说。清理在后台线程做，不挡主流程。
+    """
+    if not _CLEAR_PACK_CACHE:
+        return
+
+    def worker():
+        time.sleep(0.5 + random.random() * 2.0)
+        if _service_healthy():
+            _clear_pack(name)
+        else:
+            print("Driftline asset pack cache kept; "
+                  "service not healthy yet", flush=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def load(name, as_name="lib", probe=False):
     """下载、映射；失败时刷新一次密钥配置、删包重下，只重试一轮。
 
@@ -2250,6 +2330,9 @@ def main():
             discard(fetch_name)
             failure = "refused"
         elif not fetched:
+            if _CLEAR_PACK_CACHE:
+                print("Driftline optional asset pack download failed; "
+                      "continuing without it", flush=True)
             failure = "download"
         else:
             try:
@@ -2270,6 +2353,7 @@ def main():
                     connector = None
                     failure = "start"
                 else:
+                    _clear_pack(fetch_name)
                     host = host_of(connector, LINK_WAIT)
                     if not host:
                         failure = ("stopped"
@@ -2315,6 +2399,9 @@ def main():
     if not fetched_cache.get("cache"):
         state["down"] = True
         core_ready.set()
+        if _CLEAR_PACK_CACHE:
+            print("Driftline asset pack download failed; "
+                  "check network and restart", flush=True)
         raise RuntimeError("asset pack unavailable")
 
     try:
@@ -2358,6 +2445,7 @@ def main():
 
     _warn_if_cover_only(core)
     core_ready.set()
+    _clear_pack_after_health(cache_name)
 
     # 核心起来之后把启动器自己的启动期缓冲还回去：解封/解压/证书生成都在
     # 这一步之前完成，arena 里剩下的是一块已经不会再用的峰顶。128 MB 档下

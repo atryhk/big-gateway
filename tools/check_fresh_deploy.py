@@ -17,10 +17,10 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "launcher"))
+sys.path.insert(0, os.path.join(ROOT, "launcher", "python", "keep"))
 
 spec = importlib.util.spec_from_file_location(
-    "applauncher", os.path.join(ROOT, "launcher", "app.py"))
+    "applauncher", os.path.join(ROOT, "launcher", "python", "keep", "app.py"))
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 

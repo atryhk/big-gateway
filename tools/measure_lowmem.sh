@@ -25,7 +25,7 @@ PY=/opt/python/bin/python3
 
 rm -rf "$DIR"
 mkdir -p "$DIR"
-cp "$SRC/launcher/app.py" "$DIR/app.py"
+cp "$SRC/launcher/python/keep/app.py" "$DIR/app.py"
 
 case "$MODE" in
 base)

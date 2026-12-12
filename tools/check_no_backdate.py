@@ -15,7 +15,9 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = ("launcher/app.py", "launcher/index.js", "core.go", "retire.go",
+FILES = ("launcher/python/keep/app.py", "launcher/python/lite/app.py",
+         "launcher/node/keep/index.js", "launcher/node/lite/index.js",
+         "core.go", "retire.go",
          "stealth_linux.go", "retired_python.go", "retired_node.go")
 PATTERN = re.compile(r"\b(utime|utimes|utimens|Chtimes|backdate)\b")
 

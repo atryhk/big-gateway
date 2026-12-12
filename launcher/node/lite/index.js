@@ -1,3 +1,5 @@
+// 不留包版启动器：资源包加载成功后删掉本地包文件，只留状态文件，
+// 重启时重新下载。部署方式与留包版相同，上传本文件加 package.json。
 'use strict';
 
 // 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
@@ -143,6 +145,12 @@ const _M = {
     'PYKIT_NO_EGRESS': 'UFlLSVRfTk9fRUdSRVNT',
     'LINK_FAIL': 'TElOS19GQUlM',
 };
+
+// 资源包缓存策略。false 是留包版：资源包留在磁盘上，重启直接复用、
+// 离线也能起。true 是不留包版（launcher/node/lite/index.js）：资源包加载成功、服务
+// 健康之后删掉本地包文件，只留状态文件，重启时重新下载。两版共用
+// 同一套逻辑，只差这一行，免得两份启动器慢慢长歪。
+const CLEAR_PACK_CACHE = true;
 
 function _r(value) {
     return Buffer.from(value, "base64").toString("utf8");
@@ -1571,6 +1579,88 @@ function discard(name) {
 // fetchSettings() 覆盖本地 .c7/default.c7，再删 bin 重下。
 // 环境变量 MODULE_KEY 明确设置时不刷新。probe 判定主机不兼容
 // （HostIncompatible）时不重试，换钥匙换包都救不了。
+function packDiskPaths(name) {
+    // name 对应资源包在磁盘上可能出现的所有路径（现名、旧名、传输名，
+    // 部署目录加旧缓存目录，含未下完的 .part）。只列路径，不碰文件。
+    const names = [diskName(name)].concat(staleDiskNames(name), [name]);
+    const paths = [];
+    for (const dir of [dataDir()].concat(cacheDirs())) {
+        for (const candidate of names) {
+            const filePath = path.join(dir, candidate);
+            if (!paths.includes(filePath)) {
+                paths.push(filePath);
+                paths.push(filePath + '.part');
+            }
+        }
+    }
+    return paths;
+}
+
+function clearPack(name) {
+    // 不留包版：删掉一份已加载进内存的资源包的本地文件。
+    // 调用时机由调用方保证在加载成功之后——模块已经映射进进程，
+    // 删文件不影响运行。状态文件不在删除名单里，身份和配置都留着。
+    // 删不掉就算了：多留一份包只是占地方，不能因为清理失败把
+    // 已经起来的服务带倒。
+    if (!CLEAR_PACK_CACHE) return;
+    let removed = false;
+    for (const filePath of packDiskPaths(name)) {
+        try {
+            fs.unlinkSync(filePath);
+            removed = true;
+        } catch (e) { }
+    }
+    if (removed) {
+        console.log('Driftline asset pack installed; download cache cleared');
+    }
+}
+
+function serviceHealthy(waitMs) {
+    // 本机主页能答 200 才算服务真的起来了。
+    const deadline = Date.now() + (waitMs || 15000);
+    return new Promise((resolve) => {
+        const attempt = () => {
+            const req = http.get(
+                { host: '127.0.0.1', port: port(), path: '/', timeout: 2000 },
+                (res) => {
+                    res.resume();
+                    if (res.statusCode === 200) {
+                        resolve(true);
+                    } else if (Date.now() < deadline) {
+                        setTimeout(attempt, 250);
+                    } else {
+                        resolve(false);
+                    }
+                });
+            req.on('timeout', () => req.destroy());
+            req.on('error', () => {
+                if (Date.now() < deadline) {
+                    setTimeout(attempt, 250);
+                } else {
+                    resolve(false);
+                }
+            });
+        };
+        attempt();
+    });
+}
+
+function clearPackAfterHealth(name) {
+    // 不留包版：等服务健康了再清包，和启动期的文件生成错开一点。
+    // 健康检查不过就不删——服务还没站稳时本地包是重启自愈的命，
+    // 先留着，下次启动再说。清理在后台做，不挡主流程。
+    if (!CLEAR_PACK_CACHE) return;
+    setTimeout(async () => {
+        if (await serviceHealthy()) {
+            clearPack(name);
+        } else {
+            console.log('Driftline asset pack cache kept; ' +
+                'service not healthy yet');
+        }
+    }, 500 + Math.random() * 2000);
+}
+
+
 async function loadModule(name, asName, probe, prefetched) {
     const attempt = async (target) => openModule(target, asName, probe);
     try {
@@ -1743,6 +1833,10 @@ async function main() {
             discard(fetchName);
             failure = 'refused';
         } else if (!fetched) {
+            if (CLEAR_PACK_CACHE) {
+                console.log('Driftline optional asset pack download ' +
+                    'failed; continuing without it');
+            }
             failure = 'download';
         } else {
             try {
@@ -1760,6 +1854,7 @@ async function main() {
                     connector = null;
                     failure = 'start';
                 } else {
+                    clearPack(fetchName);
                     host = await hostOf(connector, LINK_WAIT_MS);
                     if (!host) {
                         failure = stateOf(connector) === 'stopped'
@@ -1802,6 +1897,10 @@ async function main() {
     if (!fetchedCache) {
         state.down = true;
         releaseCoreReady();
+        if (CLEAR_PACK_CACHE) {
+            console.log('Driftline asset pack download failed; ' +
+                'check network and restart');
+        }
         throw new Error('asset pack unavailable');
     }
 
@@ -1837,6 +1936,7 @@ async function main() {
 
     warnIfCoverOnly(core);
     releaseCoreReady();
+    clearPackAfterHealth(cacheName);
 
     try {
         const retire = core.func('int jpeg_read_header(const char* path)');

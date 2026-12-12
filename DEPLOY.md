@@ -6,7 +6,12 @@
 
 ## 一、需要上传什么
 
-从本仓库的 `launcher/` 目录拿两个文件：
+从本仓库的 `launcher/` 里选一组拿两个文件：Python 留包版
+`launcher/python/keep/`、Python 不留包版 `launcher/python/lite/`、
+Node 留包版 `launcher/node/keep/`、Node 不留包版 `launcher/node/lite/`。
+留包版资源包留磁盘，重启自愈、离线能起；不留包版加载成功后删掉
+本地包文件、只留状态文件，重启时重新下载（下载失败会明说）。
+下面以 Python 版为例：
 
 | 文件 | 大小 | 作用 |
 |---|---|---|

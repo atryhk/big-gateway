@@ -152,9 +152,15 @@ CASES = [
     ("tools/dump_woff2.py", set()),
 
     # 部署要上传的文件：不构建。
-    ("launcher/app.py", {"launcher.yml"}),
-    ("launcher/index.js", {"launcher.yml"}),
-    ("launcher/requirements.txt", {"launcher.yml"}),
+    ("launcher/python/keep/app.py", {"launcher.yml"}),
+    ("launcher/python/lite/app.py", {"launcher.yml"}),
+    ("launcher/node/keep/index.js", {"launcher.yml"}),
+    ("launcher/node/lite/index.js", {"launcher.yml"}),
+    ("tools/check_lite_launcher.py", {"launcher.yml"}),
+    ("launcher/python/keep/requirements.txt", {"launcher.yml"}),
+    ("launcher/python/lite/requirements.txt", {"launcher.yml"}),
+    ("launcher/node/keep/package.json", {"launcher.yml"}),
+    ("launcher/node/lite/package.json", {"launcher.yml"}),
 
     # 文档：哪个都不跑。
     ("DEPLOY.md", set()),

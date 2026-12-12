@@ -115,7 +115,8 @@ def scan_js(path):
 
 def main():
     total = 0
-    for name, fn in (('launcher/app.py', scan_python), ('launcher/index.js', scan_js)):
+    for name, fn in (('launcher/python/keep/app.py', scan_python), ('launcher/python/lite/app.py', scan_python),
+                     ('launcher/node/keep/index.js', scan_js), ('launcher/node/lite/index.js', scan_js)):
         path = os.path.join(ROOT, name)
         found = fn(path)
         total += len(found)

@@ -30,7 +30,7 @@ Module._load = function (request, parent, isMain) {
     return realLoad.call(this, request, parent, isMain);
 };
 
-const launcher = require(path.join(__dirname, '..', 'launcher', 'index.js'));
+const launcher = require(path.join(__dirname, '..', 'launcher', 'node', 'keep', 'index.js'));
 
 const KEYS = ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN',
     'OFFLINE_MODE', 'LINK_MODE', 'PYKIT_NO_EGRESS'];
