@@ -225,7 +225,7 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
   * 两个模块都通吃 **Python 3.7 ～ 3.14+**（内置 `ctypes`）与 **Node.js 16 ～ 22+**（`koffi`）。
   * 模块之间不互相启动：启动器先映射隧道、再映射核心，缺一个另一个照常工作。
 * **单端口多协议复用**
-  * 主端口同时承载：TCP 上的 Driftline 游戏与订阅接口（HTTP）、VLESS-REALITY（6 字节 `ClientHello` 探测透明分流）、Hysteria2（同端口 UDP；对外故事里同端口 UDP 是游戏的静默 telemetry 通道，只收不回）。
+  * 主端口同时承载：TCP 上的 Driftline 游戏与订阅接口（HTTP）、VLESS-REALITY（6 字节 `ClientHello` 探测透明分流）、Hysteria2（同端口 UDP；对外故事里同端口 UDP 是游戏的实时通道，join/ping 有真实回包（`UDP_GAME=0` 可关；开 salamander 混淆时自动关））。
   * 隧道转发回来的 WebSocket 升级（`/ws`）在主端口上被识别，转给只监听回环的 vmess 入站；浏览器客户端连的也是这个 `/ws` 游戏 socket（单人射击游戏不依赖它，连不上照样能玩）。
 * **Argo 隧道（编译进模块，不下载二进制）**
   * 固定 Token 隧道与免配置临时隧道都支持，**不依赖任何 sing-box 构建标签**。
@@ -563,7 +563,9 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `TUNNEL_DEBUG` | `1` 关闭日志脱敏，输出客户端原始行（仅调试用） |
 | `DEBUG_LOG` | `1` 打开后台工作进程的调试日志（默认完全静默） |
 | `EDGE_HOST` / `EDGE_PORT` | 订阅里 vmess 节点使用的优选地址与端口 |
-| `UDP_MASK` / `UDP_MASK_KEY` / `UDP_SNI` | Hysteria2 伪装参数 |
+| `UDP_MASK` / `UDP_MASK_KEY` / `UDP_SNI` | Hysteria2 伪装参数。**事先声明：禁用 salamander 混淆（`UDP_MASK=1`）与 UDP 游戏回包二选一**——开混淆时游戏回包自动关闭，UDP 端口恢复只收不回；默认混淆关、回包开 |
+| `UDP_GAME` | UDP 游戏回包开关，默认开：同端口 UDP 收到 Driftline 游戏包（join/ping/heartbeat/房间列表）回真实游戏响应，在线数与 HTTP health 一致；`UDP_GAME=0` 关闭，行为与旧版一致。开 salamander 混淆时自动关闭（见上） |
+| `SIM_PLAYERS` / `SIM_LEVEL` / `SIM_MAX` / `SIM_TZ` | Ambient pilots（bot 暖场）：竞技场由 bot 飞行员暖场避免空房，在线人数随本地时间昼夜起伏，真人加入后 bot 逐步让位，排行榜包含 bot 对局分数。`SIM_PLAYERS=0` 关闭；`SIM_LEVEL=quiet\|normal\|lively`（128MB 低内存默认 quiet）；`SIM_TZ` 昼夜时区 |
 | `UDP_BRUTAL` / `UDP_UP_MBPS` / `UDP_DOWN_MBPS` | Hysteria2 Brutal 拥塞控制：`UDP_BRUTAL=1` 才开（默认关，走标准 BBR）；只在客户端也声明带宽时才生效（NekoBox 里填下载 100 / 上传 50），否则仍是 BBR；不填则默认 100 / 50 上限 |
 | `API_PATH` | 订阅路径，默认 `/zhkarc`；填了就用你填的（可带前导 `/`） |
 | `API_PATH_SEED` | `true` 时不使用 `/zhkarc`，改为按实例身份派生（重启不变、各部署不同） |

@@ -660,8 +660,11 @@ power-ups, and take on the capital ship every fifth wave, which changes form as 
 runs in your browser with an endless progression loop: after each cleared wave,
 pilots select one combat upgrade; elite enemies begin appearing in later waves,
 and the capital ship keeps returning. Scores go to the shared leaderboard and the
-lobby shows up to 32 pilots online in room arena-1. Native
-clients also send UDP telemetry datagrams on the same port; the
+lobby shows up to 32 pilots online across the arena rooms. The
+arena is kept warm by ambient bot pilots so it is never empty;
+human pilots always get priority and bots yield as humans join.
+Native clients also send UDP game datagrams on the same port
+(join, ping and heartbeat get real replies); the
 browser client uses the presence socket instead. The session
 worker runs in-process beside the public listener and speaks
 the binary native-session protocol on the same port; when the

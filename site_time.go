@@ -67,11 +67,18 @@ type driftlineState struct {
 	// driftState call -- several per cover request.
 	loadedDir string
 	sessions  map[string]time.Time
-	scoreHits map[string][]time.Time
+	// udpSessions counts Driftline UDP game clients (join/heartbeat
+	// on the game port) by source address, same TTL as web sessions,
+	// so the UDP reply and the HTTP health count the same pilots.
+	udpSessions map[string]time.Time
+	scoreHits   map[string][]time.Time
 	// joinedSockets counts presence sockets that completed the /ws
 	// upgrade and are still spliced. It feeds playersOnline; see its
 	// definition there.
 	joinedSockets int
+	// sim is the ambient-pilot (bot warm-up) state, advanced
+	// lazily by snapshot(); nil until first read.
+	sim *simState
 }
 
 // driftState returns the cover state, creating it on first use and loading
@@ -97,7 +104,14 @@ func (s *runtimeState) initDriftline() {
 	st := s.driftState()
 	st.mu.Lock()
 	st.started = time.Now()
+	st.sim = nil
 	st.mu.Unlock()
+	cfg := s.simConfig()
+	if cfg.enabled {
+		logf("INFO", "driftline: ambient pilots on (level=%s, tz=%s)", cfg.level, cfg.loc)
+	} else {
+		logf("INFO", "driftline: ambient pilots off")
+	}
 }
 
 // ensureLoaded reads driftline.json from the state directory, once per
@@ -318,11 +332,34 @@ func (st *driftlineState) playersOnlineLocked(now time.Time) int {
 		}
 		n++
 	}
+	for k, seen := range st.udpSessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.udpSessions, k)
+			continue
+		}
+		n++
+	}
 	n += st.joinedSockets
 	if n > driftlineCapacity {
 		n = driftlineCapacity
 	}
 	return n
+}
+
+// udpJoin registers (or refreshes) one UDP game client in the
+// lobby count. The table is bounded like the session table; a
+// flood of distinct sources evicts nobody, it just stops counting
+// new ones until entries expire.
+func (st *driftlineState) udpJoin(addr string, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.udpSessions == nil {
+		st.udpSessions = make(map[string]time.Time)
+	}
+	if _, ok := st.udpSessions[addr]; !ok && len(st.udpSessions) >= driftlineSessionTable {
+		return
+	}
+	st.udpSessions[addr] = now
 }
 
 // validSessionID reports whether id has the shape this server issues:
@@ -418,46 +455,67 @@ type driftlineStatus struct {
 // reflected over it, per poll; the append builders below spell the
 // same document from these two numbers.
 func (s *runtimeState) statusValues() (players int, uptime int64) {
+	snap, uptime := s.snapshotValues()
+	return snap.players, uptime
+}
+
+// snapshotValues is statusValues with the full room breakdown:
+// one snapshot feeds health, status, rooms and the UDP reply, so
+// the surfaces cannot disagree.
+func (s *runtimeState) snapshotValues() (simSnapshot, int64) {
 	st := s.driftState()
 	now := time.Now()
+	snap := s.snapshot(now)
 	st.mu.Lock()
-	players = st.playersOnlineLocked(now)
-	uptime = int64(now.Sub(st.started).Seconds())
+	uptime := int64(now.Sub(st.started).Seconds())
 	st.mu.Unlock()
 	if uptime < 0 {
 		uptime = 0
 	}
-	return players, uptime
+	return snap, uptime
 }
 
 // appendStatusFields appends the status document's fields (no
 // braces), in driftlineStatus's field order.
-func appendStatusFields(b []byte, players int, uptime int64) []byte {
+func appendRoomsList(b []byte, rooms []driftlineRoom) []byte {
+	b = append(b, '[')
+	for i, r := range rooms {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, `{"name":"`...)
+		b = append(b, r.Name...)
+		b = append(b, `","players":`...)
+		b = strconv.AppendInt(b, int64(r.Players), 10)
+		b = append(b, `,"capacity":`...)
+		b = strconv.AppendInt(b, int64(r.Capacity), 10)
+		b = append(b, '}')
+	}
+	return append(b, ']')
+}
+
+func appendStatusFields(b []byte, snap simSnapshot, uptime int64) []byte {
 	b = append(b, `"game":"driftline","version":"1.0","uptime_s":`...)
 	b = strconv.AppendInt(b, uptime, 10)
 	b = append(b, `,"players_online":`...)
-	b = strconv.AppendInt(b, int64(players), 10)
+	b = strconv.AppendInt(b, int64(snap.players), 10)
 	b = append(b, `,"capacity":`...)
 	b = strconv.AppendInt(b, driftlineCapacity, 10)
-	b = append(b, `,"rooms":[{"name":"arena-1","players":`...)
-	b = strconv.AppendInt(b, int64(players), 10)
-	b = append(b, `,"capacity":`...)
-	b = strconv.AppendInt(b, driftlineCapacity, 10)
-	return append(b, `}],"asset_pack":"driftline-assets-1.0"`...)
+	b = append(b, `,"rooms":`...)
+	b = appendRoomsList(b, snap.rooms)
+	return append(b, `,"asset_pack":"driftline-assets-1.0"`...)
 }
 
-func appendStatusJSON(b []byte, players int, uptime int64) []byte {
+func appendStatusJSON(b []byte, snap simSnapshot, uptime int64) []byte {
 	b = append(b, '{')
-	b = appendStatusFields(b, players, uptime)
+	b = appendStatusFields(b, snap, uptime)
 	return append(b, '}')
 }
 
-func appendRoomsJSON(b []byte, players int) []byte {
-	b = append(b, `{"rooms":[{"name":"arena-1","players":`...)
-	b = strconv.AppendInt(b, int64(players), 10)
-	b = append(b, `,"capacity":`...)
-	b = strconv.AppendInt(b, driftlineCapacity, 10)
-	return append(b, `}]}`...)
+func appendRoomsJSON(b []byte, snap simSnapshot) []byte {
+	b = append(b, `{"rooms":`...)
+	b = appendRoomsList(b, snap.rooms)
+	return append(b, '}')
 }
 
 // appendScoresJSON appends the /api/leaderboard document straight
@@ -491,17 +549,15 @@ func (st *driftlineState) appendScoresJSON(b []byte, limit int) []byte {
 
 // status builds the current status document from live state.
 func (s *runtimeState) status() driftlineStatus {
-	players, uptime := s.statusValues()
+	snap, uptime := s.snapshotValues()
 	return driftlineStatus{
 		Game:          "driftline",
 		Version:       "1.0",
 		UptimeS:       uptime,
-		PlayersOnline: players,
+		PlayersOnline: snap.players,
 		Capacity:      driftlineCapacity,
-		Rooms: []driftlineRoom{
-			{Name: "arena-1", Players: players, Capacity: driftlineCapacity},
-		},
-		AssetPack: "driftline-assets-1.0",
+		Rooms:         snap.rooms,
+		AssetPack:     "driftline-assets-1.0",
 	}
 }
 

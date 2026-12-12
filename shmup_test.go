@@ -77,7 +77,8 @@ func TestShmupLivePage(t *testing.T) {
 	}
 	for _, want := range []string{
 		"vertical shooter", "capital ship every fifth wave",
-		"pimenta by izag8216", "MIT License", "room arena-1",
+		"pimenta by izag8216", "MIT License", "arena rooms",
+		"ambient bot pilots", "UDP game datagrams",
 	} {
 		if !strings.Contains(driftlineAboutPage, want) {
 			t.Errorf("about page missing %q", want)

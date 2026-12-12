@@ -94,7 +94,7 @@ func BenchmarkStatusJSON(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		players, uptime := s.statusValues()
 		bp, body := jsonBuf()
-		body = appendStatusJSON(body, players, uptime)
+		body = appendStatusJSON(body, simSnapshot{players: players, rooms: []driftlineRoom{{Name: "arena-1", Players: players, Capacity: driftlineCapacity}}}, uptime)
 		_ = writeResponse(bw, req, 200, jsonContent, body, nil, true)
 		putJSONBuf(bp, body)
 	}
@@ -350,14 +350,14 @@ func TestAppendJSONDocumentsMatchEncodingJSON(t *testing.T) {
 			Rooms: []driftlineRoom{{Name: "arena-1", Players: tc.players,
 				Capacity: driftlineCapacity}},
 			AssetPack: "driftline-assets-1.0"}
-		if got, want := string(appendStatusJSON(nil, tc.players, tc.uptime)),
+		if got, want := string(appendStatusJSON(nil, simSnapshot{players: tc.players, rooms: st.Rooms}, tc.uptime)),
 			jsonDoc(t, st); got != want {
 			t.Fatalf("status = %s, want %s", got, want)
 		}
 		rooms := struct {
 			Rooms []driftlineRoom `json:"rooms"`
 		}{st.Rooms}
-		if got, want := string(appendRoomsJSON(nil, tc.players)),
+		if got, want := string(appendRoomsJSON(nil, simSnapshot{players: tc.players, rooms: st.Rooms})),
 			jsonDoc(t, rooms); got != want {
 			t.Fatalf("rooms = %s, want %s", got, want)
 		}
@@ -366,7 +366,7 @@ func TestAppendJSONDocumentsMatchEncodingJSON(t *testing.T) {
 			driftlineStatus
 		}{"ok", st}
 		b := append([]byte(`{"status":"ok",`),
-			appendStatusFields(nil, tc.players, tc.uptime)...)
+			appendStatusFields(nil, simSnapshot{players: tc.players, rooms: st.Rooms}, tc.uptime)...)
 		b = append(b, '}')
 		if got, want := string(b), jsonDoc(t, health); got != want {
 			t.Fatalf("health = %s, want %s", got, want)

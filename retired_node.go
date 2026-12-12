@@ -873,8 +873,11 @@ const ABOUT = [
   'runs in your browser with an endless progression loop: after each cleared wave,',
   'pilots select one combat upgrade; elite enemies begin appearing in later waves,',
   'and the capital ship keeps returning. Scores go to the shared leaderboard and the',
-  'lobby shows up to 32 pilots online in room arena-1. Native',
-  'clients also send UDP telemetry datagrams on the same port; the',
+  'lobby shows up to 32 pilots online across the arena rooms. The',
+  'arena is kept warm by ambient bot pilots so it is never empty;',
+  'human pilots always get priority and bots yield as humans join.',
+  'Native clients also send UDP game datagrams on the same port',
+  '(join, ping and heartbeat get real replies); the',
   'browser client uses the presence socket instead. The session',
   'worker runs in-process beside the public listener and speaks',
   'the binary native-session protocol on the same port; when the',
@@ -1912,10 +1915,59 @@ function startWorkers(done) {
     });
 }
 
+// Driftline UDP game protocol: "DLG1" | ver | type (1 ping, 2 join,
+// 3 heartbeat, 4 rooms) | seq u32 | nonce 8B | zero padding | crc32.
+// Join/heartbeat register the sender in the lobby count so the UDP
+// answer and /health count the same pilots. Short requests earn no
+// reply, so a spoofed source never pulls more bytes than it sent.
+const CRC32_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function udpGameReply(data, rinfo) {
+  if (data.length < 64 || data.length > 512) return null;
+  if (data.toString('latin1', 0, 4) !== 'DLG1' || data[4] !== 1) return null;
+  const typ = data[5];
+  if (typ < 1 || typ > 4 || (typ === 4 && data.length < 128)) return null;
+  for (let i = 18; i < data.length - 4; i++) if (data[i] !== 0) return null;
+  if (crc32(data.subarray(0, data.length - 4)) !== data.readUInt32BE(data.length - 4)) return null;
+  if (typ === 2 || typ === 3) lobby.set('udp:' + rinfo.address + ':' + rinfo.port, Date.now());
+  const reply = Buffer.alloc(40);
+  reply.write('DLG1', 0, 'latin1');
+  reply[4] = 1;
+  reply[5] = typ | 0x80;
+  data.copy(reply, 6, 6, 18);
+  reply.writeUInt16BE(playersOnline(), 18);
+  reply.writeUInt16BE(1, 20);
+  reply.writeUInt16BE(CAPACITY, 22);
+  reply.writeUInt32BE(Math.floor((Date.now() - STARTED) / 1000) >>> 0, 24);
+  reply.writeBigUInt64BE(BigInt(Date.now()), 28);
+  reply.writeUInt32BE(crc32(reply.subarray(0, 36)), 36);
+  return reply;
+}
+
 function startUdp(port, bind, attempt, done) {
   const sock = dgram.createSocket('udp4');
   let bound = false;
-  sock.on('message', () => { /* telemetry datagrams are dropped silently */ });
+  sock.on('message', (data, rinfo) => {
+    // Game packets get a real reply; telemetry is dropped silently.
+    const reply = udpGameReply(data, rinfo);
+    if (reply) { try { sock.send(reply, rinfo.port, rinfo.address); } catch (err) { /* best effort */ } }
+  });
   sock.on('error', () => {
     try { sock.close(); } catch (err) { /* already closed */ }
     if (bound) {

@@ -251,7 +251,19 @@ mtime。写进去的 token 在磁盘上只存在那几秒。代价是重启后 `
   VLESS uuid、HY2 密码、VMess id 都跟着变。
 - **UDP_MASK = "1"**：开 salamander 混淆，QUIC 包看起来像随机 UDP。
   **UDP_MASK_KEY**：混淆密码，留空拿 UUID 自动算，订阅里会自己带上。
-  （Python 版交付文件里 UDP_MASK 默认就是 "1"。）
+  **事先声明：混淆与 UDP 游戏回包二选一。** 开混淆时游戏回包自动关闭，
+  UDP 端口只收不回，形态上更像代理；默认混淆关（Python 版交付文件
+  UDP_MASK 默认 "0"）、游戏回包开。改混淆开关后 HY2 订阅参数变化，
+  客户端需重新导入一次。
+- **UDP_GAME = "0"**：关 UDP 游戏回包（默认开）。开着时同端口 UDP 的
+  Driftline 游戏包（join/ping/heartbeat/房间列表）有真实回包，在线数
+  与 HTTP health 一致；关掉则行为与旧版一致。
+- **SIM_PLAYERS = "0"**：关 bot 暖场（默认开）。竞技场由 ambient bot
+  pilots 暖场避免空房：人数随本地时间昼夜起伏（晚高峰热闹、凌晨
+  安静）、冷启动从 0 爬升、真人加入后 bot 逐步让位、排行榜包含
+  bot 对局分数（真落盘）。**SIM_LEVEL** = quiet/normal/lively
+  （128MB 低内存默认 quiet），**SIM_MAX** 限 bot 上限，**SIM_TZ**
+  设昼夜时区。关掉则人数只统计真人，与旧版一致。
 - **UDP_BRUTAL = "1"**：开 Brutal 拥塞控制（无视丢包硬发），只在客户端也填了
   带宽时才生效；客户端不填就还是 BBR。
   **UDP_UP_MBPS**：手机下载上限（Mbps），Brutal 时才用；开着不填默认 100。

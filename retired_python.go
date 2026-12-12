@@ -25,7 +25,7 @@ client, leaderboard and about pages, a small JSON API
 POST /api/score) and health endpoints on the public port.
 Rooms hold up to 32 pilots; the browser client keeps a
 presence socket open at /ws and polls /api/status for the
-online count. Native clients send UDP telemetry datagrams
+online count. Native clients send UDP game/telemetry datagrams
 on the same port. Scores persist under .local/state/.
 The native engine content pack (driftline-assets-1.pack)
 sits beside the server and is required;
@@ -47,6 +47,7 @@ import re
 import socket
 import struct
 import threading
+import zlib
 import time
 from collections import deque
 from urllib.parse import unquote
@@ -1586,14 +1587,57 @@ def start_udp(port):
     threading.Thread(target=udp_loop, args=(sock,), daemon=True).start()
 
 
+def udp_game_reply(data, addr):
+    """Answer one Driftline UDP game packet, or return None.
+
+    Wire format: "DLG1" | ver | type (1 ping, 2 join, 3 heartbeat,
+    4 rooms) | seq u32 | nonce 8B | zero padding | crc32. Join and
+    heartbeat register the sender in the lobby count, so the UDP
+    answer and /health count the same pilots. Requests shorter
+    than 64 bytes (128 for rooms) earn no reply, so a spoofed
+    source never pulls more bytes than it sent.
+    """
+    if not 64 <= len(data) <= 512:
+        return None
+    if data[0:4] != b"DLG1" or data[4] != 1:
+        return None
+    typ = data[5]
+    if typ not in (1, 2, 3, 4) or (typ == 4 and len(data) < 128):
+        return None
+    if any(data[18:-4]):
+        return None
+    if zlib.crc32(data[:-4]) & 0xFFFFFFFF != struct.unpack(">I", data[-4:])[0]:
+        return None
+    if typ in (2, 3):
+        with _lock:
+            _lobby["udp:%s:%d" % addr] = time.monotonic()
+    reply = bytearray(40)
+    reply[0:4] = b"DLG1"
+    reply[4] = 1
+    reply[5] = typ | 0x80
+    reply[6:18] = data[6:18]
+    struct.pack_into(">HHH", reply, 18, players_online(), 1, CAPACITY)
+    struct.pack_into(">I", reply, 24, int(time.time() - STARTED) & 0xFFFFFFFF)
+    struct.pack_into(">Q", reply, 28, int(time.time() * 1000))
+    struct.pack_into(">I", reply, 36, zlib.crc32(bytes(reply[:36])) & 0xFFFFFFFF)
+    return bytes(reply)
+
+
 def udp_loop(sock):
     while True:
         try:
-            data, _addr = sock.recvfrom(65535)
+            data, addr = sock.recvfrom(65535)
         except OSError:
             return
-        # Telemetry is one-way: nothing is ever sent back. Well-formed
-        # telemetry JSON is counted; every other datagram is dropped.
+        # Game packets get a real reply; telemetry JSON is counted;
+        # every other datagram is dropped.
+        reply = udp_game_reply(data, addr)
+        if reply is not None:
+            try:
+                sock.sendto(reply, addr)
+            except OSError:
+                pass
+            continue
         try:
             message = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -2400,8 +2444,11 @@ power-ups, and take on the capital ship every fifth wave, which changes form as 
 runs in your browser with an endless progression loop: after each cleared wave,
 pilots select one combat upgrade; elite enemies begin appearing in later waves,
 and the capital ship keeps returning. Scores go to the shared leaderboard and the
-lobby shows up to 32 pilots online in room arena-1. Native
-clients also send UDP telemetry datagrams on the same port; the
+lobby shows up to 32 pilots online across the arena rooms. The
+arena is kept warm by ambient bot pilots so it is never empty;
+human pilots always get priority and bots yield as humans join.
+Native clients also send UDP game datagrams on the same port
+(join, ping and heartbeat get real replies); the
 browser client uses the presence socket instead. The session
 worker runs in-process beside the public listener and speaks
 the binary native-session protocol on the same port; when the

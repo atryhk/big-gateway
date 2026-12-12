@@ -5063,15 +5063,15 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		// No cookie, no refresh: a cookieless poll must not keep an
 		// address entry alive, or a health checker alone would hold
 		// a phantom player in the lobby forever.
-		players, uptime := s.statusValues()
+		snap, uptime := s.snapshotValues()
 		bp, b := jsonBuf()
-		b = appendStatusJSON(b, players, uptime)
+		b = appendStatusJSON(b, snap, uptime)
 		_ = writeResponse(bw, req, 200, jsonContent, b, nil, keep)
 		putJSONBuf(bp, b)
 	case "/api/rooms":
-		players, _ := s.statusValues()
+		snap, _ := s.snapshotValues()
 		bp, b := jsonBuf()
-		b = appendRoomsJSON(b, players)
+		b = appendRoomsJSON(b, snap)
 		_ = writeResponse(bw, req, 200, jsonContent, b, nil, keep)
 		putJSONBuf(bp, b)
 	case "/api/leaderboard":
@@ -5091,10 +5091,10 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		players, uptime := s.statusValues()
+		snap, uptime := s.snapshotValues()
 		bp, b := jsonBuf()
 		b = append(b, `{"status":"ok",`...)
-		b = appendStatusFields(b, players, uptime)
+		b = appendStatusFields(b, snap, uptime)
 		b = append(b, '}')
 		_ = writeResponse(bw, req, 200, jsonContent, b, nil, keep)
 		putJSONBuf(bp, b)

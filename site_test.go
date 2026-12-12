@@ -73,8 +73,9 @@ func TestDriftlinePagesCoherent(t *testing.T) {
 	}
 	if !strings.Contains(driftlineArenaPage, "Endless arena") ||
 		!strings.Contains(driftlineAboutPage, "endless arena") ||
-		!strings.Contains(driftlineAboutPage, "UDP telemetry") {
-		t.Fatalf("pages do not claim the arena shooter with rooms/telemetry")
+		!strings.Contains(driftlineAboutPage, "UDP game datagrams") ||
+		!strings.Contains(driftlineAboutPage, "ambient bot pilots") {
+		t.Fatalf("pages do not claim the arena shooter with rooms/UDP game/bot warm-up")
 	}
 	for _, page := range []string{driftlineArenaPage, driftlineAboutPage} {
 		if strings.Contains(page, "single-player") ||

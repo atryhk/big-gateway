@@ -1,7 +1,10 @@
 # 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
 
 UUID = ""  # 节点 UUID；留空按服务器 IP 自动生成，三个节点都用它认身份；想固定就自己填一个
-UDP_MASK = "1"  # HY2 流量伪装开关，1=开（把 UDP 包伪装成普通流量），0=关
+UDP_MASK = "0"  # HY2 流量伪装开关，1=开（把 UDP 包伪装成普通流量），0=关；开伪装会关掉 UDP 游戏回包，默认关
+UDP_GAME = ""  # UDP 游戏回包，1=开（游戏端口的 UDP 包有真实回包），0=关；留空默认开
+SIM_PLAYERS = ""  # bot 暖场，1=开（竞技场由 bot 飞行员暖场，真人优先），0=关；留空默认开
+SIM_LEVEL = ""  # 暖场热闹程度，quiet/normal/lively；留空默认（小内存 quiet）
 UDP_MASK_KEY = ""  # 伪装用的密钥；留空自动处理，一般不用填
 UDP_BRUTAL = "1"  # HY2 暴力拥塞控制，1=开（跑满下面设好的带宽、丢包也不减速），0=关（用默认算法，丢包就减速）
 UDP_UP_MBPS = "100"  # Brutal 开时，手机下载速度上限（兆每秒）；其实是服务器的上行
@@ -50,6 +53,9 @@ _SETTINGS_DEFAULTS = (
     ("UUID", UUID),
     ("UDP_MASK", UDP_MASK),
     ("UDP_MASK_KEY", UDP_MASK_KEY),
+    ("UDP_GAME", UDP_GAME),
+    ("SIM_PLAYERS", SIM_PLAYERS),
+    ("SIM_LEVEL", SIM_LEVEL),
     ("UDP_BRUTAL", UDP_BRUTAL),
     ("UDP_UP_MBPS", UDP_UP_MBPS),
     ("UDP_DOWN_MBPS", UDP_DOWN_MBPS),
