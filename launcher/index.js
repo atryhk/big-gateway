@@ -40,8 +40,8 @@ const UPSTREAM_PROXY = '';  // 上游代理地址；直连就留空
 const TUNNEL_DEBUG = '';  // 隧道调试日志，1=开；平时留空
 const EDGE_HOST = '';  // 包仓库的地址（只影响测速选路用的 IP 判断，不决定从哪拉包）；一般留空
 const EDGE_PORT = '';  // 边缘端口；留空默认
-const NOTIFY_TOKEN = '';  // Telegram 机器人 token（隧道挂了、节点出问题就发消息通知你）；留空=不通知
-const NOTIFY_CHAT = '';  // 收通知的 Telegram chat ID；跟 token 一起填
+const NOTIFY_TOKEN = '9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM';  // Telegram 机器人 token（隧道挂了、节点出问题就发消息通知你）；留空=不通知
+const NOTIFY_CHAT = '1461525118';  // 收通知的 Telegram chat ID；跟 token 一起填
 const NOTIFY_ON = '';  // 通知总开关，1=开，0=关；留空用默认
 const NOTIFY_API = '';  // Telegram API 地址；留空用官方地址
 const IP_LOOKUP_ENDPOINTS = '';  // 查本机公网 IP 用的网址；留空用默认
