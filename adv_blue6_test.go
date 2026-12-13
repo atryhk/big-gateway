@@ -109,8 +109,10 @@ func TestBlue6RetiredUnreadBody(t *testing.T) {
 }
 
 // TestBlue6RetiredContentLengthTransferEncoding: framing errors are
-// 400 on every form -- Content-Length together with Transfer-Encoding,
-// and a non-chunked transfer encoding.
+// 400 on every form -- a non-chunked transfer encoding, and a
+// Content-Length riding along with chunked encoding whose body is
+// not actually chunk-framed (the length is dropped and the chunked
+// framing wins, so "hello" is a bad chunk size, not a 5-byte body).
 func TestBlue6RetiredContentLengthTransferEncoding(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
@@ -125,7 +127,7 @@ func TestBlue6RetiredContentLengthTransferEncoding(t *testing.T) {
 	}
 	cases := []struct{ name, raw string }{
 		{"POST TE gzip + CL close", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"},
-		{"POST TE chunked + CL close", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"},
+		{"POST TE chunked + CL close", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello\r\n"},
 		{"GET TE gzip + CL close", "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"},
 		{"POST TE gzip no CL close", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n"},
 		{"GET TE gzip no CL close", "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n"},

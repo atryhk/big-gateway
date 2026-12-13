@@ -1558,7 +1558,6 @@ function parseHead(head, remote) {
   }
 
   const headers = Object.create(null);
-  const seen = new Set();
   for (const line of lines.slice(1)) {
     if (!line) continue;
     if (line[0] === ' ' || line[0] === '\t') return { error: 400 };
@@ -1570,12 +1569,18 @@ function parseHead(head, remote) {
     const value = line.slice(idx + 1).trim();
     if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value)) return { error: 400 };
     const lower = name.toLowerCase();
-    if (lower === 'host' || lower === 'content-length') {
-      if (seen.has(lower)) return { error: 400 };
-      seen.add(lower);
-    }
     if (Object.prototype.hasOwnProperty.call(headers, lower)) {
-      headers[lower] = headers[lower] + ', ' + value;
+      // Identical duplicate Host / Content-Length (a proxy
+      // restating what it forwarded) is one value said twice; a
+      // conflicting repeat is ambiguous framing.
+      if (lower === 'host' || lower === 'content-length') {
+        const same = headers[lower] === value ||
+          (lower === 'host' &&
+            headers[lower].toLowerCase() === value.toLowerCase());
+        if (!same) return { error: 400 };
+      } else {
+        headers[lower] = headers[lower] + ', ' + value;
+      }
     } else {
       headers[lower] = value;
     }
@@ -1588,15 +1593,26 @@ function parseHead(head, remote) {
   }
   let contentLength = null;
   if (headers['content-length'] !== undefined) {
-    if (!/^[0-9]+$/.test(headers['content-length'].trim())) return { error: 400 };
-    contentLength = Number(headers['content-length']);
+    // A comma-joined repeat of the same length is one length said
+    // twice; conflicting values are ambiguous framing.
+    const lengths = new Set();
+    for (const part of headers['content-length'].split(',')) {
+      const p = part.trim();
+      if (!/^[0-9]+$/.test(p)) return { error: 400 };
+      lengths.add(Number(p));
+    }
+    if (lengths.size !== 1) return { error: 400 };
+    contentLength = [...lengths][0];
   }
   let chunked = false;
   if (headers['transfer-encoding'] !== undefined) {
     if (headers['transfer-encoding'].trim().toLowerCase() !== 'chunked') {
       return { error: 400 };
     }
-    if (contentLength !== null) return { error: 400 };
+    // A Content-Length riding along with chunked encoding (a tunnel
+    // or proxy ingress restating the length it de-chunked) is
+    // dropped and the chunked framing wins, as the live frontend
+    // does.
     chunked = true;
   }
   return {

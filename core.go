@@ -4203,8 +4203,15 @@ func parseRequestHead(raw []byte) (*requestHead, error) {
 			}
 		}
 		if prev, ok := r.headers[name]; ok {
-			// Duplicate Host and conflicting Content-Length are rejected.
+			// Duplicate Host / Content-Length: an identical repeat
+			// (some proxies and tunnel ingresses restate the header
+			// they already forwarded) is one value said twice and is
+			// accepted as one; a conflicting repeat is ambiguous
+			// framing and stays a 400.
 			if name == "host" || name == "content-length" {
+				if prev == val || (name == "host" && strings.EqualFold(prev, val)) {
+					continue
+				}
 				return nil, errBadRequest
 			}
 			r.headers[name] = prev + ", " + val
@@ -4545,8 +4552,14 @@ func reasonPhrase(status int) string {
 		return "OK"
 	case 201:
 		return "Created"
+	case 303:
+		return "See Other"
 	case 400:
 		return "Bad Request"
+	case 401:
+		return "Unauthorized"
+	case 403:
+		return "Forbidden"
 	case 404:
 		return "Not Found"
 	case 405:
@@ -4898,9 +4911,12 @@ type coverBody struct {
 // connection can be reused. Every other body is drained and discarded
 // under the same drain bound; past it the response is still written and
 // the connection closes instead of reading without limit. Chunked bodies
-// are decoded; a Content-Length together with chunked encoding, a
-// non-chunked transfer encoding, or a malformed length is a framing
-// error and a 400.
+// are decoded; a Content-Length riding along with chunked encoding
+// (some tunnel/proxy ingresses restate the length they de-chunked) is
+// dropped and the chunked framing wins, as Go's own server does --
+// this process is the origin, so no downstream parser can disagree
+// about where the body ends. A non-chunked transfer encoding or a
+// malformed/conflicting length is a framing error and a 400.
 func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverBody, error) {
 	adminRoute := req.method == "POST" && app.adminScope(req.path) != ""
 	scoreRoute := req.method == "POST" && (req.path == "/api/score" || adminRoute)
@@ -4933,9 +4949,6 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 			te = rest
 		}
 	}
-	if chunked && hasCL {
-		return coverBody{}, errBadRequest
-	}
 	if !chunked && !hasCL {
 		return coverBody{}, nil
 	}
@@ -4951,21 +4964,40 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 		return readChunkedBody(br, scoreRoute, bodyCap)
 	}
 
-	// Content-Length must be plain decimal digits.
+	// Content-Length must be plain decimal digits. A comma-joined
+	// repeat of the same value ("27, 27", how a merging proxy
+	// restates a duplicated header) is one length said twice;
+	// conflicting values are ambiguous framing and a 400.
 	if clRaw == "" {
 		return coverBody{}, errBadRequest
 	}
-	length := int64(0)
-	for i := 0; i < len(clRaw); i++ {
-		if clRaw[i] < '0' || clRaw[i] > '9' {
+	length := int64(-1)
+	for {
+		part, rest, more := strings.Cut(clRaw, ",")
+		part = strings.TrimSpace(part)
+		if part == "" {
 			return coverBody{}, errBadRequest
 		}
-		length = length*10 + int64(clRaw[i]-'0')
-		if length > maxBodyDrain {
-			// Past the drain bound: answer, then close, without
-			// reading a body of unbounded size first.
-			return coverBody{tooLarge: scoreRoute, closeAfter: true}, nil
+		n := int64(0)
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return coverBody{}, errBadRequest
+			}
+			n = n*10 + int64(part[i]-'0')
+			if n > maxBodyDrain {
+				// Past the drain bound: answer, then close, without
+				// reading a body of unbounded size first.
+				return coverBody{tooLarge: scoreRoute, closeAfter: true}, nil
+			}
 		}
+		if length >= 0 && n != length {
+			return coverBody{}, errBadRequest
+		}
+		length = n
+		if !more {
+			break
+		}
+		clRaw = rest
 	}
 	if scoreRoute && length > bodyCap {
 		if _, err := io.CopyN(io.Discard, br, length); err != nil {

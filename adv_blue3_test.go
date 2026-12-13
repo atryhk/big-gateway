@@ -295,7 +295,7 @@ func TestBlue3MalformedRequests(t *testing.T) {
 		{"bad version", "GET / HTTX/1.1\r\nHost: example.test\r\n\r\n"},
 		{"garbage line", "GARBAGE\r\n\r\n"},
 		{"invalid percent escape", "GET /%zz HTTP/1.1\r\nHost: example.test\r\n\r\n"},
-		{"duplicate host", "GET / HTTP/1.1\r\nHost: example.test\r\nHost: example.test\r\n\r\n"},
+		{"duplicate host", "GET / HTTP/1.1\r\nHost: example.test\r\nHost: other.test\r\n\r\n"},
 	}
 	for _, c := range malformed {
 		live := blue3LiveMalformed(t, s)

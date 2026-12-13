@@ -472,11 +472,28 @@ func (s *runtimeState) applyRelayToggle(on bool, restart bool) {
 // --- HTTP handling ----------------------------------------------------------
 
 func adminCookieValue(req *requestHead) string {
-	for _, part := range strings.Split(req.headers["cookie"], ";") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok && k == adminSessionCookie {
-			return v
+	// Duplicate Cookie headers (some proxies restate them) arrive
+	// merged with ", " by the head parser, so a ";" part can carry
+	// "a=1, driftline_admin=xyz"; split on both separators. The
+	// session id is hex, so a comma can never be part of its value.
+	raw := req.headers["cookie"]
+	for raw != "" {
+		part, rest, more := strings.Cut(raw, ";")
+		for {
+			p, r, m := strings.Cut(part, ",")
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && k == adminSessionCookie {
+				return strings.TrimSpace(v)
+			}
+			if !m {
+				break
+			}
+			part = r
 		}
+		if !more {
+			break
+		}
+		raw = rest
 	}
 	return ""
 }

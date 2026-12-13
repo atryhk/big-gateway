@@ -623,11 +623,17 @@ def parse_request(head):
             raise BadRequest("header value characters")
         key = name.lower()
         if key in headers:
-            if key == "host":
-                raise BadRequest("duplicate host")
-            if key == "content-length":
-                raise BadRequest("duplicate content-length")
-            headers[key] = headers[key] + ", " + value
+            # Identical duplicate Host / Content-Length (a proxy
+            # restating what it forwarded) is one value said twice;
+            # a conflicting repeat is ambiguous framing.
+            if key in ("host", "content-length"):
+                same = headers[key] == value or (
+                    key == "host"
+                    and headers[key].lower() == value.lower())
+                if not same:
+                    raise BadRequest("duplicate " + key)
+            else:
+                headers[key] = headers[key] + ", " + value
         else:
             headers[key] = value
 
@@ -724,8 +730,9 @@ def read_body(conn, request, limit):
                 chunked = True
             elif part != "identity":
                 raise BadRequest("transfer-encoding")
-    if chunked and length_value is not None:
-        raise BadRequest("both transfer-encoding and content-length")
+    # A Content-Length riding along with chunked encoding (a tunnel
+    # or proxy ingress restating the length it de-chunked) is dropped
+    # and the chunked framing wins, as the live frontend does.
     if not chunked and length_value is None:
         # No framed body: nothing to read, and no interim 100 for an
         # Expect header on a bodyless request.
@@ -778,9 +785,17 @@ def read_body(conn, request, limit):
                 raise BadRequest("chunk ending")
     if length_value is None:
         return b"", False
-    if not length_value.isdigit():
+    # A comma-joined repeat of the same length is one length said
+    # twice; conflicting values are ambiguous framing.
+    lengths = set()
+    for part in length_value.split(","):
+        part = part.strip()
+        if not part.isdigit():
+            raise BadRequest("content-length")
+        lengths.add(int(part))
+    if len(lengths) != 1:
         raise BadRequest("content-length")
-    length = int(length_value)
+    length = lengths.pop()
     if length > limit:
         return b"", True
     body = conn.read_exact(length)
