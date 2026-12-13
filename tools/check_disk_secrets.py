@@ -196,27 +196,28 @@ def main():
         # And every state file must be in sealed form (markerless raw
         # blob for state, legacy prefix only where .c7 still uses it).
         #
-        # .c3 is the engine's own cache: a bbolt database sing-box opens and
+        # driftline-cache.db is the engine's own cache: a bbolt database sing-box opens and
         # writes directly, holding resolved names and addresses. It cannot be
         # sealed without breaking the engine, and it holds no credential -- so
         # it is excluded here and noted rather than counted as a failure.
-        # Current form: fragments merged into driftline-store.db (JSON
+        # Current form: fragments merged into driftline-store.json (JSON
         # container of sealed blobs), settings in driftline-settings.dat.
         # Legacy .c fragments may still exist mid-migration.
         states = [f for f in found
                   if os.path.basename(f).startswith(".c")
-                  or os.path.basename(f) in ("driftline-store.db",
+                  or os.path.basename(f) in ("driftline-store.json",
+                                             "driftline-cache.db",
                                              "driftline-settings.dat")]
         check("state files exist",
-              any(os.path.basename(f) == "driftline-store.db" for f in states),
+              any(os.path.basename(f) == "driftline-store.json" for f in states),
               "%d files" % len(states))
         unsealed = []
         for f in states:
             base = os.path.basename(f)
-            if base == ".c3":
+            if base in (".c3", "driftline-cache.db"):
                 continue  # engine cache, see above
             data = open(f, "rb").read()
-            if base == "driftline-store.db":
+            if base in ("driftline-store.json", "driftline-store.db"):
                 import base64
                 import json
                 try:
@@ -231,7 +232,7 @@ def main():
             elif not is_sealed_form(data):
                 unsealed.append(os.path.relpath(f, work))
         check("every credential file is sealed", not unsealed,
-              ", ".join(unsealed) or "all sealed except .c3 (engine cache)")
+              ", ".join(unsealed) or "all sealed except engine cache")
 
         lib.rt1()
     finally:

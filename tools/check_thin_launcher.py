@@ -1,6 +1,6 @@
 """thin 启动器瘦身检查：行数、敏感词、明文地址、classic 不变。
 
-thin 是真游戏服骨架：<600 行、无加载链花样、无 base64 藏址、
+thin 是真游戏服启动器：<600 行、无加载链花样、无 base64 藏址、
 无机密变量。classic 保持完整逻辑，两组只共享游戏叙事。
 
 Run: python3 tools/check_thin_launcher.py
@@ -16,7 +16,9 @@ SENSITIVE = ("memfd", "base64", "unseal", "mallopt", "LD_PRELOAD",
              # 错误串只讲游戏与资源更新，不出现掩护层自述。
              "狸猫换太子", "复活", "decoy", "cover only", "did not load",
              "机密", "节点", "classic", "干净引擎", "接管", "掩护",
-             "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN")
+             "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN",
+             # 双层话语门禁（巡逻猫图鉴第一局）：内部形态词不进启动器。
+             "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板")
 
 
 def read(rel):
@@ -46,7 +48,7 @@ def main():
               "assets.json" in thin and "sha256" in thin)
         check("%s thin loads engine plugin from disk" % lang,
               "driftline-engine.so" in thin)
-        # 骨架与实服 schema 同源：房间容量/状态字段/排行榜文件/about。
+        # 启动器与引擎 schema 同源：房间容量/状态字段/排行榜文件/about。
         check("%s thin skeleton schema matches engine" % lang,
               "players_online" in thin and "capacity" in thin
               and "32" in thin and "driftline.json" in thin

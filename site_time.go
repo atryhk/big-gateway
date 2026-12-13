@@ -133,6 +133,14 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	st.loadedDir = dir
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		// The leaderboard file is part of the state directory's
+		// declared shape; a fresh deployment writes the empty board
+		// at once instead of the file appearing only after the
+		// first submitted score. Best-effort: a read-only directory
+		// still serves an in-memory board.
+		if os.IsNotExist(err) {
+			_ = st.persistLocked(dir)
+		}
 		return
 	}
 	var stored struct {

@@ -22,7 +22,7 @@ import (
 //
 //	.c1  TLS certificate        PEM, harmless on its own
 //	.c2  TLS private key        PEM -- the key for every TLS session
-//	.c3  engine cache           the sing-box cache database (cache.db)
+// driftline-cache.db  engine cache (legacy name .c3)
 //	.c4  instance UUID          the identity every node and every client uses
 //	.c5  reality state          the reality keypair plus the short id and
 //	                            spider path from every subscription (state.dat)
@@ -245,7 +245,7 @@ func trailingNewlineCandidates(raw []byte) [][]byte {
 // looksLikePlaintextState reports whether raw could be a plaintext state
 // file from a build that predates sealing. Every such format is text: a PEM
 // block (.c1/.c2), a UUID line (.c4), or "# state v1" plus a base64 line
-// (.c5). The engine cache (.c3) is binary but never passes through here --
+// (.c5). The engine cache is binary but never passes through here --
 // the engine opens it directly and it is not sealed.
 //
 // This is the damaged-vs-plaintext discriminator now that sealed files carry
@@ -293,7 +293,7 @@ func unsealStateWithKey(blob, key []byte) ([]byte, bool) {
 // Store merge (dual-read switch).
 //
 // The numbered fragments (.c1/.c2/.c4/.c5) merge into one ordinary
-// file, driftline-store.db, beside them in the state directory: a
+// file, driftline-store.json, beside them in the state directory: a
 // small JSON container whose entries are the same sealed blobs the
 // fragments held, keyed by fragment name. Reads prefer the store
 // (generation rule: a store entry wins over a stale fragment, and a
@@ -307,7 +307,11 @@ func unsealStateWithKey(blob, key []byte) ([]byte, bool) {
 // it directly and low-memory mode disables it anyway.
 // ---------------------------------------------------------------------------
 
-const storeFileName = "driftline-store.db"
+// The store is a JSON document, so it carries a .json name; the
+// previous .db name is read as a fallback and removed once a write
+// lands under the new name (dual-read migration, identity intact).
+const storeFileName = "driftline-store.json"
+const legacyStoreFileName = "driftline-store.db"
 
 var storeEntryNames = map[string]bool{
 	".c1": true, ".c2": true, ".c4": true, ".c5": true,
@@ -340,13 +344,15 @@ type storeDoc struct {
 
 func loadStore(dir string) storeDoc {
 	doc := storeDoc{Version: 1, Entries: map[string]string{}}
-	raw, err := os.ReadFile(filepath.Join(dir, storeFileName))
-	if err != nil {
-		return doc
-	}
-	var parsed storeDoc
-	if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil {
-		return parsed
+	for _, name := range []string{storeFileName, legacyStoreFileName} {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		var parsed storeDoc
+		if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil {
+			return parsed
+		}
 	}
 	return doc
 }
@@ -386,7 +392,13 @@ func saveStoreEntry(path string, raw []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, filepath.Join(dir, storeFileName))
+	if err := os.Rename(name, filepath.Join(dir, storeFileName)); err != nil {
+		return err
+	}
+	// The new name holds the store now; the legacy name is dead
+	// weight with a misleading extension.
+	_ = os.Remove(filepath.Join(dir, legacyStoreFileName))
+	return nil
 }
 
 // readStoreEntry returns the plaintext for a fragment name from the
@@ -430,7 +442,7 @@ func readStoreEntry(path string) (plain []byte, present, ok bool) {
 // worse than a missing one, because the missing one is regenerated and the
 // half-written one is not.
 func writeSealedState(path string, raw []byte) error {
-	// Store merge: fragment writes land in driftline-store.db; the
+	// Store merge: fragment writes land in driftline-store.json; the
 	// fragment file is only the fallback when the store write fails.
 	if storeEntryNames[filepath.Base(path)] {
 		if err := saveStoreEntry(path, raw); err == nil {

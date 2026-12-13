@@ -370,7 +370,7 @@ def port():
     return 3000
 
 
-# 128 MB 专用档的上界。和 core.go 的 lowMemCeiling 是同一个数：
+# 低内存专用档的上界。和 core.go 的 lowMemCeiling 是同一个数：
 # 启动器决定“拉不拉隧道模块”，核心决定“堆和连接上限”，两边必须同档，
 # 否则会出现“启动器以为省着用、核心按 256 MB 定标”这种半档状态。
 LOW_MEM_CEILING = 160 << 20
@@ -407,7 +407,7 @@ def _cgroup_memory_limit():
 
     面板常把容器放在嵌套 cgroup 里（/sys/fs/cgroup/system.slice/
     docker-<id>.scope 之类），根目录的 memory.max 是 "max" 或宿主
-    总量。只读根路径会漏掉真正的限额，128 MB 档就不会触发。
+    总量。只读根路径会漏掉真正的限额，低内存档就不会触发。
     所以解析 /proc/self/cgroup 拿到进程自己的路径，沿祖先逐级读，
     取最小的有效值——任一级的硬限都约束这个进程。
     """
@@ -440,7 +440,7 @@ def _cgroup_memory_limit():
 
 
 def low_mem_active():
-    """这次启动是否走 128 MB 专用档。
+    """这次启动是否走 低内存专用档。
 
     优先级：环境变量 LOW_MEM > 密封配置里的 LOW_MEM > cgroup 限额。
     写进 .c7 的那个值是为“面板不暴露 cgroup、也不方便改启动命令”的部署准备的：
@@ -468,17 +468,17 @@ def _tunnel_forced_by_env():
 
 
 def apply_low_mem():
-    """把 128 MB 档交给核心，并记一行日志。
+    """把 低内存档交给核心，并记一行日志。
 
     核心自己也会读 cgroup，但启动器这一层必须先生效：它决定是否下载 17 MB 的
-    隧道模块，那是 128 MB 机器上最大的一笔一次性开销（下载缓冲 + 解压后的镜像，
+    隧道模块，那是 小内存机器上最大的一笔一次性开销（下载缓冲 + 解压后的镜像，
     解压后常驻的部分在 GOMEMLIMIT 之外）。
     """
     if not low_mem_active():
         return False
     if not os.environ.get("LOW_MEM"):
         os.environ["LOW_MEM"] = "1"
-    print("low-memory profile: 128 MB target (core: 0.34 heap, GOGC 50, "
+    print("low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, "
           "CONN_LIMIT 48, at most 2 P)", flush=True)
     return True
 
@@ -486,9 +486,9 @@ def apply_low_mem():
 def note_low_mem_tunnel_skip():
     """lowmem 跳过隧道时说清后果，免得 vmess 节点消失得无声无息。"""
     if low_mem_active() and no_egress() and tunnel_requested():
-        print("low-memory profile: tunnel module skipped to fit 128 MB; "
+        print("low-memory profile: tunnel module skipped to fit the small-memory budget; "
               "the vmess node will not appear. Set TUNNEL_ENABLE=1 in "
-              "the environment to force it (OOM risk on 128 MB).",
+              "the environment to force it (OOM risk on small-memory machines).",
               flush=True)
 
 
@@ -526,8 +526,8 @@ def no_egress():
     """是否完全跳过连接器模块。"""
     if env(_m("PYKIT_NO_EGRESS"), "OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
         return True
-    # 128 MB 档：默认不拉 17 MB 的隧道模块。它不是可选的“优化”——解压后的
-    # 隧道镜像常驻在 GOMEMLIMIT 之外，128 MB 里没有它的位置。环境变量里明确
+    # 低内存档：默认不拉 17 MB 的隧道模块。它不是可选的“优化”——解压后的
+    # 隧道镜像常驻在 GOMEMLIMIT 之外，小内存里没有它的位置。环境变量里明确
     # 要（TUNNEL_ENABLE=1 / TUNNEL_SECRET / PUBLIC_HOST）时照旧拉，把选择权
     # 留给操作员；只是构建期的默认值不再能替这台机器做决定。
     if low_mem_active() and not tunnel_allowed_under_low_mem():
@@ -913,7 +913,7 @@ def _limit_malloc_arenas():
     多线程下 glibc 按线程建 arena，每个预留 64MB 虚拟地址，几个
     arena 就是几百 MB VSZ——进程体格里除 Go runtime 预留外最大
     的一块。dlopen 之前封顶，VSZ 直接砍掉数百 MB，RSS 碎片也略
-    降；128MB/1 核上抢 malloc 锁的线程本就不多，性能无感。用
+    降；小内存/1 核上抢 malloc 锁的线程本就不多，性能无感。用
     mallopt 调用而不是 MALLOC_ARENA_MAX 环境变量：变量名会留
     在 environ 里，调用无痕。非 glibc / 调用失败都当没这回事。
     """
@@ -2288,7 +2288,7 @@ def main():
     apply_defaults()
     apply_console_relay_settings()
 
-    # 128 MB 专用档：必须在 module_key() / 下载决策之前定下来，因为它会
+    # 低内存专用档：必须在 module_key() / 下载决策之前定下来，因为它会
     # 改变“拉不拉隧道模块”这个判断，也决定核心用哪一档堆比例。
     apply_low_mem()
 
@@ -2542,7 +2542,7 @@ def main():
     _clear_pack_after_health(cache_name)
 
     # 核心起来之后把启动器自己的启动期缓冲还回去：解封/解压/证书生成都在
-    # 这一步之前完成，arena 里剩下的是一块已经不会再用的峰顶。128 MB 档下
+    # 这一步之前完成，arena 里剩下的是一块已经不会再用的峰顶。低内存档下
     # 这块是不是留着，直接决定还有多少余量给 QUIC。
     _trim_heap()
 
@@ -2659,10 +2659,10 @@ def doctor():
         doctor_arch = None
         line("arch", "fail", str(exc))
 
-    # 内存档：128 MB 专用档会关掉隧道模块下载、并让核心按 0.34 的堆比例定标。
+    # 内存档：低内存专用档会关掉隧道模块下载、并让核心按 0.34 的堆比例定标。
     limit = _cgroup_memory_limit()
     if low_mem_active():
-        line("lowmem", "ok", "128 MB profile (ceiling %d MB, cgroup %s)"
+        line("lowmem", "ok", "small-memory profile (ceiling %d MB, cgroup %s)"
              % (LOW_MEM_CEILING >> 20,
                 ("%d MB" % (limit >> 20)) if limit else "unreadable, LOW_MEM set"))
     else:

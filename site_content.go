@@ -675,12 +675,11 @@ there is no welcome or state message. Server status:
 <a href="/api/status">/api/status</a>.</p>
 <p>The browser client is embedded in the server script. The
 native engine content pack is downloaded on first start and
-verified at startup; rooms run from the native engine. Optional
-relay content is fetched only when that feature is enabled.
+verified at startup; rooms run from the native engine.
 Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
-native engine and relay content, not browser artwork.</p>
+native engine content, not browser artwork.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>`
 
 // The leaderboard page renders the top scores with names escaped: a pilot name

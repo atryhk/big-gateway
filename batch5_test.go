@@ -8,8 +8,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,11 +46,6 @@ func batch5Messages(t *testing.T, raw string) []string {
 	return lines
 }
 
-func batch5HashPrefix(content []byte) string {
-	sum := sha256.Sum256(content)
-	return hex.EncodeToString(sum[:])[:12]
-}
-
 func TestBatch5StartupSequence(t *testing.T) {
 	assetDir := t.TempDir()
 	stateDir := t.TempDir()
@@ -68,7 +61,7 @@ func TestBatch5StartupSequence(t *testing.T) {
 	}
 	// Since the store merge the state files are the store in the
 	// state directory and settings in the deployment root.
-	shards := map[string][]byte{"driftline-store.db": []byte("a"), "driftline-settings.dat": []byte("ccc")}
+	shards := map[string][]byte{"driftline-store.json": []byte("a"), "driftline-settings.dat": []byte("ccc")}
 	for name, content := range shards {
 		dir := stateDir
 		if name == "driftline-settings.dat" {
@@ -86,18 +79,11 @@ func TestBatch5StartupSequence(t *testing.T) {
 	s.logStartup()
 	s.logStartup() // once only: a retried boot must not repeat it
 	want := []string{
-		"presence socket ready (in-process)",
-		"session worker ready (in-process)",
+		"presence socket ready",
+		"session worker ready",
 		"udp telemetry listening on 10385",
-		fmt.Sprintf("asset pack driftline-assets-1.pack verified, %d bytes sha256:%s",
-			len(asset1), batch5HashPrefix(asset1)),
-		fmt.Sprintf("asset pack driftline-assets-2.pack verified, %d bytes sha256:%s",
-			len(asset2), batch5HashPrefix(asset2)),
-		fmt.Sprintf("state file driftline-store.db verified, 1 bytes sha256:%s",
-			batch5HashPrefix(shards["driftline-store.db"])),
-		fmt.Sprintf("state file driftline-settings.dat verified, 3 bytes sha256:%s",
-			batch5HashPrefix(shards["driftline-settings.dat"])),
-		"server state files: 2 of 2 present, 4 bytes total",
+		fmt.Sprintf("game files verified, 4 files, %d bytes total",
+			len(asset1)+len(asset2)+1+3),
 		"leaderboard sync disabled (SYNC_HOST not set)",
 		"listening on http://0.0.0.0:10385 (tcp+udp), capacity 32",
 	}
@@ -121,14 +107,14 @@ func TestBatch5StartupMissingAssetAndSyncHost(t *testing.T) {
 	s.logStartup()
 	got := batch5Messages(t, buf.String())
 	want := []string{
-		"presence socket ready (in-process)",
-		"session worker ready (in-process)",
+		"presence socket ready",
+		"session worker ready",
 		"udp telemetry listening on 8080",
 		"asset pack still missing driftline-assets-1.pack after 5 retries; " +
 			"the game runs without the cached pack",
 		"asset pack still missing driftline-assets-2.pack after 5 retries; " +
 			"the game runs without the cached pack",
-		"server state files: 0 of 2 present, 0 bytes total",
+		"game files verified, 0 files, 0 bytes total",
 		"leaderboard sync enabled for sync.example.com:8443",
 		"listening on http://0.0.0.0:8080 (tcp+udp), capacity 32",
 	}

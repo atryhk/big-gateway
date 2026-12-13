@@ -23,7 +23,7 @@ START = time.time()
 _rng = random.Random()
 _players = 0
 _scores = {}
-# 与引擎共用同一份排行榜文件，骨架与实服同源。
+# 排行榜文件与引擎共用同一份，格式一致。
 _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
 
 
@@ -40,7 +40,7 @@ def _load_scores():
 
 def _save_scores():
     try:
-        os.makedirs(os.path.dirname(_SCORE_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         tmp = _SCORE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"scores": _scores[:100]}, handle,
@@ -76,7 +76,7 @@ def _tick_players():
 
 
 def rooms():
-    # 与实服同口径：arena-1 容量 32，人数溢出才开 arena-2/3（16）。
+    # arena-1 容量 32，人数溢出才开 arena-2/3（16）。
     out = [{"name": "arena-1", "players": min(_players, 32),
             "capacity": 32}]
     left = _players - 32
@@ -215,7 +215,7 @@ def main():
         while True:
             time.sleep(3600)
     except Exception as exc:
-        # 引擎不可用时游戏骨架照常服务，日志明说原因，补齐文件后重启。
+        # 引擎不可用时游戏照常服务，日志明说原因，补齐文件后重启。
         print("Driftline engine unavailable (%s); serving game only" % exc,
               flush=True)
         _tick_players()

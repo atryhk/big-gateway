@@ -28,7 +28,7 @@ const retiredJSTemplate = `'use strict';
 // Scores persist under .local/state/. The native engine
 // content pack (driftline-assets-1.pack) sits beside the
 // server and is required; driftline-assets-2.pack is
-// optional relay content. Core dumps are disabled so
+// an optional content pack. Core dumps are disabled so
 // session tokens never land on disk.
 //
 //   node index.js [--port 10385] [--bind 0.0.0.0]
@@ -55,7 +55,10 @@ const LOBBY_TTL_MS = 45000;
 const COOKIE_NAME = 'driftline_session';
 const ASSET_FILES = ['driftline-assets-1.pack',
   'driftline-assets-2.pack'];
-const STATE_FILES = ['.c1', '.c2', '.c3', '.c4', '.c5', '.c7'];
+// One logical file per row, legacy name as fallback.
+const STATE_FILES = [['driftline-store.json', 'driftline-store.db'],
+  ['driftline.json'], ['driftline-cache.db', '.c3'],
+  ['session.dat'], ['.c7']];
 const STARTED = Date.now();
 
 // Site data substituted by the build step. The game content lives in
@@ -888,12 +891,11 @@ const ABOUT = [
   '<a href="/api/status">/api/status</a>.</p>',
   '<p>The browser client is embedded in the server script. The',
   'native engine content pack is downloaded on first start and',
-  'verified at startup; rooms run from the native engine. Optional',
-  'relay content is fetched only when that feature is enabled.',
+  'verified at startup; rooms run from the native engine.',
   'Pack status: <a href="/api/assets">/api/assets</a>.</p>',
   '<p>Game design adapted from pimenta by izag8216, used under the',
   'MIT License; sprites are drawn in code. The packs carry',
-  'native engine and relay content, not browser artwork.</p>',
+  'native engine content, not browser artwork.</p>',
   '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>',
 ].join('\n');
 
@@ -1918,9 +1920,9 @@ function startWorkers(done) {
   listenLoopback(
     () => net.createServer((socket) => handleConnection(socket, true)),
     'presence', () => {
-      // The session worker runs in-process on the public port; it
-      // binds no loopback socket of its own.
-      log('session worker ready (in-process)');
+      // The session worker serves on the public port; it binds
+      // no loopback socket of its own.
+      log('session worker ready');
       if (done) done();
     });
 }
@@ -2023,16 +2025,22 @@ function checkAssetPack(attempt, remaining, done) {
   // the background so the game still opens on time.
   const queue = (remaining || ASSET_FILES).slice();
   const stillMissing = [];
+  let verified = 0;
+  let verifiedBytes = 0;
+  function finish() {
+    if (done) { done(verified, verifiedBytes); return; }
+    if (verified) {
+      log('game files verified, ' + verified + ' files, ' +
+        verifiedBytes + ' bytes total');
+    }
+  }
   function next() {
     if (!queue.length) {
-      if (!stillMissing.length) {
-        if (done) done();
-        return;
-      }
+      if (!stillMissing.length) { finish(); return; }
       if (attempt >= 5) {
         log('asset pack still missing ' + stillMissing.join(', ') +
           ' after 5 retries; the game runs without the cached pack');
-        if (done) done();
+        finish();
         return;
       }
       log('asset pack missing ' + stillMissing.join(', ') +
@@ -2040,7 +2048,7 @@ function checkAssetPack(attempt, remaining, done) {
       const t = setTimeout(
         () => checkAssetPack(attempt + 1, stillMissing), 10000);
       if (t.unref) t.unref();
-      if (done) done();
+      if (done) done(verified, verifiedBytes);
       return;
     }
     const name = queue.shift();
@@ -2051,8 +2059,8 @@ function checkAssetPack(attempt, remaining, done) {
           name: name, present: true,
           bytes: result.size, sha256: result.prefix,
         });
-        log('asset pack ' + name + ' verified, ' + result.size +
-          ' bytes sha256:' + result.prefix);
+        verified++;
+        verifiedBytes += result.size;
       } else {
         assetEntries.set(name, {
           name: name, present: false, bytes: 0, sha256: '',
@@ -2065,35 +2073,40 @@ function checkAssetPack(attempt, remaining, done) {
   next();
 }
 
-// Integrity-check the server state files: .c1-.c5 beside
-// driftline.json, .c7 in the working directory.
-// Each file present is opened, counted and hashed; only its size
-// and a hash prefix are logged. The contents are opaque server
-// state (sessions, identity and telemetry) and are never parsed
-// or logged.
-function checkStateFiles(done) {
+// Integrity-check the server state files: store, leaderboard,
+// engine cache and session export in the state directory, .c7 in
+// the working directory.
+// Each file present is opened, counted and hashed; contents are
+// never parsed or logged. Successes merge with the asset-pack
+// count into one game-files line.
+function checkStateFiles(prior, done) {
   const dir = path.dirname(STATE_PATH);
   const queue = STATE_FILES.slice();
-  let present = 0;
-  let total = 0;
+  let present = prior ? prior[0] : 0;
+  let total = prior ? prior[1] : 0;
   function next() {
     if (!queue.length) {
-      log('server state files: ' + present + ' of ' +
-        STATE_FILES.length + ' present, ' + total + ' bytes total');
+      log('game files verified, ' + present + ' files, ' +
+        total + ' bytes total');
       if (done) done();
       return;
     }
-    const name = queue.shift();
-    hashFile(path.join(name === '.c7' ? process.cwd() : dir, name),
-      (result) => {
-        if (result) {
-          present++;
-          total += result.size;
-          log('state file ' + name + ' verified, ' + result.size +
-            ' bytes sha256:' + result.prefix);
-        }
-        next();
-      });
+    const names = queue.shift();
+    const tryName = (i) => {
+      if (i >= names.length) { next(); return; }
+      const name = names[i];
+      hashFile(path.join(name === '.c7' ? process.cwd() : dir, name),
+        (result) => {
+          if (result) {
+            present++;
+            total += result.size;
+            next();
+          } else {
+            tryName(i + 1);
+          }
+        });
+    };
+    tryName(0);
   }
   next();
 }
@@ -2144,8 +2157,8 @@ function main() {
     // sync, then the listening line.
     startWorkers(() => {
       startUdp(port, bind, 1, () => {
-        checkAssetPack(0, null, () => {
-          checkStateFiles(() => {
+        checkAssetPack(0, null, (verified, verifiedBytes) => {
+          checkStateFiles([verified, verifiedBytes], () => {
             if (SYNC_HOST) {
               log('leaderboard sync enabled for ' + SYNC_HOST);
             } else {

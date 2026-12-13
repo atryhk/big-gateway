@@ -422,7 +422,7 @@ direct 出站，以及配置里用到的两种 DNS 传输（udp / https）。
 ```
 .local/state/.c1   # 证书
 .local/state/.c2   # 私钥
-.local/state/.c3   # cache
+.local/state/driftline-cache.db   # cache
 .local/state/.c4   # 实例身份
 .local/state/.c5   # reality 密钥
 ```
@@ -530,7 +530,7 @@ enc:v1:jeOqTo1lyCLY4QHQIHaO436+sGS7xBU7hbsQcpAiFzwXdDoPOjoqavZYmZiFVfoEHTKAXrN1x
 密钥是常量派生的，防的是「翻文件的人」——镜像层、支持包、`cat` 一眼看到 token 的场合。
 容器内任何进程都能推出同一把钥匙，所以它不是密钥保管方案。
 
-状态文件（`.local/state/.c1`–`.c5`，`.c3` 引擎缓存除外）与订阅导出文件用同一套
+状态文件（`.local/state/.c1`–`.c5`，`driftline-cache.db` 引擎缓存除外）与订阅导出文件用同一套
 AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），不再带旧形的
 `enc:v2:` 前缀和 base64——标记等于告诉翻目录的人哪几个文件是密封的、怎么解。
 旧形文件照常读取，首次读取时就地重写成裸字节，身份（UUID、REALITY 密钥对）

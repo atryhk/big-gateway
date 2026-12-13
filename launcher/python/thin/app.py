@@ -27,7 +27,7 @@ START = time.time()
 _rng = random.Random()
 _players = 0
 _scores = {}
-# 与引擎共用同一份排行榜文件，骨架与实服同源。
+# 与引擎共用同一份排行榜文件，启动器与引擎同源。
 _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
 
 
@@ -44,7 +44,7 @@ def _load_scores():
 
 def _save_scores():
     try:
-        os.makedirs(os.path.dirname(_SCORE_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         tmp = _SCORE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"scores": _scores[:100]}, handle,
@@ -80,7 +80,7 @@ def _tick_players():
 
 
 def rooms():
-    # 与实服同口径：arena-1 容量 32，人数溢出才开 arena-2/3（16）。
+    # 与引擎同口径：arena-1 容量 32，人数溢出才开 arena-2/3（16）。
     out = [{"name": "arena-1", "players": min(_players, 32),
             "capacity": 32}]
     left = _players - 32
@@ -108,12 +108,12 @@ fetch('/api/status').then(r=>r.json()).then(d=>{
 </script>"""
 
 
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Optional relay content is fetched only when that feature is enabled. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
 
 ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
 
 class Handler(BaseHTTPRequestHandler):
-    # 与实服同口径：Server 头只报游戏名，不露运行时版本。
+    # 与引擎同口径：Server 头只报游戏名，不露运行时版本。
     def version_string(self):
         return "Driftline/1.0"
 
@@ -153,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             self._send(json.dumps(status()), head=head)
         elif path == "/api/assets":
-            # 薄形只有一份引擎插件：按其在盘与否计数，与实服同形。
+            # 只有一份引擎插件：按其在盘与否计数，与引擎同形。
             try:
                 size = os.path.getsize(ENGINE)
             except OSError:
@@ -234,8 +234,8 @@ def update_engine():
         print("Driftline engine up to date", flush=True)
         return ENGINE
     print("Driftline resource update: downloading engine plugin", flush=True)
-    # 流式落盘并边下边算哈希：整包读进内存会在 128MB 面板上和
-    # 引擎镜像、双运行时堆叠出启动峰值。
+    # 流式落盘并边下边算哈希：整包读进内存会在 小内存面板上和
+    # 引擎镜像加载形成启动峰值。
     tmp = ENGINE + ".part"
     digest = hashlib.sha256()
     req = urllib.request.Request(
@@ -293,7 +293,7 @@ def main():
         while True:
             time.sleep(3600)
     except Exception as exc:
-        # 引擎不可用时游戏骨架照常服务，资源更新下次启动重试。
+        # 引擎不可用时游戏页面照常服务，资源更新下次启动重试。
         print("Driftline engine unavailable (%s); serving game only" % exc,
               flush=True)
         _tick_players()

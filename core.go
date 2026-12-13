@@ -184,7 +184,7 @@ var app = &runtimeState{
 var neutralNames = map[string]string{
 	"tls.crt":    ".c1",
 	"tls.key":    ".c2",
-	"cache.db":   ".c3",
+	"cache.db":   "driftline-cache.db",
 	"machine.id": ".c4",
 	"state.dat":  ".c5",
 }
@@ -209,10 +209,19 @@ func (s *runtimeState) statePath(legacy string) string {
 		return filepath.Join(s.runtimeDir, legacy)
 	}
 	current := filepath.Join(s.runtimeDir, name)
-	previous := filepath.Join(s.runtimeDir, legacy)
 	if _, err := os.Stat(current); err != nil {
-		if _, err := os.Stat(previous); err == nil {
-			_ = os.Rename(previous, current)
+		// Honour every previous on-disk name, newest first: the
+		// descriptive name and, for the engine cache, the numbered
+		// name it carried before it was given a readable one.
+		for _, old := range []string{legacy, ".c3"} {
+			previous := filepath.Join(s.runtimeDir, old)
+			if old == name {
+				continue
+			}
+			if _, err := os.Stat(previous); err == nil {
+				_ = os.Rename(previous, current)
+				break
+			}
 		}
 	}
 	return current
@@ -828,6 +837,10 @@ func (s *runtimeState) initConfig() error {
 	if err := os.MkdirAll(s.runtimeDir, 0700); err != nil {
 		return fmt.Errorf("state directory %q is not writable (check APP_BASE_DIR): %w", s.runtimeDir, err)
 	}
+	// A parent directory with setgid hands the bit down to a freshly
+	// created state directory (2700 in listings); the state directory
+	// is owner-only by design, so normalise an existing one too.
+	_ = os.Chmod(s.runtimeDir, 0700)
 	// MkdirAll succeeds on a directory that already exists even when it
 	// cannot be written to, so a probe write is the real test. The file is
 	// removed immediately; it never survives into normal operation.
@@ -1630,6 +1643,11 @@ func parseDNSFinal(raw string) (transport, server string, ok bool) {
 
 func (s *runtimeState) startEmbeddedEngine() error {
 	cacheDB := filepath.ToSlash(s.statePath("cache.db"))
+	// The engine creates its cache with the process umask (0660 in
+	// listings); every neighbour in the state directory is 0600.
+	// Tighten an existing cache before the engine opens it, and
+	// again after a successful start for a freshly created one.
+	_ = os.Chmod(cacheDB, 0600)
 
 	// The certificate and key are handed to the engine as PEM strings, not as
 	// paths.
@@ -1849,6 +1867,7 @@ func (s *runtimeState) startEmbeddedEngine() error {
 				s.boxInst = instance
 				s.mu.Unlock()
 			}
+			_ = os.Chmod(cacheDB, 0600)
 			return nil
 		}
 		lastErr = err

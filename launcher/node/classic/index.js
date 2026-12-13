@@ -379,7 +379,7 @@ function tunnelRequested() {
     return false;
 }
 
-// 128 MB 专用档的上界。和 core.go 的 lowMemCeiling、app.py 的同名常量一致：
+// 低内存专用档的上界。和 core.go 的 lowMemCeiling、app.py 的同名常量一致：
 // 启动器决定“拉不拉隧道模块”，核心决定“堆和连接上限”，两边必须同档。
 const LOW_MEM_CEILING = 160 << 20;
 
@@ -407,7 +407,7 @@ function cgroupAncestors(root, sub) {
 
 function cgroupMemoryLimit() {
     // 面板常把容器放在嵌套 cgroup 里，根目录的 memory.max 是
-    // "max" 或宿主总量。只读根路径会漏掉真正的限额，128 MB 档
+    // "max" 或宿主总量。只读根路径会漏掉真正的限额，低内存档
     // 就不会触发。所以解析 /proc/self/cgroup 拿到进程自己的
     // 路径，沿祖先逐级读，取最小的有效值。
     const candidates = [];
@@ -442,7 +442,7 @@ function cgroupMemoryLimit() {
     return best;
 }
 
-// 这次启动是否走 128 MB 专用档。LOW_MEM 显式优先，否则按 cgroup。
+// 这次启动是否走 低内存专用档。LOW_MEM 显式优先，否则按 cgroup。
 function lowMemActive() {
     // 优先级：环境 LOW_MEM > 密封配置里的 LOW_MEM > cgroup 限额。
     let raw = (env('LOW_MEM') || '').toLowerCase();
@@ -462,20 +462,20 @@ function tunnelForcedByEnv() {
     return ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
 }
 
-// 把 128 MB 档交给核心，并记一行日志。
+// 把 低内存档交给核心，并记一行日志。
 function applyLowMem() {
     if (!lowMemActive()) return false;
     if (!process.env.LOW_MEM) process.env.LOW_MEM = '1';
-    console.log('low-memory profile: 128 MB target (core: 0.34 heap, GOGC 50, ' +
+    console.log('low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, ' +
                 'CONN_LIMIT 48, at most 2 P)');
     // Node 宿主本身常驻就比 Python 大一截，V8 堆又没有上限：
-    // 128 MB 上优先 Python 启动器，或给 V8 一个上限（不自动
+    // small memory 上优先 Python 启动器，或给 V8 一个上限（不自动
     // re-exec，改启动命令是操作员的决定）。
     const nodeOptions = process.env.NODE_OPTIONS || '';
     if (!nodeOptions.includes('--max-old-space-size') &&
         !process.execArgv.some((a) => a.includes('--max-old-space-size'))) {
         console.log('low-memory profile: Node host has no V8 heap cap; ' +
-                    'prefer the Python launcher on 128 MB, or set ' +
+                    'prefer the Python launcher on small-memory machines, or set ' +
                     'NODE_OPTIONS=--max-old-space-size=32');
     }
     return true;
@@ -485,9 +485,9 @@ function noteLowMemTunnelSkip() {
     // lowmem 跳过隧道时说清后果，免得 vmess 节点消失得无声无息。
     if (lowMemActive() && noEgress() && tunnelRequested()) {
         console.log('low-memory profile: tunnel module skipped to fit ' +
-                    '128 MB; the vmess node will not appear. Set ' +
+                    'small memory; the vmess node will not appear. Set ' +
                     'TUNNEL_ENABLE=1 in the environment to force it ' +
-                    '(OOM risk on 128 MB).');
+                    '(OOM risk on small-memory machines).');
     }
 }
 
@@ -495,8 +495,8 @@ function noteLowMemTunnelSkip() {
 function noEgress() {
     const legacy = (env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE') || '').toLowerCase();
     if (['1', 'true', 'yes', 'on'].includes(legacy)) return true;
-    // 128 MB 档默认不拉 17 MB 的隧道模块：解压后的镜像常驻在 GOMEMLIMIT 之外，
-    // 128 MB 里没有它的位置。环境变量明确要时照旧拉。
+    // 低内存档默认不拉 17 MB 的隧道模块：解压后的镜像常驻在 GOMEMLIMIT 之外，
+    // 小内存里没有它的位置。环境变量明确要时照旧拉。
     if (lowMemActive() && !tunnelForcedByEnv()) return true;
     return !tunnelRequested();
 }
@@ -1807,7 +1807,7 @@ async function main() {
     applyDefaults();
     applyConsoleRelaySettings();
 
-    // 128 MB 专用档：必须在 moduleKey() / 下载决策之前定下来。
+    // 低内存专用档：必须在 moduleKey() / 下载决策之前定下来。
     applyLowMem();
 
     // CPU_COMPAT=1 时，在任何模块被映射之前关掉 CPU 快路径（默认不开）。

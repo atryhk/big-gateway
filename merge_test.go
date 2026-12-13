@@ -391,7 +391,7 @@ func TestNoCertMeansNoHY2Node(t *testing.T) {
 	}
 }
 
-// removeStoreEntries deletes named entries from driftline-store.db and
+// removeStoreEntries deletes named entries from driftline-store.json and
 // any same-named fragment files beside it.
 func removeStoreEntries(t *testing.T, base string, names ...string) {
 	t.Helper()
@@ -436,7 +436,7 @@ func corruptStoreEntry(t *testing.T, base, name string) {
 func TestEngineStartsWithoutCert(t *testing.T) {
 	s := simBoot(t, nil)
 	// Remove the certificate the boot just generated. Since the store
-	// merge it lives as .c1/.c2 entries inside driftline-store.db, not
+	// merge it lives as .c1/.c2 entries inside driftline-store.json, not
 	// as fragment files, so delete the entries (and any fragment
 	// files a fallback write may have left).
 	removeStoreEntries(t, s.baseDir, ".c1", ".c2")

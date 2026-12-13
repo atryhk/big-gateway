@@ -113,7 +113,7 @@ func TestUnsealEnvDualRead(t *testing.T) {
 
 // --- store helpers -------------------------------------------------------
 // Since the store merge the numbered fragments live as sealed entries
-// inside driftline-store.db; tests that damage or delete state must
+// inside driftline-store.json; tests that damage or delete state must
 // manipulate the store entry, not a fragment file the store supersedes.
 
 func writeStoreDoc(t *testing.T, dir string, doc storeDoc) {
@@ -388,7 +388,7 @@ func TestUnsealEnvBlobEndingInCR(t *testing.T) {
 }
 
 // Store merge: a fragment written by an older build migrates into
-// driftline-store.db on first read with identity unchanged, writes
+// driftline-store.json on first read with identity unchanged, writes
 // land in the store only, and a store entry wins over the retained
 // fragment.
 func TestStoreMergeDualRead(t *testing.T) {

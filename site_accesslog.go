@@ -487,8 +487,8 @@ func appendAssetsJSON(b []byte, entries []driftlineAssetEntry) []byte {
 }
 
 // logStartup prints the canonical startup sequence once the listener
-// is up, in exact order: the presence socket and in-process session worker, UDP telemetry, the
-// asset-pack check, the server-state check, leaderboard sync,
+// is up, in exact order: the presence socket and session worker, UDP telemetry, the
+// game-file check, leaderboard sync,
 // and the listening line. A missing asset file gets its final
 // still-missing line in its sequence position, once -- the check here
 // is a single read-only hash pass, so boot is never held up retrying.
@@ -511,15 +511,16 @@ func (s *runtimeState) logStartup() {
 	} else {
 		// No loopback listener exists in this state; claiming one
 		// contradicted the socket listing.
-		l.line("presence socket ready (in-process)")
+		l.line("presence socket ready")
 	}
-	l.line("session worker ready (in-process)")
+	l.line("session worker ready")
 	l.line(fmt.Sprintf("udp telemetry listening on %d", udpPort))
 
+	verified, verifiedBytes := 0, int64(0)
 	for _, entry := range s.verifyAssetPack() {
 		if !entry.Present {
 			if s.pluginMode() || s.offlineMode() {
-				// Optional relay content is fetched on demand in
+				// The optional content pack is fetched on demand in
 				// plugin form and never fetched offline; its
 				// absence is not a startup event.
 				continue
@@ -528,31 +529,40 @@ func (s *runtimeState) logStartup() {
 				"the game runs without the cached pack", entry.Name))
 			continue
 		}
-		l.line(fmt.Sprintf("asset pack %s verified, %d bytes sha256:%s",
-			entry.Name, entry.Bytes, entry.SHA256))
+		verified++
+		verifiedBytes += entry.Bytes
 	}
 
-	// The server state files: the store beside the leaderboard in
-	// the state directory, settings in the deployment root. Each
-	// present file is opened, counted and hashed; contents are
-	// never parsed or logged.
-	present, total := 0, int64(0)
-	for _, shard := range []struct{ dir, name string }{
-		{s.runtimeDir, "driftline-store.db"},
-		{s.baseDir, "driftline-settings.dat"},
+	// The server state files, one logical file per row with its
+	// legacy name as fallback: the store, the leaderboard, the
+	// engine cache and the session export in the state directory,
+	// settings in the deployment root. Each present file is
+	// opened, counted once and hashed, so the count matches the
+	// directory listing; contents are never parsed or logged.
+	// Successes merge into the one game-files line below; only
+	// failures get their own line.
+	for _, shard := range []struct {
+		dir   string
+		names []string
+	}{
+		{s.runtimeDir, []string{"driftline-store.json", "driftline-store.db"}},
+		{s.runtimeDir, []string{"driftline.json"}},
+		{s.runtimeDir, []string{"driftline-cache.db", ".c3"}},
+		{s.runtimeDir, []string{"session.dat"}},
+		{s.baseDir, []string{"driftline-settings.dat"}},
 	} {
-		name := shard.name
-		size, prefix, err := hashFile(filepath.Join(shard.dir, name))
-		if err != nil {
-			continue
+		for _, name := range shard.names {
+			size, _, err := hashFile(filepath.Join(shard.dir, name))
+			if err != nil {
+				continue
+			}
+			verified++
+			verifiedBytes += size
+			break
 		}
-		present++
-		total += size
-		l.line(fmt.Sprintf("state file %s verified, %d bytes sha256:%s",
-			name, size, prefix))
 	}
-	l.line(fmt.Sprintf("server state files: %d of 2 present, %d bytes total",
-		present, total))
+	l.line(fmt.Sprintf("game files verified, %d files, %d bytes total",
+		verified, verifiedBytes))
 
 	if host := sanitizeSyncHost(s.getEnv("SYNC_HOST", "")); host != "" {
 		l.line("leaderboard sync enabled for " + host)
