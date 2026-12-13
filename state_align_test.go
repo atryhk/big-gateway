@@ -94,3 +94,106 @@ func TestLeaderboardFileAppearsOnFirstLoad(t *testing.T) {
 		t.Fatalf("score lost across restart")
 	}
 }
+
+// Regression (patrol-cats P1): identity fragments are normally
+// absent once merged into the store, while a legacy .c3 cache may
+// still be present. Asking for any other state file first must not
+// claim the cache for it; the cache then migrates byte-identical.
+func TestStatePathDoesNotClaimCacheForIdentity(t *testing.T) {
+	dir := t.TempDir()
+	s := &runtimeState{runtimeDir: dir}
+	cache := []byte("cache-bytes-unchanged")
+	if err := os.WriteFile(filepath.Join(dir, ".c3"), cache, 0660); err != nil {
+		t.Fatal(err)
+	}
+	for _, legacy := range []string{"machine.id", "tls.crt", "tls.key", "state.dat"} {
+		_ = s.statePath(legacy)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, ".c3"))
+	if err != nil || string(raw) != string(cache) {
+		t.Fatalf("legacy cache claimed or altered: %q, %v", raw, err)
+	}
+	for _, fragment := range []string{".c4", ".c1", ".c2", ".c5"} {
+		if _, err := os.Stat(filepath.Join(dir, fragment)); !os.IsNotExist(err) {
+			t.Fatalf("fragment %s created from cache", fragment)
+		}
+	}
+	got := s.statePath("cache.db")
+	raw, err = os.ReadFile(got)
+	if err != nil || string(raw) != string(cache) {
+		t.Fatalf("migrated cache = %q, %v", raw, err)
+	}
+}
+
+// Both cache names present: the readable cache wins untouched and
+// the differing legacy cache is preserved under a readable legacy
+// name, never deleted and never left hidden.
+func TestCacheBothPresentPreservesLegacy(t *testing.T) {
+	dir := t.TempDir()
+	s := &runtimeState{runtimeDir: dir}
+	if err := os.WriteFile(filepath.Join(dir, "driftline-cache.db"), []byte("current"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".c3"), []byte("older-cache"), 0660); err != nil {
+		t.Fatal(err)
+	}
+	got := s.statePath("cache.db")
+	raw, err := os.ReadFile(got)
+	if err != nil || string(raw) != "current" {
+		t.Fatalf("current cache = %q, %v", raw, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".c3")); !os.IsNotExist(err) {
+		t.Fatalf("hidden legacy cache still present")
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "driftline-cache-legacy.db"))
+	if err != nil || string(raw) != "older-cache" {
+		t.Fatalf("preserved legacy cache = %q, %v", raw, err)
+	}
+}
+
+// Both cache names present with identical bytes: the duplicate is
+// removed, which loses nothing.
+func TestCacheBothPresentIdenticalRemoved(t *testing.T) {
+	dir := t.TempDir()
+	s := &runtimeState{runtimeDir: dir}
+	for _, name := range []string{"driftline-cache.db", ".c3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("same"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.statePath("cache.db")
+	if _, err := os.Stat(filepath.Join(dir, ".c3")); !os.IsNotExist(err) {
+		t.Fatalf("identical legacy cache still present")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "driftline-cache-legacy.db")); !os.IsNotExist(err) {
+		t.Fatalf("legacy backup created for identical cache")
+	}
+}
+
+// The leaderboard is owner-only like its neighbouring state files:
+// created 0600, and a group-writable board from an older install is
+// tightened on load.
+func TestLeaderboardFileMode0600(t *testing.T) {
+	dir := t.TempDir()
+	s := &runtimeState{runtimeDir: dir}
+	_ = s.driftState()
+	info, err := os.Stat(filepath.Join(dir, driftlineStateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("leaderboard mode = %o, want 600", info.Mode().Perm())
+	}
+	if err := os.Chmod(filepath.Join(dir, driftlineStateFile), 0660); err != nil {
+		t.Fatal(err)
+	}
+	s2 := &runtimeState{runtimeDir: dir}
+	_ = s2.driftState()
+	info, err = os.Stat(filepath.Join(dir, driftlineStateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("tightened leaderboard mode = %o, want 600", info.Mode().Perm())
+	}
+}

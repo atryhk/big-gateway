@@ -131,6 +131,9 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	path := filepath.Join(dir, driftlineStateFile)
 	st.loadedPath = path
 	st.loadedDir = dir
+	// State files are owner-only like their neighbours; an older
+	// install may have created the board group-writable.
+	_ = os.Chmod(path, 0600)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		// The leaderboard file is part of the state directory's

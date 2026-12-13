@@ -90,6 +90,7 @@ STATE_PATH = os.path.join(DATA_DIR, "driftline.json")
 STATE_FILES = (("driftline-store.json", "driftline-store.db"),
                ("driftline.json",),
                ("driftline-cache.db", ".c3"),
+               ("driftline-cache-legacy.db",),
                ("session.dat",),
                (".c7",))
 LOBBY_TTL = 45.0
@@ -194,6 +195,7 @@ def sanitize_name(value):
 def load_scores():
     global _scores
     try:
+        os.chmod(STATE_PATH, 0o600)
         with open(STATE_PATH, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
         rows = raw.get("scores", []) if isinstance(raw, dict) else []
@@ -220,7 +222,9 @@ def save_scores_locked():
     os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
     os.chmod(DATA_DIR, 0o700)
     tmp_path = STATE_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as handle:
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump({"scores": _scores[:SCORE_KEEP]}, handle)
     os.replace(tmp_path, STATE_PATH)
 
@@ -2497,6 +2501,7 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
+<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>"""
 
 ROBOTS = "User-agent: *\nDisallow: /api/\n"

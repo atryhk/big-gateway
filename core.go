@@ -211,9 +211,17 @@ func (s *runtimeState) statePath(legacy string) string {
 	current := filepath.Join(s.runtimeDir, name)
 	if _, err := os.Stat(current); err != nil {
 		// Honour every previous on-disk name, newest first: the
-		// descriptive name and, for the engine cache, the numbered
-		// name it carried before it was given a readable one.
-		for _, old := range []string{legacy, ".c3"} {
+		// descriptive name and, for the engine cache only, the
+		// numbered name it carried before it was given a readable
+		// one. The numbered cache name must never be claimed for
+		// any other state file: identity fragments are normally
+		// absent once merged into the store, and claiming the
+		// cache for one of them would destroy its contents.
+		candidates := []string{legacy}
+		if legacy == "cache.db" {
+			candidates = append(candidates, ".c3")
+		}
+		for _, old := range candidates {
 			previous := filepath.Join(s.runtimeDir, old)
 			if old == name {
 				continue
@@ -223,8 +231,35 @@ func (s *runtimeState) statePath(legacy string) string {
 				break
 			}
 		}
+	} else if legacy == "cache.db" {
+		s.retireLegacyCache(current)
 	}
 	return current
+}
+
+// retireLegacyCache clears the numbered cache name when the readable
+// cache already exists, without losing data: an empty or identical
+// leftover is removed, a differing one is kept under a readable
+// legacy name instead of being deleted or left hidden.
+func (s *runtimeState) retireLegacyCache(current string) {
+	old := filepath.Join(s.runtimeDir, ".c3")
+	rawOld, err := os.ReadFile(old)
+	if err != nil {
+		return
+	}
+	if len(rawOld) == 0 {
+		_ = os.Remove(old)
+		return
+	}
+	if rawCurrent, err := os.ReadFile(current); err == nil &&
+		bytes.Equal(rawOld, rawCurrent) {
+		_ = os.Remove(old)
+		return
+	}
+	legacy := filepath.Join(s.runtimeDir, "driftline-cache-legacy.db")
+	if _, err := os.Stat(legacy); err != nil {
+		_ = os.Rename(old, legacy)
+	}
 }
 
 // logf writes only when DEBUG_LOG is set: a container that logs nothing is

@@ -548,6 +548,7 @@ func (s *runtimeState) logStartup() {
 		{s.runtimeDir, []string{"driftline-store.json", "driftline-store.db"}},
 		{s.runtimeDir, []string{"driftline.json"}},
 		{s.runtimeDir, []string{"driftline-cache.db", ".c3"}},
+		{s.runtimeDir, []string{"driftline-cache-legacy.db"}},
 		{s.runtimeDir, []string{"session.dat"}},
 		{s.baseDir, []string{"driftline-settings.dat"}},
 	} {

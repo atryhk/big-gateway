@@ -645,11 +645,11 @@ var (
 // driftlineAboutPage is the player-facing brief: the arena
 // shooter, the shared leaderboard, lobby presence, UDP telemetry
 // and the asset-pack manifest. It claims no welcome or state
-// message on the presence socket, because none happens, and it
-// does not describe server internals (state files, cache paths,
-// loopback workers, sync configuration) -- those explanations live
-// in the retired servers' docstrings and code comments, where a
-// panel inspector reads them, not on a page served to players.
+// message on the presence socket, because none happens. It names
+// the state files in one sentence, verbatim as they appear in the
+// state directory listing, so every file there is claimed; deeper
+// internals (loopback workers, sync configuration) stay in the
+// retired servers' docstrings and code comments.
 const driftlineAboutPage = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>About Driftline</title><link rel="icon" href="/favicon.ico">` + driftlinePageStyle + `</head><body><h1>About Driftline</h1>
@@ -680,6 +680,7 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
+<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>`
 
 // The leaderboard page renders the top scores with names escaped: a pilot name

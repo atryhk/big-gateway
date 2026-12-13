@@ -34,6 +34,7 @@ _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
 def _load_scores():
     """排行榜落盘读取：与引擎同一文件同一格式，重启不清零。"""
     try:
+        os.chmod(_SCORE_FILE, 0o600)
         with open(_SCORE_FILE, encoding="utf-8") as handle:
             rows = json.load(handle).get("scores", [])
         return [{"name": str(r["name"]), "score": int(r["score"]),
@@ -44,7 +45,10 @@ def _load_scores():
         try:
             os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700,
                         exist_ok=True)
-            with open(_SCORE_FILE, "w", encoding="utf-8") as handle:
+            fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"scores": []}, handle)
                 handle.write(chr(10))
         except OSError:
@@ -58,7 +62,9 @@ def _save_scores():
     try:
         os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         tmp = _SCORE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump({"scores": _scores[:100]}, handle,
                       ensure_ascii=False)
             handle.write(chr(10))
@@ -120,7 +126,7 @@ fetch('/api/status').then(r=>r.json()).then(d=>{
 </script>"""
 
 
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
 
 ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
 

@@ -58,6 +58,7 @@ const ASSET_FILES = ['driftline-assets-1.pack',
 // One logical file per row, legacy name as fallback.
 const STATE_FILES = [['driftline-store.json', 'driftline-store.db'],
   ['driftline.json'], ['driftline-cache.db', '.c3'],
+  ['driftline-cache-legacy.db'],
   ['session.dat'], ['.c7']];
 const STARTED = Date.now();
 
@@ -163,6 +164,7 @@ function sortScores() {
 
 function loadScores() {
   try {
+    fs.chmodSync(STATE_PATH, 0o600);
     const data = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
     const rows = Array.isArray(data) ? data : data.scores;
     if (Array.isArray(rows)) {
@@ -181,7 +183,9 @@ function saveScores() {
   try {
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
     const tmp = STATE_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) }));
+    fs.writeFileSync(tmp, JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) }),
+      { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, STATE_PATH);
   } catch (e) {
     log('score store write failed');
@@ -896,6 +900,7 @@ const ABOUT = [
   '<p>Game design adapted from pimenta by izag8216, used under the',
   'MIT License; sprites are drawn in code. The packs carry',
   'native engine content, not browser artwork.</p>',
+  '<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>',
   '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>',
 ].join('\n');
 
