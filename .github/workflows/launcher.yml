@@ -19,6 +19,7 @@ on:
       # 在这里跑只会因为没有 cache-*.bin 而失败。
       - 'tools/check_*.py'
       - 'tools/check_*.js'
+      - 'tools/ci_check_coverage.py'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
       - '!tools/check_memfd.py'
@@ -27,12 +28,16 @@ on:
       - '!tools/check_supervisor.py'
       - '!tools/check_tls_not_rate_limited.py'
       - '!tools/check_woff2.py'
+      - '!tools/check_woff2_boot.py'
+      - '!tools/check_plain_engine.py'
+      - '!tools/check_binary_hygiene.py'
       - '.github/workflows/launcher.yml'
   pull_request:
     paths:
       - 'launcher/**'
       - 'tools/check_*.py'
       - 'tools/check_*.js'
+      - 'tools/ci_check_coverage.py'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
       - '!tools/check_memfd.py'
@@ -41,6 +46,9 @@ on:
       - '!tools/check_supervisor.py'
       - '!tools/check_tls_not_rate_limited.py'
       - '!tools/check_woff2.py'
+      - '!tools/check_woff2_boot.py'
+      - '!tools/check_plain_engine.py'
+      - '!tools/check_binary_hygiene.py'
   workflow_dispatch:
 
 permissions:

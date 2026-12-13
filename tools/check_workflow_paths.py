@@ -112,18 +112,29 @@ CASES = [
     (".github/workflows/main.yml", {"main.yml"}),
 
     # 编进产物里：必须重新构建。
-    ("tools/loader.c", {"main.yml"}),
     ("tools/guard.c", {"main.yml"}),
     ("tools/guard.h", {"main.yml"}),
     ("tools/seal_module.py", {"main.yml"}),
     ("tools/gen_guard_strings.py", {"main.yml"}),
     ("tools/publish_pack.py", {"main.yml"}),
 
-    # 手动工具（文件头写着“手动运行，不进 CI”），但 main.yml 的触发
-    # 规则只排除了 check_*/dump_*，所以改它们仍会触发 main.yml。
-    ("tools/audit_disguise.py", {"main.yml"}),
-    ("tools/audit_egress.py", {"main.yml"}),
-    ("tools/e2e_http.py", {"main.yml"}),
+    # 手动工具（文件头写着“手动运行，不进 CI”）：路径收窄后改它们
+    # 不再触发任何构建——这正是收窄的目的。
+    ("tools/audit_disguise.py", set()),
+    ("tools/audit_egress.py", set()),
+    ("tools/e2e_http.py", set()),
+    ("tools/measure_lowmem.sh", set()),
+    ("tools/failure_test.py", set()),
+    # 进产物/流水线真跑的工具：必须触发 main。
+    ("tools/loader.c", {"main.yml"}),
+    ("tools/clean_engine.c", {"main.yml"}),
+    ("tools/pack3.py", {"main.yml"}),
+    ("tools/make_overlay.py", {"main.yml"}),
+    ("tools/check_plain_engine.py", {"main.yml"}),
+    ("tools/check_binary_hygiene.py", {"main.yml"}),
+    ("tools/requirements-ci.txt", {"main.yml"}),
+    # gate 覆盖率脚本：launcher 秒级门禁负责，不全量构建。
+    ("tools/ci_check_coverage.py", {"launcher.yml"}),
     # 要加载 cache-*.bin 才能跑的检查：main.yml 重新包含进来。
     ("tools/check_assets.py", {"main.yml"}),
     ("tools/check_disk_secrets.py", {"main.yml"}),

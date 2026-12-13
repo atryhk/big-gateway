@@ -159,18 +159,20 @@ type runtimeState struct {
 	boxInst         *box.Box
 
 	// Driftline cover frontend
-	driftMu      sync.Mutex
-	drift        *driftlineState
-	coverLog     *coverLogger
-	limiter      *rateLimiter
-	connSem      chan struct{}
-	overflowSem  chan struct{}
-	connLive     map[string]*ipLiveConn
-	connLiveMu   sync.Mutex
-	connLiveGC   time.Time
-	tgNotifyOnce sync.Once
-	tgSent       bool
-	tunnelErr    string
+	driftMu            sync.Mutex
+	drift              *driftlineState
+	coverLog           *coverLogger
+	limiter            *rateLimiter
+	connSem            chan struct{}
+	overflowSem        chan struct{}
+	connLive           map[string]*ipLiveConn
+	connLiveMu         sync.Mutex
+	connLiveGC         time.Time
+	tgNotifyOnce       sync.Once
+	tgSent             bool
+	honeypotMu         sync.Mutex
+	lastHoneypotRotate time.Time
+	tunnelErr          string
 }
 
 var app = &runtimeState{
@@ -370,6 +372,16 @@ func (s *runtimeState) lookupEnv(key string) (string, bool) {
 
 // readEnv is one name, in the same precedence getEnv documents.
 func (s *runtimeState) readEnv(key string) (string, bool) {
+	// Honeypot-rotated credentials win over the panel environment:
+	// after a hit the panel variable is exactly what the cat read.
+	if rotationKey(key) && s.rotationOwned() {
+		s.mu.RLock()
+		v, ok := s.envOverrides[key]
+		s.mu.RUnlock()
+		if ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v), true
+		}
+	}
 	// Console-owned relay values win over the panel environment:
 	// the operator saved them from the backend precisely to
 	// override whatever the panel/runtime environ carries (an old

@@ -707,7 +707,7 @@ func adminFields(scope string) []adminField {
 			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "实质：订阅路径访问令牌，设置后订阅地址需带令牌。", false},
 			{"ACCESS_TOKEN_PREV", "订阅令牌轮换宽限（旧令牌）", "secret", nil, "实质：轮换订阅令牌时填旧令牌，宽限期内旧订阅仍可拉取；留空不启用。", false},
 			{"ACCESS_TOKEN_PREV_UNTIL", "旧令牌宽限截止（Unix 秒）", "text", nil, "实质：旧订阅令牌失效时刻（Unix 秒）；过期后仅新令牌有效。", false},
-			{"HONEYPOT_TOKEN", "蜜罐凭据（可选）", "secret", nil, "实质：业务永不使用的诱饵令牌，有人用它拉订阅即判定未授权读取并告警；留空关闭。", false},
+			{"HONEYPOT_TOKEN", "蜜罐凭据（可选）", "secret", nil, "实质：业务永不使用的诱饵令牌，有人用它拉订阅即判定未授权读取，自动轮换订阅令牌（旧令牌宽限24小时，节点与隧道不动）并告警；留空关闭。", false},
 			{"API_PATH", "订阅路径", "text", nil, "实质：自定义订阅路径（不带斜杠）；留空用默认固定路径。重启后生效，旧订阅地址随之失效。", true},
 			{"API_PATH_SEED", "订阅路径模式", "select", []string{"", "0", "1"}, "实质：空/0=默认固定路径，1=每部署派生不可猜路径（API_PATH 填写时优先）。重启后生效。", true},
 			{"EDGE_HOST", "中继优选入口", "text", nil, "实质：中继节点公布的优选入口地址（IP/域名）；留空用内置默认。重启后生效。", true},

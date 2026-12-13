@@ -77,3 +77,48 @@ func TestNotifyIdentityFallbacks(t *testing.T) {
 		t.Fatalf("cleanNotifyLabel = %q, want abc", got)
 	}
 }
+
+func TestHoneypotAutoRotate(t *testing.T) {
+	s := &runtimeState{baseDir: t.TempDir()}
+	t.Setenv("ACCESS_TOKEN", "old-token")
+	t.Setenv("HONEYPOT_TOKEN", "decoy-token")
+	if s.subTokenAccepted("decoy-token") {
+		t.Fatal("honeypot token must never be accepted")
+	}
+	// Rotated values win over the panel environment.
+	newTok := s.getEnv("ACCESS_TOKEN", "")
+	if newTok == "" || newTok == "old-token" {
+		t.Fatalf("token not rotated: %q", newTok)
+	}
+	if !s.subTokenAccepted(newTok) {
+		t.Fatal("new token must be accepted")
+	}
+	if !s.subTokenAccepted("old-token") {
+		t.Fatal("old token must work inside grace (no re-import)")
+	}
+	if hp := s.getEnv("HONEYPOT_TOKEN", ""); hp == "" || hp == "decoy-token" {
+		t.Fatalf("honeypot not rotated: %q", hp)
+	}
+	until, _ := strconv.ParseInt(s.getEnv("ACCESS_TOKEN_PREV_UNTIL", ""), 10, 64)
+	if until < time.Now().Unix()+23*3600 {
+		t.Fatalf("grace too short: %d", until)
+	}
+	// Debounce: a second hit moments later must not rotate again.
+	if !s.rotateOnHoneypot(time.Now()) || s.getEnv("ACCESS_TOKEN", "") != newTok {
+		t.Fatal("debounce failed: rotated twice")
+	}
+}
+
+func TestHoneypotCardCuteUTC8(t *testing.T) {
+	s := &runtimeState{port: 443, serverIP: "203.0.113.7"}
+	t.Setenv("NOTIFY_NAME", "服务器A")
+	t.Setenv("DRIFTLINE_ENGINE_MODE", "plugin")
+	// 15:46 UTC == 23:46 UTC+8.
+	now := time.Date(2026, 12, 13, 15, 46, 0, 0, time.UTC)
+	card := s.honeypotCardAt(now, true)
+	for _, want := range []string{"🐭💨 猫翻内存，鼠跑啦！", "📍 服务器A · thin", "🌐 203.0.113.7:443 · 2026-12-13 23:46:00 +08:00", "🔐 已换锁"} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("card %q missing %q", card, want)
+		}
+	}
+}

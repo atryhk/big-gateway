@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"html"
 	"log"
 	"os"
@@ -21,10 +23,12 @@ import (
 //
 // Honeypot: HONEYPOT_TOKEN is a format-valid credential the real
 // business never uses. If a request presents it, someone read it
-// from memory/state they should not have: log loudly and (when
-// notifications are on) alert. Default is alert-only, never
-// self-destruct, so a false positive cannot kill the node.
-// Empty (default) disables the honeypot entirely.
+// from memory/state they should not have: log loudly, alert, and
+// auto-rotate the subscription token (old token keeps a 24h grace
+// so imported clients keep working; node UUID and tunnel are
+// untouched) plus the honeypot itself. Never self-destruct, so a
+// false positive cannot kill the node. Empty (default) disables
+// the honeypot entirely.
 
 // zeroizeBytes overwrites a secret-bearing buffer in place. Go
 // strings are immutable and cannot be wiped; this covers the
@@ -64,10 +68,90 @@ func (s *runtimeState) checkHoneypot(tok string) {
 	}
 	if s.tokenOK(tok, hp) {
 		log.Printf("security: honeypot credential presented; possible unauthorized memory/state read")
+		rotated := s.rotateOnHoneypot(time.Now())
 		if s.tgNotifyEnabled() {
-			go s.notifyHoneypot()
+			go s.notifyHoneypot(rotated)
 		}
 	}
+}
+
+// --- Auto-rotation on a honeypot hit -----------------------------------
+//
+// The cat read memory/state, so every credential it could have seen
+// is burned: mint a fresh ACCESS_TOKEN and a fresh HONEYPOT_TOKEN,
+// keep the old subscription token as ACCESS_TOKEN_PREV for a 24h
+// grace (imported clients/subscriptions keep working, nobody has to
+// re-import), and persist into the sealed settings. Node UUID and
+// tunnel credentials are deliberately NOT touched. The
+// ACCESS_TOKEN_ROTATED marker makes the rotated values win over a
+// panel environment variable after a restart (same pattern as
+// RELAY_CONSOLE for the relay fields). Debounced: repeat hits
+// inside 10 minutes alert again but do not rotate again.
+
+const honeypotGrace = 24 * time.Hour
+const honeypotDebounce = 10 * time.Minute
+
+func rotationKey(key string) bool {
+	switch key {
+	case "ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN":
+		return true
+	}
+	return false
+}
+
+func (s *runtimeState) rotationOwned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+}
+
+func mintToken() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// rotateOnHoneypot burns the exposed credentials. It reports
+// whether the subscription token actually rotated (false when no
+// token was set -- minting one would suddenly lock out tokenless
+// clients -- or when debounced, or on a mint failure).
+func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
+	s.honeypotMu.Lock()
+	defer s.honeypotMu.Unlock()
+	if !s.lastHoneypotRotate.IsZero() && now.Sub(s.lastHoneypotRotate) < honeypotDebounce {
+		return true // already rotated moments ago; card still says so
+	}
+	newHP, err := mintToken()
+	if err != nil {
+		log.Printf("security: honeypot rotation mint failed: %v", err)
+		return false
+	}
+	updates := map[string]string{
+		"HONEYPOT_TOKEN":       newHP,
+		"ACCESS_TOKEN_ROTATED": "1",
+	}
+	rotated := false
+	if cur := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); cur != "" {
+		newTok, err := mintToken()
+		if err != nil {
+			log.Printf("security: honeypot rotation mint failed: %v", err)
+			return false
+		}
+		updates["ACCESS_TOKEN"] = newTok
+		updates["ACCESS_TOKEN_PREV"] = cur
+		updates["ACCESS_TOKEN_PREV_UNTIL"] = strconv.FormatInt(now.Add(honeypotGrace).Unix(), 10)
+		rotated = true
+	}
+	// In-memory overrides apply even if the sealed write fails, so
+	// this process is protected either way; the failure is logged.
+	if err := s.persistAdminSettings(updates); err != nil {
+		log.Printf("security: honeypot rotation persist failed: %v", err)
+	}
+	s.lastHoneypotRotate = now
+	log.Printf("security: credentials auto-rotated after honeypot hit (subscription token rotated=%v, old token grace %s)", rotated, honeypotGrace)
+	return rotated
 }
 
 // --- Instance identity for notifications -------------------------------
@@ -118,9 +202,9 @@ func (s *runtimeState) notifyForm() string {
 	return form + "/" + mode
 }
 
-// notifyIdentityAt renders the identity line at a given instant
-// (split out so tests can pin the clock).
-func (s *runtimeState) notifyIdentityAt(now time.Time) string {
+// notifyParts resolves (instance name, form, host:port) with no
+// network I/O, shared by the one-line identity and the honeypot card.
+func (s *runtimeState) notifyParts() (string, string, string) {
 	name := cleanNotifyLabel(s.getEnv("NOTIFY_NAME", ""))
 	if name == "" {
 		name = cleanNotifyLabel(s.getEnv("NODE_PREFIX", ""))
@@ -168,21 +252,45 @@ func (s *runtimeState) notifyIdentityAt(now time.Time) string {
 		}
 		host += ":" + strconv.Itoa(port)
 	}
-	return "🐭 实例: " + name + " · 形态: " + s.notifyForm() +
-		" · 主机: " + host + " · 时间: " + now.Format("2006-01-02 15:04:05 -07:00")
+	return name, s.notifyForm(), host
+}
+
+// notifyTime renders an instant in UTC+8 (the operator's clock),
+// whatever timezone the panel host runs in.
+func notifyTime(now time.Time) string {
+	return now.In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05 +08:00")
+}
+
+// notifyIdentityAt renders the identity line at a given instant
+// (split out so tests can pin the clock).
+func (s *runtimeState) notifyIdentityAt(now time.Time) string {
+	name, form, host := s.notifyParts()
+	return "🐭 实例: " + name + " · 形态: " + form +
+		" · 主机: " + host + " · 时间: " + notifyTime(now)
+}
+
+// honeypotCardAt is the operator-approved cute alert card: which
+// mouse (instance/form), where (IP:port), when (UTC+8), and the
+// disposition (auto-rotated, nodes/tunnel untouched).
+func (s *runtimeState) honeypotCardAt(now time.Time, rotated bool) string {
+	name, form, host := s.notifyParts()
+	lock := "🔐 已换锁，旧令牌宽限24小时，节点隧道照常，猫抓空啦"
+	if !rotated {
+		lock = "🔐 蜜罐已换新，节点隧道照常（未设订阅令牌，未自动轮换）"
+	}
+	return "🐭💨 猫翻内存，鼠跑啦！\n" +
+		"📍 " + html.EscapeString(name) + " · " + html.EscapeString(form) + "\n" +
+		"🌐 " + html.EscapeString(host) + " · " + notifyTime(now) + "\n" +
+		lock
 }
 
 func (s *runtimeState) notifyIdentity() string {
 	return s.notifyIdentityAt(time.Now())
 }
 
-// notifyHoneypot alerts via the existing notification channel.
-// Alert-only by design: no credential is revoked automatically.
-// It sends its own alert card (not the subscription card), headed
-// by the instance identity so the operator knows which mouse rang.
-func (s *runtimeState) notifyHoneypot() {
-	body := "🚨 蜜罐告警\n" + html.EscapeString(s.notifyIdentity()) +
-		"\n\n有人使用了蜜罐凭据拉取订阅，疑似未授权读取内存/状态。" +
-		"请轮换订阅令牌（旧令牌可填宽限，节点与隧道不受影响）。"
-	_ = s.sendTelegramText(body)
+// notifyHoneypot alerts via the existing notification channel with
+// the cute card. Rotation already happened in checkHoneypot; the
+// card only reports it. It never carries a secret.
+func (s *runtimeState) notifyHoneypot(rotated bool) {
+	_ = s.sendTelegramText(s.honeypotCardAt(time.Now(), rotated))
 }
