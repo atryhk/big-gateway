@@ -49,9 +49,9 @@ func TestHy2InboundConfigBrutalOffOmitsCaps(t *testing.T) {
 			wantUp: false, wantDown: false, wantIgnore: true,
 		},
 		{
-			name: "brutal off, nothing set (old default)",
+			name: "brutal off, no caps",
 			env: map[string]string{
-				"UDP_BRUTAL": "", "UDP_UP_MBPS": "", "UDP_DOWN_MBPS": "",
+				"UDP_BRUTAL": "0", "UDP_UP_MBPS": "", "UDP_DOWN_MBPS": "",
 			},
 			wantUp: false, wantDown: false, wantIgnore: true,
 		},
@@ -90,6 +90,27 @@ func TestHy2InboundConfigBrutalOffOmitsCaps(t *testing.T) {
 				t.Fatalf("down_mbps=%v, want 50", cfg["down_mbps"])
 			}
 		})
+	}
+}
+
+// The compiled-in default differs per variant (big mouse: Brutal on with
+// 100/50 caps; small mouse: off). Whichever it is, the inbound config must
+// agree with it: caps present exactly when Brutal is on.
+func TestHy2InboundConfigBrutalDefaultConsistent(t *testing.T) {
+	s := simBoot(t, map[string]string{
+		"UDP_BRUTAL": "", "UDP_UP_MBPS": "", "UDP_DOWN_MBPS": "",
+	})
+	cfg := s.hy2InboundConfig([]string{"cert"}, []string{"key"})
+	_, hasUp := cfg["up_mbps"]
+	_, hasDown := cfg["down_mbps"]
+	if hasUp != s.hy2Brutal || hasDown != s.hy2Brutal {
+		t.Fatalf("caps present up=%v down=%v, hy2Brutal=%v (cfg=%v)", hasUp, hasDown, s.hy2Brutal, cfg)
+	}
+	if cfg["ignore_client_bandwidth"] != !s.hy2Brutal {
+		t.Fatalf("ignore_client_bandwidth=%v, hy2Brutal=%v", cfg["ignore_client_bandwidth"], s.hy2Brutal)
+	}
+	if s.hy2Brutal && (cfg["up_mbps"] != 100 || cfg["down_mbps"] != 50) {
+		t.Fatalf("default caps up=%v down=%v, want 100/50", cfg["up_mbps"], cfg["down_mbps"])
 	}
 }
 
