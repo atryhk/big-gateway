@@ -247,7 +247,7 @@ func TestBatch7AboutTrimmed(t *testing.T) {
 			strings.Contains(template, "SYNC_HOST is configured") {
 			t.Errorf("%s template still carries the old about page", name)
 		}
-		for _, kept := range []string{".c1", "SYNC_HOST"} {
+		for _, kept := range []string{"driftline-store.json", "driftline-cache.db", "SYNC_HOST"} {
 			if !strings.Contains(template, kept) {
 				t.Errorf("%s template lost the inspector explanation %q",
 					name, kept)

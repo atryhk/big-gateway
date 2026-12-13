@@ -20,7 +20,16 @@ let scores = (() => {
     const rows = JSON.parse(fs.readFileSync(SCORE_FILE, 'utf-8')).scores || [];
     return rows.map((r) => ({ name: String(r.name),
       score: parseInt(r.score, 10) || 0, at: parseInt(r.at, 10) || 0 }));
-  } catch (e) { return []; }
+  } catch (e) {
+    // 排行榜文件是状态目录的既定形状：新部署先落空榜。
+    try {
+      fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(SCORE_FILE)) {
+        fs.writeFileSync(SCORE_FILE, JSON.stringify({ scores: [] }) + '\n');
+      }
+    } catch (ignored) { /* 落盘失败不影响游戏 */ }
+    return [];
+  }
 })();
 
 // 排行榜落盘：可读 JSON，重启不清零。

@@ -34,6 +34,18 @@ def _load_scores():
             rows = json.load(handle).get("scores", [])
         return [{"name": str(r["name"]), "score": int(r["score"]),
                  "at": int(r.get("at", 0))} for r in rows]
+    except FileNotFoundError:
+        # 排行榜文件是状态目录的既定形状：新部署先落空榜，
+        # 不等第一笔分数才出现。
+        try:
+            os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700,
+                        exist_ok=True)
+            with open(_SCORE_FILE, "w", encoding="utf-8") as handle:
+                json.dump({"scores": []}, handle)
+                handle.write(chr(10))
+        except OSError:
+            pass
+        return []
     except Exception:
         return []
 
