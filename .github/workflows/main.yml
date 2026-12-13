@@ -598,7 +598,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           retention-days: 1
-          compression-level: 0
           name: plain-${{ matrix.arch }}
           path: plain-${{ matrix.arch }}.so
           if-no-files-found: error
@@ -1336,7 +1335,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           retention-days: 1
-          compression-level: 0
           name: helpers
           path: |
             fetch-x86.bin
