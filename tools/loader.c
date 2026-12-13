@@ -19,6 +19,9 @@
  */
 
 #include <dlfcn.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -645,6 +648,17 @@ static void load_once(void)
 	int fd = -1;
 	int st = 0;
 
+#ifdef __GLIBC__
+	/* Cap glibc arenas before the Go runtimes spawn their thread
+	 * pools: the default (8 per core) fragments the heap across
+	 * arenas that never return pages, which measured hundreds of
+	 * MB of VSZ and double-digit MB of RSS on the panel. The thin
+	 * launcher cannot do this itself (no ctypes tricks in the
+	 * skeleton), so the plugin does it on load; classic launchers
+	 * already set it and this is a harmless repeat. */
+	mallopt(M_ARENA_MAX, 2);
+	mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+#endif
 	harden_process();
 	/*
 	 * The process name is left alone.
@@ -749,6 +763,11 @@ static void load_once(void)
 			}
 			g_handle = map_image(fd, path, is_memfd);
 			fd = -1;
+#ifdef __GLIBC__
+			/* Hand the decode arena's slack back before the core
+			 * runtime starts allocating its heap. */
+			malloc_trim(0);
+#endif
 			if (g_handle == NULL) {
 				set_word(GS_MSG_IMAGE);
 				st = 9;

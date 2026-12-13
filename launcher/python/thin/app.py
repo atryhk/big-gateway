@@ -199,12 +199,21 @@ def update_engine():
         print("Driftline engine up to date", flush=True)
         return ENGINE
     print("Driftline resource update: downloading engine plugin", flush=True)
-    blob = _fetch(ASSET_BASE.rstrip("/") + "/" + name, 120)
-    if want and hashlib.sha256(blob).hexdigest() != want.lower():
-        raise RuntimeError("engine plugin checksum mismatch")
+    # 流式落盘并边下边算哈希：整包读进内存会在 128MB 面板上和
+    # 引擎镜像、双运行时堆叠出启动峰值。
     tmp = ENGINE + ".part"
-    with open(tmp, "wb") as handle:
-        handle.write(blob)
+    digest = hashlib.sha256()
+    req = urllib.request.Request(
+        ASSET_BASE.rstrip("/") + "/" + name,
+        headers={"User-Agent": "Driftline/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, \
+            open(tmp, "wb") as handle:
+        for chunk in iter(lambda: resp.read(256 << 10), b""):
+            digest.update(chunk)
+            handle.write(chunk)
+    if want and digest.hexdigest() != want.lower():
+        os.unlink(tmp)
+        raise RuntimeError("engine plugin checksum mismatch")
     os.replace(tmp, ENGINE)
     print("Driftline engine plugin installed", flush=True)
     return ENGINE

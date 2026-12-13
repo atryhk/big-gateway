@@ -2,6 +2,8 @@
 
 package main
 
-func loadNetPlugin(blob []byte) (netPlugin, string) {
+import "io"
+
+func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
 	return nil, "load"
 }

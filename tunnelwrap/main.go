@@ -93,7 +93,7 @@ func lowMemRequested() bool {
 // GOGC=40 -- an unbounded heap target and GOMAXPROCS sized from the host's
 // core count -- so on a 128 MB / 1-core panel the connector alone could
 // grow into the core's share or thrash the single core with a thread pool
-// built for the host. The 24 MiB soft limit is what is left for the
+// built for the host. The 20 MiB soft limit is what is left for the
 // connector after the core's heap target, the host interpreter and the two
 // memfd images; GOMAXPROCS=1 matches the CPU quota such panels hand out.
 //
@@ -107,7 +107,7 @@ func tuneLowMemRuntime() {
 		return
 	}
 	if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
-		debug.SetMemoryLimit(24 << 20)
+		debug.SetMemoryLimit(20 << 20)
 	}
 	if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
 		runtime.GOMAXPROCS(1)

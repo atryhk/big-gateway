@@ -16,20 +16,14 @@ typedef int (*cf_start_fn)(const char *);
 typedef int (*cf_stop_fn)(void);
 typedef char *(*cf_host_fn)(void);
 
-static void *net_dlopen_memfd(const unsigned char *data, size_t len) {
-	int fd = (int)syscall(SYS_memfd_create, "driftline-net.so", 1);
-	if (fd < 0) return NULL;
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write(fd, data + off, len - off);
-		if (n <= 0) { close(fd); return NULL; }
-		off += (size_t)n;
-	}
+static int net_memfd_create(void) {
+	return (int)syscall(SYS_memfd_create, "driftline-net.so", 1);
+}
+
+static void *net_dlopen_fd(int fd) {
 	char path[64];
 	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-	void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	close(fd);
-	return h;
+	return dlopen(path, RTLD_NOW | RTLD_LOCAL);
 }
 
 static int net_cf_start(void *h, const char *url) {
@@ -59,15 +53,39 @@ static int net_cf_host(void *h, char *buf, int cap) {
 */
 import "C"
 
-import "unsafe"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"strings"
+	"unsafe"
+)
 
 type dlNetPlugin struct{ handle unsafe.Pointer }
 
-func loadNetPlugin(blob []byte) (netPlugin, string) {
-	if len(blob) == 0 {
+// loadNetPluginStream copies the module straight into its memfd,
+// hashing as it goes, and only dlopens after the digest checks out.
+// Peak extra memory is one copy buffer, not the whole ~30 MB module
+// held beside its own memfd image.
+func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
+	fd := int(C.net_memfd_create())
+	if fd < 0 {
 		return nil, "load"
 	}
-	h := C.net_dlopen_memfd((*C.uchar)(unsafe.Pointer(&blob[0])), C.size_t(len(blob)))
+	f := os.NewFile(uintptr(fd), "driftline-net.so")
+	sum := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(body, 64<<20))
+	if err != nil || n == 0 {
+		f.Close()
+		return nil, "load"
+	}
+	if want != "" && hex.EncodeToString(sum.Sum(nil)) != strings.ToLower(want) {
+		f.Close()
+		return nil, "refused"
+	}
+	h := C.net_dlopen_fd(C.int(fd))
+	f.Close()
 	if h == nil {
 		return nil, "load"
 	}

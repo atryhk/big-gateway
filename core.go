@@ -3356,10 +3356,19 @@ func rt0(profile *C.char) *C.char {
 	// state at the live heap instead. Once only: repeating it would tax
 	// every GC cycle for pages the runtime is about to reuse.
 	go func() {
-		select {
-		case <-stopCh:
-		case <-time.After(15 * time.Second):
-			debug.FreeOSMemory()
+		// Two returns, not one: the first right after the boot burst
+		// (before the staggered connector load on low-memory panels,
+		// so its image lands on a settled heap), the second once
+		// subscription/relay warmup allocations are done. Steady
+		// state is reached in seconds instead of sitting on the boot
+		// plateau until the scavenger gets around to it.
+		for _, wait := range []time.Duration{3 * time.Second, 12 * time.Second} {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(wait):
+				debug.FreeOSMemory()
+			}
 		}
 	}()
 	debugf("mode=%s", tunnelMode)

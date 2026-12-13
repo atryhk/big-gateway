@@ -20,8 +20,6 @@ package main
 // Classic deployments never set the plugin mode and are untouched.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,6 +45,10 @@ type netManager struct {
 	running bool
 	runID   int
 	lastGen string
+	// applyMu serialises relay actions: the initial start runs in its
+	// own goroutine (staggered on low-memory panels) while the
+	// relay.want watcher can fire concurrently.
+	applyMu sync.Mutex
 	// load fetches and maps the module; swapped in tests.
 	load func() (netPlugin, string)
 }
@@ -130,16 +133,21 @@ func fetchBytes(url string, timeout time.Duration) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 }
 
-// downloadNetPlugin fetches net-{arch}.so and verifies it against the
-// manifest digest when one is published.
-func (s *runtimeState) downloadNetPlugin() ([]byte, string) {
+// openNetPluginStream fetches net-{arch}.so as a stream plus the
+// manifest digest to verify while it lands. The module is ~30 MB:
+// buffering it whole (the old fetchBytes path) held the blob, the
+// memfd image and both Go heaps at once and set the process VmHWM
+// ~30 MB above steady state -- on a 128 MB panel that overlap is the
+// difference between fitting and OOM. Streaming straight into the
+// memfd keeps one copy, the one that has to exist anyway.
+func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 	arch := netArch()
 	if arch == "" {
-		return nil, "arch"
+		return nil, "", "arch"
 	}
 	base := s.assetBase()
 	if base == "" {
-		return nil, "download"
+		return nil, "", "download"
 	}
 	name := "net-" + arch + ".so"
 	manifestURL := strings.TrimSuffix(base, "/lib") + "/assets.json"
@@ -147,17 +155,20 @@ func (s *runtimeState) downloadNetPlugin() ([]byte, string) {
 	if body, err := fetchBytes(manifestURL, 15*time.Second); err == nil {
 		want = manifestDigest(body, name)
 	}
-	blob, err := fetchBytes(base+"/"+name, 120*time.Second)
-	if err != nil || len(blob) == 0 {
-		return nil, "download"
+	client := &http.Client{Timeout: 120 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, base+"/"+name, nil)
+	if err != nil {
+		return nil, "", "download"
 	}
-	if want != "" {
-		sum := sha256.Sum256(blob)
-		if hex.EncodeToString(sum[:]) != want {
-			return nil, "refused"
+	req.Header.Set("User-Agent", "Driftline/1.0")
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
 		}
+		return nil, "", "download"
 	}
-	return blob, ""
+	return resp.Body, want, ""
 }
 
 func (m *netManager) setLinkFail(reason string) {
@@ -172,6 +183,8 @@ func (m *netManager) setLinkFail(reason string) {
 // warming while connecting, PUBLIC_HOST + cleared LINK_FAIL on success,
 // a reason word on failure so no dead node is published.
 func (m *netManager) apply(action string) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	switch action {
 	case "off":
 		m.runID++
@@ -265,18 +278,36 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 	}
 	m := &netManager{s: s}
 	m.load = func() (netPlugin, string) {
-		blob, reason := s.downloadNetPlugin()
-		if blob == nil {
+		body, want, reason := s.openNetPluginStream()
+		if body == nil {
 			return nil, reason
 		}
-		return loadNetPlugin(blob)
+		defer body.Close()
+		return loadNetPluginStream(body, want)
 	}
 	// Initial state follows the same request logic as boot config.
 	s.mu.RLock()
 	disabled := s.disableArgo
 	s.mu.RUnlock()
 	if s.tunnelRequested() && !disabled {
-		go m.apply("on")
+		// Low-memory stagger: the core's boot burst (config, certs,
+		// engine init) and the connector's image+heap landing in the
+		// same seconds is the startup peak. The direct entries are
+		// already listening; letting the core settle (and return its
+		// boot pages) before the second runtime loads flattens the
+		// overlap. A relay.want change in the window still applies
+		// immediately through the watcher; applyMu keeps the two
+		// paths from double-starting.
+		go func() {
+			if lowMemMode {
+				select {
+				case <-stopCh:
+					return
+				case <-time.After(12 * time.Second):
+				}
+			}
+			m.apply("on")
+		}()
 	} else {
 		m.setLinkFail("off")
 	}

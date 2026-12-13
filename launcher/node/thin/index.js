@@ -186,11 +186,28 @@ async function updateEngine() {
     return ENGINE;
   }
   console.log('Driftline resource update: downloading engine plugin');
-  const blob = await fetchBuf(ASSET_BASE.replace(/\/$/, '') + '/' + name);
-  if (want && crypto.createHash('sha256').update(blob).digest('hex') !== want.toLowerCase()) {
+  // 流式落盘并边下边算哈希，避免整包进内存叠出启动峰值。
+  const digest = await new Promise((resolve, reject) => {
+    const url = ASSET_BASE.replace(/\/$/, '') + '/' + name;
+    const lib = url.startsWith('https:') ? https : http;
+    lib.get(url, { headers: { 'User-Agent': 'Driftline/1.0' } }, (resp) => {
+      if (resp.statusCode !== 200) {
+        reject(new Error('download failed: HTTP ' + resp.statusCode));
+        return;
+      }
+      const hash = crypto.createHash('sha256');
+      const out = fs.createWriteStream(ENGINE + '.part');
+      resp.on('data', (c) => hash.update(c));
+      resp.pipe(out);
+      out.on('finish', () => resolve(hash.digest('hex')));
+      out.on('error', reject);
+      resp.on('error', reject);
+    }).on('error', reject);
+  });
+  if (want && digest !== want.toLowerCase()) {
+    fs.unlinkSync(ENGINE + '.part');
     throw new Error('engine plugin checksum mismatch');
   }
-  fs.writeFileSync(ENGINE + '.part', blob);
   fs.renameSync(ENGINE + '.part', ENGINE);
   console.log('Driftline engine plugin installed');
   return ENGINE;

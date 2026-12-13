@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +93,20 @@ func TestNetManagerLoadFailure(t *testing.T) {
 	}
 	if got := os.Getenv("LINK_FAIL"); got != "download" {
 		t.Fatalf("LINK_FAIL=%q", got)
+	}
+}
+
+func TestLoadNetPluginStreamRefusesBadDigest(t *testing.T) {
+	// Hash is verified while streaming into the memfd, before any
+	// dlopen: a mismatched module is refused, never mapped.
+	plugin, reason := loadNetPluginStream(strings.NewReader("not an elf"), strings.Repeat("0", 64))
+	if plugin != nil || reason != "refused" {
+		t.Fatalf("plugin=%v reason=%q", plugin, reason)
+	}
+	// Correct digest of a non-ELF body reaches dlopen and fails as load.
+	sum := sha256.Sum256([]byte("not an elf"))
+	plugin, reason = loadNetPluginStream(strings.NewReader("not an elf"), hex.EncodeToString(sum[:]))
+	if plugin != nil || reason != "load" {
+		t.Fatalf("plugin=%v reason=%q", plugin, reason)
 	}
 }
