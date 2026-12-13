@@ -87,7 +87,7 @@ import (
 var sensitivePrefixes = []string{
 	// Neutral names (what a new setup uses).
 	"TUNNEL_SECRET",
-	"ACCESS_TOKEN",
+	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN",
 	"NOTIFY_TOKEN",
 	"PUBLIC_HOST",
 	"API_PATH",
@@ -267,7 +267,7 @@ var snapshotLateKeys = []string{
 	// Subscription path and auth (Z1, 2026-12-11).
 	"API_PATH", "SUB_PATH",
 	"API_PATH_SEED", "SUB_PATH_RANDOM",
-	"ACCESS_TOKEN", "SUB_TOKEN",
+	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN", "SUB_TOKEN",
 	// Notification (same hole; without this a file-set token is lost
 	// and the core falls back to the compiled-in defaults).
 	"NOTIFY_TOKEN", "TG_BOT_TOKEN",

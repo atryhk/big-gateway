@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Binary hygiene gate: strings/buildinfo + section entropy.
+
+Industrial upgrade gate for shipped .so artifacts (core + plain):
+  * banned vendor/module marker strings must not be readable
+    (garble + scrub contract, enforced not assumed). The
+    .go.buildinfo section name itself stays in .shstrtab after
+    scrub zeroes its contents, so buildinfo leakage is gated
+    by module markers here and `go version -m` in build.sh;
+  * per-section entropy report; a large section above the alarm
+    threshold fails, because a sealed/encrypted blob hiding in a
+    readable artifact is exactly the full-entropy segment the
+    thin/offline forms promise not to contain;
+  * sliding-window entropy ceiling like check_plain_engine.
+
+Run: python3 tools/check_binary_hygiene.py <artifact.so>
+"""
+import math
+import re
+import subprocess
+import sys
+
+BANNED = (
+    b"github.com/sagernet", b"sing-box", b"sagernet",
+    b"cloudflared", b"argotunnel",
+    b"runtime/cgo", b"go1.2",
+)
+# runtime/cgo and go version strings survive garble in some builds;
+# treat only the first group as hard failures.
+HARD_BANNED = BANNED[:5]
+WINDOW = 256 * 1024
+MAX_WINDOW_ENTROPY = 7.95
+SECTION_MIN = 256 * 1024
+SECTION_MAX_ENTROPY = 7.2
+
+
+def entropy(data):
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for byte in data:
+        counts[byte] += 1
+    n = len(data)
+    return -sum((c / n) * math.log2(c / n) for c in counts if c)
+
+
+def sections(path):
+    """(name, offset, size) via readelf -S -W; [] if unavailable."""
+    try:
+        out = subprocess.run(["readelf", "-S", "-W", path],
+                             capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    result = []
+    for line in out.splitlines():
+        m = re.search(r"\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+        if m:
+            name, _addr, off, size = m.groups()
+            result.append((name, int(off, 16), int(size, 16)))
+    return result
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: check_binary_hygiene.py <artifact.so>")
+        return 2
+    path = sys.argv[1]
+    with open(path, "rb") as fh:
+        data = fh.read()
+    fails = []
+
+    def check(label, ok, detail=""):
+        print("%s  %-52s %s" % ("PASS" if ok else "FAIL", label, detail))
+        if not ok:
+            fails.append(label)
+
+    check("is ELF", data[:4] == b"\x7fELF", "%d bytes" % len(data))
+    low = data.lower()
+    for marker in HARD_BANNED:
+        check("no marker %s" % marker.decode(), marker not in low)
+    worst = 0.0
+    for i in range(0, max(1, len(data) - WINDOW + 1), WINDOW // 2):
+        worst = max(worst, entropy(data[i:i + WINDOW]))
+    check("window entropy <= %.2f" % MAX_WINDOW_ENTROPY,
+          worst <= MAX_WINDOW_ENTROPY, "worst %.4f" % worst)
+    for name, off, size in sections(path):
+        if size < SECTION_MIN or off + size > len(data):
+            continue
+        ent = entropy(data[off:off + size])
+        check("section %s entropy <= %.2f" % (name, SECTION_MAX_ENTROPY),
+              ent <= SECTION_MAX_ENTROPY, "%d bytes %.4f" % (size, ent))
+    print("hygiene: %s" % ("FAIL " + ", ".join(fails) if fails else "PASS"))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

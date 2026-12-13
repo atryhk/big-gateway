@@ -5103,9 +5103,15 @@ func (s *runtimeState) tokenOK(got, want string) bool {
 	if want == "" {
 		return false
 	}
-	a := sha256.Sum256([]byte(got))
-	b := sha256.Sum256([]byte(want))
-	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
+	gotB, wantB := []byte(got), []byte(want)
+	a := sha256.Sum256(gotB)
+	b := sha256.Sum256(wantB)
+	zeroizeBytes(gotB)
+	zeroizeBytes(wantB)
+	ok := subtle.ConstantTimeCompare(a[:], b[:]) == 1
+	zeroizeBytes(a[:])
+	zeroizeBytes(b[:])
+	return ok
 }
 
 // respond answers one request. Returns whether the connection should
@@ -5158,7 +5164,7 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 			if tok == "" {
 				tok = req.headers["x-sub-token"]
 			}
-			if !s.tokenOK(tok, want) {
+			if !s.subTokenAccepted(tok) {
 				s.writeError(bw, req, 404, keep)
 				return keep
 			}

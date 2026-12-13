@@ -191,11 +191,15 @@ build_garbled() {
 	fi
 
 	local seed_args=()
-	if [ -n "$SEED" ]; then
-		seed_args=(-seed="$SEED")
-	else
-		seed_args=(-seed=random)
+	if [ -z "$SEED" ]; then
+		# Random per build (cluster resistance), but recorded by hash
+		# so a shipped artifact can be traced to its build seed
+		# without publishing the seed itself.
+		SEED="$(head -c 8 /dev/urandom | base64 | tr -d '\n')"
 	fi
+	seed_args=(-seed="$SEED")
+	printf '%s' "$SEED" | sha256sum | awk '{print $1}' > "$OUT.seed.sha256"
+	echo "garble seed sha256: $(cat "$OUT.seed.sha256")"
 
 	local obf_args=(-tiny)
 	if [ "$GARBLE_LITERALS" = "1" ]; then

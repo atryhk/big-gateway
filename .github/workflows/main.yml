@@ -39,6 +39,7 @@ on:
       # 改它不触发任何构建。
       - 'tools/check_assets.py'
       - 'tools/check_disk_secrets.py'
+      - 'tools/check_binary_hygiene.py'
       - 'tools/check_memfd.py'
       - 'tools/check_no_false_positive.py'
       - 'tools/check_recovery.py'
@@ -453,6 +454,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/check_disk_secrets.py "librt-core-${{ matrix.arch }}.so"
+          python3 tools/check_binary_hygiene.py "librt-core-${{ matrix.arch }}.so"
 
       - name: Rate limiter never fires for legitimate traffic
         run: |
@@ -512,6 +514,7 @@ jobs:
           set -euo pipefail
           OUT="plain-${{ matrix.arch }}.so" bash build.sh
           python3 tools/check_plain_engine.py "plain-${{ matrix.arch }}.so"
+          python3 tools/check_binary_hygiene.py "plain-${{ matrix.arch }}.so"
 
       - name: Upload plain engine
         uses: actions/upload-artifact@v4
