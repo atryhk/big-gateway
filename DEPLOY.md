@@ -321,6 +321,7 @@ mtime。写进去的 token 在磁盘上只存在那几秒。代价是重启后 `
   **EDGE_PORT**：优选端口，默认 443。
 - **NOTIFY_TOKEN**：Telegram bot token。**NOTIFY_CHAT**：chat id。
   **NOTIFY_ON = "1"**：开通知。**NOTIFY_API**：Telegram API 地址，留空默认。
+  **NOTIFY_NAME**：实例标识名，通知/蜜罐告警标注是哪一只；留空自动。
 - **IP_LOOKUP_ENDPOINTS**：公网 IP 查询地址（逗号分隔），留空默认。
   **AS_TAG**：节点名的地区标签，留空自动识别。
 

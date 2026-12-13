@@ -698,6 +698,7 @@ func adminFields(scope string) []adminField {
 			{"NOTIFY_ON", "值班提醒", "toggle", nil, "实质：启动通知开关，推送订阅地址与节点。", false},
 			{"NOTIFY_TOKEN", "值班提醒令牌", "secret", nil, "实质：通知机器人令牌。", false},
 			{"NOTIFY_CHAT", "值班提醒频道", "text", nil, "实质：通知接收频道/会话编号。", false},
+			{"NOTIFY_NAME", "实例标识名", "text", nil, "实质：通知与蜜罐告警里标注是哪一只（多台部署时区分）；留空依次用节点前缀/主机名。保存即生效。", false},
 			{"LOW_MEM", "小规格模式", "select", []string{"", "1", "0"}, "实质：低内存档（连接数/堆/并发）；自动/开/关，重启后生效。", true},
 			{"NODE_PREFIX", "节点名称前缀", "text", nil, "实质：订阅里各节点显示名前缀，重启后生效。", true},
 			{"TLS_SNI", "直连入口名称", "text", nil, "实质：直连 TCP 节点借用的握手域名，重启后生效。", true},

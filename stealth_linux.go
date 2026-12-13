@@ -88,6 +88,7 @@ var sensitivePrefixes = []string{
 	// Neutral names (what a new setup uses).
 	"TUNNEL_SECRET",
 	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN",
+	"NOTIFY_NAME", "INSTANCE_NAME",
 	"NOTIFY_TOKEN",
 	"PUBLIC_HOST",
 	"API_PATH",
@@ -268,6 +269,7 @@ var snapshotLateKeys = []string{
 	"API_PATH", "SUB_PATH",
 	"API_PATH_SEED", "SUB_PATH_RANDOM",
 	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN", "SUB_TOKEN",
+	"NOTIFY_NAME", "INSTANCE_NAME",
 	// Notification (same hole; without this a file-set token is lost
 	// and the core falls back to the compiled-in defaults).
 	"NOTIFY_TOKEN", "TG_BOT_TOKEN",

@@ -581,6 +581,7 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `NOTIFY_CHAT` | Telegram 通知 chat ID；默认 `1461525118`；构建时留空 = 使用内置默认 |
 | `NOTIFY_TOKEN` | Telegram bot token；默认由 GitHub Actions 构建注入；构建时留空 = 使用内置默认 |
 | `NOTIFY_ON` | `0` / `false` / `off` 关闭通知；默认开启（需同时有 chat ID 和 token） |
+| `NOTIFY_NAME` | 实例标识名（别名 `INSTANCE_NAME`）；通知与蜜罐告警标注是哪一只（实例/形态/主机/时间），多台部署时区分；留空依次用节点前缀/主机名 |
 | `EXPORT_FILE` | 节点文件；默认开启并写到 `APP_BASE_DIR/.local/state/session.dat`；`0`/`false`/`off` 关闭；也可填自定义路径（相对路径基于 `APP_BASE_DIR`） |
 | `EXPORT_TTL` | 节点文件保留秒数，默认 `180`；首次生成后固定到期删除，订阅请求不会重建，重启进程才会重新生成 |
 | `AS_TAG` | 节点标题的地区覆盖；默认自动查询 IP 的国家代码（如 `US`）；`0` 关闭，也可填 `US` 或 `example.com-US` 固定地区 |

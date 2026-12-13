@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,5 +42,38 @@ func TestZeroizeBytes(t *testing.T) {
 		if c != 0 {
 			t.Fatal("buffer not zeroized")
 		}
+	}
+}
+
+func TestNotifyIdentityNamesTheMouse(t *testing.T) {
+	s := &runtimeState{port: 18080, serverIP: "203.0.113.7", tunnelMode: "quick"}
+	t.Setenv("NOTIFY_NAME", "panel-a 小影")
+	t.Setenv("DRIFTLINE_ENGINE_MODE", "plugin")
+	now := time.Date(2026, 12, 13, 23, 27, 44, 0, time.FixedZone("CST", 8*3600))
+	id := s.notifyIdentityAt(now)
+	for _, want := range []string{"panel-a 小影", "thin/quick", "203.0.113.7:18080", "2026-12-13 23:27:44 +08:00"} {
+		if !strings.Contains(id, want) {
+			t.Fatalf("identity %q missing %q", id, want)
+		}
+	}
+}
+
+func TestNotifyIdentityFallbacks(t *testing.T) {
+	s := &runtimeState{argoDomain: "relay.example.com", tunnelMode: "fixed"}
+	t.Setenv("NOTIFY_NAME", "")
+	t.Setenv("NODE_PREFIX", "edge-3")
+	t.Setenv("DRIFTLINE_ENGINE_MODE", "")
+	id := s.notifyIdentityAt(time.Unix(0, 0).UTC())
+	for _, want := range []string{"edge-3", "classic/fixed", "relay.example.com"} {
+		if !strings.Contains(id, want) {
+			t.Fatalf("identity %q missing %q", id, want)
+		}
+	}
+	if strings.Contains(id, "relay.example.com:") {
+		t.Fatalf("relay host must not carry the listen port: %q", id)
+	}
+	// A typed name cannot break the card layout.
+	if got := cleanNotifyLabel(" a\nb\x00c "); got != "abc" {
+		t.Fatalf("cleanNotifyLabel = %q, want abc", got)
 	}
 }

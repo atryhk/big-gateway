@@ -337,6 +337,7 @@ var envAliases = map[string][]string{
 	"NOTIFY_CHAT":  {"TG_CHAT_ID"},
 	"NOTIFY_ON":    {"TG_NOTIFY"},
 	"NOTIFY_API":   {"TG_API_BASE"},
+	"NOTIFY_NAME":  {"INSTANCE_NAME"},
 
 	// TLS / transport parameters
 	"TLS_SNI":       {"REALITY_SNI"},
@@ -2081,6 +2082,8 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	 */
 	var b strings.Builder
 	b.WriteString(heading)
+	b.WriteString("\n")
+	b.WriteString(html.EscapeString(s.notifyIdentity()))
 	b.WriteString("\n\n")
 	if link := s.subscriptionURL(); link != "" {
 		b.WriteString("订阅:\n<pre>")
@@ -2090,7 +2093,18 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	b.WriteString("节点:\n<pre>")
 	b.WriteString(subscription)
 	b.WriteString("</pre>")
-	body := b.String()
+	return s.sendTelegramText(b.String())
+}
+
+// sendTelegramText posts one already-rendered HTML card. Split out
+// so alerts (honeypot) are not wrapped in the subscription card:
+// a security alert under a "节点:" heading reads as a node list
+// and, worse, does not say which instance sent it.
+func (s *runtimeState) sendTelegramText(body string) error {
+	chatID, token := s.tgCreds()
+	if token == "" || chatID == "" {
+		return errors.New("telegram not configured")
+	}
 
 	form := url.Values{}
 	form.Set("chat_id", chatID)
