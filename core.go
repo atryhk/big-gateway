@@ -369,6 +369,19 @@ func (s *runtimeState) lookupEnv(key string) (string, bool) {
 
 // readEnv is one name, in the same precedence getEnv documents.
 func (s *runtimeState) readEnv(key string) (string, bool) {
+	// Console-owned relay values win over the panel environment:
+	// the operator saved them from the backend precisely to
+	// override whatever the panel/runtime environ carries (an old
+	// token, or the temporary hostname published at runtime).
+	// An explicit empty tombstone counts as a value here.
+	if relayConsoleKey(key) && s.relayConsoleOwned() {
+		s.mu.RLock()
+		v, ok := s.envOverrides[key]
+		s.mu.RUnlock()
+		if ok {
+			return strings.TrimSpace(v), true
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" && strings.IndexByte(v, 0) < 0 {
 		return v, true
 	}
@@ -618,7 +631,7 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 			// file means "not set here", not "clear the setting". (G1:
 			// a `.c7` line like `API_PATH=` used to poison the snapshot
 			// with "" and the core fell back to the derived path.)
-			if k != "" && v != "" {
+			if k != "" && (v != "" || k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "RELAY_CONSOLE") {
 				s.envOverrides[k] = v
 			}
 		}
@@ -780,6 +793,16 @@ func (s *runtimeState) tunnelRequested() bool {
 }
 
 func (s *runtimeState) initConfig() error {
+	if s.relayConsoleOwned() {
+		// The connector module reads the live environ at cf_start;
+		// hand it the console-saved relay values, not stale panel
+		// variables or a previous temporary hostname.
+		publishRelayEnv(map[string]string{
+			"TUNNEL_ENABLE": s.getEnv("TUNNEL_ENABLE", ""),
+			"TUNNEL_SECRET": s.configuredRelayValue("TUNNEL_SECRET"),
+			"PUBLIC_HOST":   s.configuredRelayValue("PUBLIC_HOST"),
+		})
+	}
 	fp := s.getEnv("FILE_PATH", ".local/state")
 	s.runtimeDir = filepath.Join(s.baseDir, fp)
 	// The state directory must be writable before anything else runs. An
@@ -877,12 +900,13 @@ func (s *runtimeState) initConfig() error {
 	manualSub := strings.TrimLeft(s.getEnv("API_PATH", ""), "/")
 	if manualSub != "" {
 		s.subPath = manualSub
-	} else if seeded, explicit := subPathSeeded(s.getEnv("API_PATH_SEED", "")); !seeded && explicit {
-		// API_PATH_SEED=0/false: the operator explicitly asked for the
-		// documented public path. It is guessable by design -- anyone who
-		// knows the software knows the path -- and it only makes sense
-		// together with ACCESS_TOKEN. The default (unset, or =1/true) is
-		// the derived path, below.
+	} else if seeded, _ := subPathSeeded(s.getEnv("API_PATH_SEED", "")); !seeded {
+		// Default (unset, or API_PATH_SEED=0/false): the documented
+		// fixed subscription path, matching the launcher header
+		// ("empty means the default path"). It is guessable by design;
+		// operators who want an unguessable per-deployment path set
+		// API_PATH_SEED=1 (derived below) or API_PATH, ideally with
+		// ACCESS_TOKEN.
 		s.subPath = sDefSub
 	} else {
 		// Default: a per-deployment path seeded from the REALITY private
@@ -1191,24 +1215,24 @@ func (s *runtimeState) ensureRealityKeypair() error {
 }
 
 // subPathSeeded parses API_PATH_SEED: it returns (seeded, explicit), where
-// explicit reports whether the operator set the variable at all. Unset means
-// "seeded" (the default); "1"/"true"/"yes"/"on" also means seeded; "0"/
-// "false"/"no"/"off" means the documented public path.
+// explicit reports whether the operator set the variable at all. Unset or
+// "0"/"false"/"no"/"off" means the documented fixed default path;
+// "1"/"true"/"yes"/"on" means the derived per-deployment path.
 func subPathSeeded(raw string) (seeded, explicit bool) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
 	case "":
-		return true, false
+		return false, false
 	case "1", "true", "yes", "on":
 		return true, true
 	case "0", "false", "no", "off":
 		return false, true
 	default:
-		return true, true
+		return false, true
 	}
 }
 
-// derivedSubPath is the default subscription path: the first 16 hex digits of
+// derivedSubPath is the opt-in (API_PATH_SEED=1) subscription path: the first 16 hex digits of
 // HMAC-SHA-256 keyed by the REALITY private key.
 //
 // The key matters, not the construction. The old construction keyed the HMAC
@@ -1998,6 +2022,12 @@ func (s *runtimeState) subscriptionURL() string {
 	port := s.port
 	subPath := strings.TrimLeft(s.subPath, "/")
 	s.mu.RUnlock()
+	if manual := s.manualNodeHost(); manual != "" {
+		host = manual
+	}
+	if mp := s.manualNodePort(); mp > 0 {
+		port = mp
+	}
 	if host == "" {
 		host = strings.TrimSpace(s.detectPublicIP())
 		if host != "" {
@@ -2157,7 +2187,76 @@ func hostIP() string {
 	return ""
 }
 
+// manualNodeHost is the operator-typed ingress address (NODE_HOST,
+// set in the operator console or the environment). It outranks every
+// probe: on a host whose ingress and egress addresses differ, the
+// egress address detection finds is exactly the one clients cannot
+// dial. Empty means "detect as before". A hostname is accepted --
+// an ingress name that resolves to the mapped address is as good as
+// the address itself -- but scheme/path/port decoration is stripped
+// and anything that is not a plausible host is ignored, so a typo
+// falls back to detection instead of publishing a broken node.
+func (s *runtimeState) manualNodeHost() string {
+	return normalizeManualNodeHost(s.getEnv("NODE_HOST", ""))
+}
+
+func normalizeManualNodeHost(raw string) string {
+	v := strings.TrimSpace(raw)
+	if idx := strings.Index(v, "://"); idx != -1 {
+		v = v[idx+3:]
+	}
+	v = strings.SplitN(v, "/", 2)[0]
+	if strings.HasPrefix(v, "[") && strings.Contains(v, "]") {
+		v = v[1:strings.Index(v, "]")]
+	} else if strings.Count(v, ":") == 1 {
+		v = strings.SplitN(v, ":", 2)[0]
+	}
+	v = strings.TrimSuffix(strings.TrimSpace(v), ".")
+	if v == "" || len(v) > 253 || v == "0.0.0.0" || v == "::" ||
+		strings.EqualFold(v, "localhost") ||
+		strings.ContainsAny(v, " \t\r\n\\@,;#?[]") {
+		return ""
+	}
+	if ip := net.ParseIP(v); ip != nil {
+		return v
+	}
+	// Hostname: dot-separated labels of letters, digits, hyphens.
+	for _, label := range strings.Split(v, ".") {
+		if label == "" || len(label) > 63 ||
+			strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return ""
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-') {
+				return ""
+			}
+		}
+	}
+	return v
+}
+
+// manualNodePort is the operator-typed ingress port (NODE_PORT):
+// the port clients dial when NAT/panel mapping forwards a different
+// external port to the listen port. It only changes what the
+// subscription advertises, never what the engine binds. 0 = unset,
+// advertise the listen port as before.
+func (s *runtimeState) manualNodePort() int {
+	p, err := strconv.Atoi(strings.TrimSpace(s.getEnv("NODE_PORT", "")))
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
 func (s *runtimeState) detectPublicIP() string {
+	// Manual ingress address wins over panel allocation and every
+	// probe, and returns without network I/O: the operator typed
+	// it precisely because detection answers the wrong question
+	// (egress != ingress).
+	if host := s.manualNodeHost(); host != "" {
+		return host
+	}
 	privateFallback := ""
 	// Pterodactyl ("Pterodactyl panel") hands the allocation to the egg as SERVER_IP /
 	// SERVER_PORT, and some forks use P_SERVER_IP or ALLOCATION_IP. Without
@@ -2558,11 +2657,30 @@ func (s *runtimeState) refreshSubscription() string {
 		}
 	}
 
-	if ip == "" {
+	// A manual ingress address outranks the cached detected one,
+	// so editing it in the console takes effect on the next
+	// refresh without waiting for the probe ticker.
+	if manual := s.manualNodeHost(); manual != "" {
+		ip = manual
+	} else if ip == "" {
 		ip = s.detectPublicIP()
 		s.mu.Lock()
 		s.serverIP = ip
 		s.mu.Unlock()
+	}
+	// Advertised direct ports: the manual ingress port replaces
+	// the listen port only where the node actually rides the main
+	// allocated port. A standalone TLS_PORT/UDP_PORT deployment
+	// keeps its own advertised port -- one manual value cannot
+	// describe two different mappings.
+	advRealityPort, advHy2Port := s.realityPort, s.hy2Port
+	if mp := s.manualNodePort(); mp > 0 {
+		if s.realityPort == s.port {
+			advRealityPort = mp
+		}
+		if s.hy2Port == s.port {
+			advHy2Port = mp
+		}
 	}
 
 	uriHost := ip
@@ -2614,7 +2732,7 @@ func (s *runtimeState) refreshSubscription() string {
 	if !noPublic {
 		nodes = append(nodes, fmt.Sprintf(
 			"%s://%s@%s:%d?encryption=none&flow=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&headerType=none#%s",
-			sProtoVless, s.uuid, uriHost, s.realityPort, sFlowVision, s.realitySNI, s.publicKey, s.shortID, s.spx, s.tagName(sTagReality, asTag),
+			sProtoVless, s.uuid, uriHost, advRealityPort, sFlowVision, s.realitySNI, s.publicKey, s.shortID, s.spx, s.tagName(sTagReality, asTag),
 		))
 	}
 
@@ -2670,7 +2788,7 @@ func (s *runtimeState) refreshSubscription() string {
 		if lax {
 			hy2Params += "&insecure=1"
 		}
-		nodes = append(nodes, fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, s.hy2Port, hy2Params, s.tagName(sTagHy2, asTag)))
+		nodes = append(nodes, fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, advHy2Port, hy2Params, s.tagName(sTagHy2, asTag)))
 	}
 
 	encoded := base64.StdEncoding.EncodeToString([]byte(strings.Join(nodes, "\n")))

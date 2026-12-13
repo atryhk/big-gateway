@@ -10,11 +10,14 @@ package main
 // module only (masked below, garble-obfuscated in the shipped .so;
 // the launcher files never carry the string). It holds the sensitive
 // variables: relay credential/hostname, reminder token, node
-// variables. Stricter lockout than /admin.
+// variables. Stricter lockout than /admin. Unauthenticated, the
+// operator door answers with the game's ordinary 404 page (status
+// included); only the 404 heading itself is a quiet link to the
+// login form, so the door looks like any other missing page.
 //
-// Auth: a built-in default password (masked, core only) works for the
-// first login and forces a change before any setting can be touched;
-// ADMIN_PASSWORD in the environment overrides it. The changed
+// Auth: a built-in default password (masked, core only) works as-is;
+// changing it is voluntary (settings page). ADMIN_PASSWORD in the
+// environment overrides it. The changed
 // password is stored as a salted scrypt hash in the sealed settings.
 // Sessions are in-memory, HttpOnly + SameSite=Strict, idle-expired;
 // every write needs the per-session CSRF token.
@@ -22,8 +25,10 @@ package main
 // Precedence: environment > admin (sealed settings) > launcher file
 // defaults > built-in. A field the environment manages is shown
 // disabled in the panel and ignored on save, so the panel can never
-// fight the operator's rescue channel. Sensitive fields are
-// write-only: the page shows set/unset, never the value.
+// fight the operator's rescue channel. Sensitive fields live only
+// behind the operator door and show their current value there (the
+// operator asked to see/edit them; the page is authenticated and
+// no-store). The ordinary /admin door carries no sensitive fields.
 //
 // Hot apply: warm-up, UDP replies and reminders read through getEnv
 // on every use, so an envOverrides update is live at once. The relay
@@ -60,7 +65,7 @@ import (
 // password, and neither string exists in any launcher file.
 var (
 	adminSecretPathDefault = xd(0x5a, []byte{0x75, 0x21, 0x30, 0x32, 0x3f, 0x2d, 0x39})
-	adminDefaultPassword   = xd(0x3c, []byte{0x0d, 0x0f, 0x0d, 0x0b, 0x0d, 0x0f})
+	adminDefaultPassword   = xd(0x3c, []byte{0x0d, 0x0f, 0x0d, 0x0b, 0x0d, 0x0f, 0x0d, 0x03, 0x0d, 0x6f, 0x59, 0x42, 0x1e})
 )
 
 const (
@@ -97,7 +102,7 @@ func isAdminPath(s *runtimeState, path string) bool { return s.adminScope(path) 
 // --- password ---------------------------------------------------------------
 
 // adminPasswordState: "env" (ADMIN_PASSWORD set), "hash" (changed,
-// stored), "default" (built-in, must change on first login).
+// stored), "default" (built-in; change is voluntary).
 func (s *runtimeState) adminPasswordState() (state, stored string) {
 	if v, ok := s.readEnv("ADMIN_PASSWORD"); ok && v != "" {
 		return "env", v
@@ -143,25 +148,24 @@ func verifyAdminPassword(pw, stored string) bool {
 	return subtle.ConstantTimeCompare(dk, want) == 1
 }
 
-func (s *runtimeState) checkAdminPassword(pw string) (ok, mustChange bool) {
+func (s *runtimeState) checkAdminPassword(pw string) bool {
 	state, stored := s.adminPasswordState()
 	switch state {
 	case "env":
-		return s.tokenOK(pw, stored), false
+		return s.tokenOK(pw, stored)
 	case "hash":
-		return verifyAdminPassword(pw, stored), false
+		return verifyAdminPassword(pw, stored)
 	default:
-		return s.tokenOK(pw, adminDefaultPassword), true
+		return s.tokenOK(pw, adminDefaultPassword)
 	}
 }
 
 // --- sessions + lockout -----------------------------------------------------
 
 type adminSession struct {
-	scope      string
-	csrf       string
-	mustChange bool
-	expires    time.Time
+	scope   string
+	csrf    string
+	expires time.Time
 }
 
 type adminGuard struct {
@@ -199,10 +203,10 @@ func adminRandomToken() string {
 	return hex.EncodeToString(b)
 }
 
-func (g *adminGuard) newSession(scope string, mustChange bool) (id string, sess *adminSession) {
+func (g *adminGuard) newSession(scope string) (id string, sess *adminSession) {
 	id = adminRandomToken()
 	sess = &adminSession{scope: scope, csrf: adminRandomToken(),
-		mustChange: mustChange, expires: time.Now().Add(adminSessionIdle)}
+		expires: time.Now().Add(adminSessionIdle)}
 	g.mu.Lock()
 	// Opportunistic sweep so the table cannot grow without bound.
 	now := time.Now()
@@ -295,6 +299,70 @@ func (s *runtimeState) envManaged(key string) bool {
 	return ok
 }
 
+// relayConsoleKey marks the three relay fields the operator door
+// always owns. The running connector publishes its (possibly
+// temporary) hostname into the environ, and a panel variable may
+// also carry an old token/host; neither may lock the fields --
+// filling in a fixed token+hostname and saving must switch the
+// tunnel in place, without an off/on round trip. Once saved from
+// the console (RELAY_CONSOLE marker in the sealed settings) the
+// console values win over the panel environment, including after
+// a restart; before that the environment still wins as before.
+func relayConsoleKey(key string) bool {
+	switch key {
+	case "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST":
+		return true
+	}
+	return false
+}
+
+func (s *runtimeState) relayConsoleOwned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.envOverrides["RELAY_CONSOLE"] == "1"
+}
+
+// configuredRelayValue is what the console shows/edits for the
+// token and hostname: the operator's configured value, never the
+// temporary hostname the running connector published at runtime.
+func (s *runtimeState) configuredRelayValue(key string) string {
+	if s.relayConsoleOwned() {
+		s.mu.RLock()
+		v := s.envOverrides[key]
+		s.mu.RUnlock()
+		return strings.TrimSpace(v)
+	}
+	v := strings.TrimSpace(s.getEnv(key, ""))
+	if key == "PUBLIC_HOST" && strings.HasSuffix(strings.ToLower(v), ".trycloudflare.com") {
+		return ""
+	}
+	return v
+}
+
+// publishRelayEnv mirrors console-owned relay values into the live
+// environ the connector module reads at cf_start, clearing stale
+// alias spellings so an old ARGO_* value cannot shadow the new one.
+func publishRelayEnv(values map[string]string) {
+	for _, key := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST"} {
+		v, ok := values[key]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(v) == "" {
+			_ = os.Unsetenv(key)
+		} else {
+			_ = os.Setenv(key, v)
+		}
+	}
+	if _, ok := values["TUNNEL_SECRET"]; ok {
+		_ = os.Unsetenv("ARGO_AUTH")
+		_ = os.Unsetenv("TUNNEL_TOKEN")
+	}
+	if _, ok := values["PUBLIC_HOST"]; ok {
+		_ = os.Unsetenv("ARGO_DOMAIN")
+	}
+}
+
 // persistAdminSettings merges updates into envOverrides and rewrites
 // the sealed settings file atomically. Empty value deletes the key.
 // Unknown existing lines are preserved.
@@ -304,9 +372,12 @@ func (s *runtimeState) persistAdminSettings(updates map[string]string) error {
 		s.envOverrides = make(map[string]string)
 	}
 	for k, v := range updates {
-		if v == "" {
+		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" {
 			delete(s.envOverrides, k)
 		} else {
+			// Relay token/host keep an explicit empty tombstone:
+			// clearing them in the console must keep winning over
+			// a panel variable after a restart, not resurrect it.
 			s.envOverrides[k] = v
 		}
 	}
@@ -420,9 +491,16 @@ func adminPage(title, body string) []byte {
 		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
 		"<title>" + html.EscapeString(title) + " · Driftline</title>" +
 		"<style>body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;" +
-		"max-width:640px;margin:40px auto;padding:0 16px}label{display:block;margin:14px 0 4px}" +
-		"input,select{width:100%;padding:8px;box-sizing:border-box}button{margin-top:18px;" +
-		"padding:10px 22px}.note{color:#9fb3c8;font-size:14px}.err{color:#ff9c9c}</style></head>" +
+		"max-width:640px;margin:40px auto;padding:0 16px 96px}label{display:block;margin:14px 0 4px}" +
+		"input,select,textarea{width:100%;padding:8px;box-sizing:border-box}button{margin-top:18px;" +
+		"padding:10px 22px}.note{color:#9fb3c8;font-size:14px}.err{color:#ff9c9c}" +
+		// Floating save: the settings list is long, so the save
+		// button stays pinned to the viewport corner instead of
+		// forcing a scroll to the very bottom. Body bottom
+		// padding above keeps the last fields clear of it.
+		".savebar{position:fixed;right:16px;bottom:16px;z-index:10;margin:0;" +
+		"padding:12px 28px;border:0;border-radius:999px;background:#2f6fed;color:#fff;" +
+		"font-size:16px;box-shadow:0 4px 16px rgba(0,0,0,.45);cursor:pointer}</style></head>" +
 		"<body><h1>" + html.EscapeString(title) + "</h1>" + body + "</body></html>")
 }
 
@@ -430,6 +508,19 @@ func (s *runtimeState) adminWrite(bw *bufio.Writer, req *requestHead, status int
 	extras = append(extras, headerPair{"Cache-Control", "no-store"})
 	_ = writeResponse(bw, req, status, htmlContent, body, extras, keep)
 	return keep
+}
+
+// secretDoorNotFound is the game's ordinary 404 page with one
+// quiet difference: the heading links to the operator login form,
+// styled to inherit the heading look so nothing on the page reads
+// as a door. Everything else -- title, style block, back link --
+// matches appErrorPage(404, ...) exactly.
+func secretDoorNotFound(base string) []byte {
+	return []byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+		"<title>Not found</title>" + driftlinePageStyle + "</head><body><h1>" +
+		"<a href=\"" + html.EscapeString(base) + "/login\" " +
+		"style=\"color:inherit;text-decoration:none\">404 — page not found</a></h1>" +
+		"<p><a href=\"/\">Back to Driftline</a></p></body></html>")
 }
 
 func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body coverBody, keep bool) bool {
@@ -449,7 +540,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			return s.adminWrite(bw, req, 429, adminPage("登录",
 				"<p class=\"err\">尝试次数过多，请稍后再试。</p>"), nil, keep)
 		}
-		ok, mustChange := s.checkAdminPassword(form.Get("password"))
+		ok := s.checkAdminPassword(form.Get("password"))
 		if !ok {
 			n := adminState.recordFailure(ipKey, scope)
 			adminFailDelay(n)
@@ -457,7 +548,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 				"<p class=\"err\">口令不正确。</p>"+adminLoginForm(base)), nil, keep)
 		}
 		adminState.clearFailures(ipKey)
-		id, _ := adminState.newSession(scope, mustChange)
+		id, _ := adminState.newSession(scope)
 		return s.adminWrite(bw, req, 303, adminPage("已登录", "<p>正在进入后台…</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case rest == "/logout" && req.method == "POST":
@@ -470,19 +561,22 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 	}
 
 	if sess == nil {
+		if scope == "secret" && rest != "/login" {
+			// Hidden in plain sight: the operator door itself
+			// answers exactly like a missing game page. The 404
+			// heading is the only way in -- it links to the
+			// login form below. No no-store header here, so the
+			// answer matches writeError's 404 byte for byte in
+			// shape (status, headers, page furniture).
+			_ = writeResponse(bw, req, 404, htmlContent,
+				secretDoorNotFound(base), nil, keep)
+			return keep
+		}
 		if req.method != "GET" && req.method != "HEAD" {
 			return s.adminWrite(bw, req, 405, adminPage("登录", adminLoginForm(base)), nil, keep)
 		}
 		return s.adminWrite(bw, req, 200, adminPage("Driftline 服务器后台",
 			"<p class=\"note\">管理员登录。</p>"+adminLoginForm(base)), nil, keep)
-	}
-
-	// First login with the built-in default: nothing but the change
-	// form until the password is replaced.
-	if sess.mustChange && rest != "/password" {
-		return s.adminWrite(bw, req, 200, adminPage("修改管理员口令",
-			"<p class=\"note\">首次登录请先修改默认口令，修改后才能调整设置。</p>"+
-				adminPasswordForm(base, sess.csrf)), nil, keep)
 	}
 
 	switch {
@@ -509,7 +603,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			return s.adminWrite(bw, req, 500, adminPage("修改失败", "<p class=\"err\">保存失败，请重试。</p>"), nil, keep)
 		}
 		adminState.dropAllSessions()
-		id, _ := adminState.newSession(scope, false)
+		id, _ := adminState.newSession(scope)
 		return s.adminWrite(bw, req, 303, adminPage("已修改", "<p>口令已修改。</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case (rest == "" || rest == "/") && (req.method == "GET" || req.method == "HEAD"):
@@ -579,29 +673,84 @@ func adminFields(scope string) []adminField {
 		// game settings only, so probing it reveals a game backend
 		// and nothing about how entries are published.
 		return []adminField{
-			{"TUNNEL_ENABLE", "中继接入", "toggle", nil, "开启后多一个经中继的入口；保存即下载/拆除，约几秒生效。", false},
-			{"TUNNEL_SECRET", "中继凭据", "secret", nil, "固定中继的凭据，留空不改；保存后中继自动重连。", false},
-			{"PUBLIC_HOST", "中继固定域名", "text", nil, "留空使用临时域名；保存后中继自动重连。", false},
-			{"NOTIFY_ON", "值班提醒", "toggle", nil, "", false},
-			{"NOTIFY_TOKEN", "值班提醒令牌", "secret", nil, "留空不改。", false},
-			{"NOTIFY_CHAT", "值班提醒频道", "text", nil, "", false},
-			{"LOW_MEM", "小规格模式", "select", []string{"", "1", "0"}, "自动/开/关，重启后生效。", true},
-			{"NODE_PREFIX", "节点名称前缀", "text", nil, "重启后生效。", true},
-			{"TLS_SNI", "直连入口名称", "text", nil, "重启后生效。", true},
-			{"UDP_SNI", "UDP 入口名称", "text", nil, "重启后生效。", true},
-			{"CDN_PROTOCOL", "中继传输方式", "select", []string{"http2", "quic"}, "重启后生效。", true},
-			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "留空不改；设置后订阅地址需带令牌。", false},
+			{"TUNNEL_ENABLE", "中继接入", "toggle", nil, "实质：中继隧道开关，开=临时域名中继节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。", false},
+			{"TUNNEL_SECRET", "中继凭据", "secret", nil, "实质：固定隧道令牌；直接填写并保存即切换固定隧道并自动重连，无需先关中继；清空并保存回到临时隧道。", false},
+			{"PUBLIC_HOST", "中继固定域名", "text", nil, "实质：固定隧道域名，与凭据成对；直接填写并保存即切换并自动重连，无需先关中继；清空并保存回到临时域名。", false},
+			{"NODE_HOST", "手动入口 IP/域名", "text", nil, "实质：直连节点公布的入口地址，手动填写优先于自动探测（出入口 IP 不同时填入口）；留空自动探测。保存即生效。", false},
+			{"NODE_PORT", "手动入口端口", "text", nil, "实质：直连节点公布的入口端口，NAT/面板映射端口与监听端口不同时填写；留空用监听端口。保存即生效。", false},
+			{"NOTIFY_ON", "值班提醒", "toggle", nil, "实质：启动通知开关，推送订阅地址与节点。", false},
+			{"NOTIFY_TOKEN", "值班提醒令牌", "secret", nil, "实质：通知机器人令牌。", false},
+			{"NOTIFY_CHAT", "值班提醒频道", "text", nil, "实质：通知接收频道/会话编号。", false},
+			{"LOW_MEM", "小规格模式", "select", []string{"", "1", "0"}, "实质：低内存档（连接数/堆/并发）；自动/开/关，重启后生效。", true},
+			{"NODE_PREFIX", "节点名称前缀", "text", nil, "实质：订阅里各节点显示名前缀，重启后生效。", true},
+			{"TLS_SNI", "直连入口名称", "text", nil, "实质：直连 TCP 节点借用的握手域名，重启后生效。", true},
+			{"UDP_SNI", "UDP 入口名称", "text", nil, "实质：UDP 节点证书/握手域名，重启后生效。", true},
+			{"CDN_PROTOCOL", "中继传输方式", "select", []string{"http2", "quic"}, "实质：隧道传输协议 http2/quic，重启后生效。", true},
+			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "实质：订阅路径访问令牌，设置后订阅地址需带令牌。", false},
+			{"API_PATH", "订阅路径", "text", nil, "实质：自定义订阅路径（不带斜杠）；留空用默认固定路径。重启后生效，旧订阅地址随之失效。", true},
+			{"API_PATH_SEED", "订阅路径模式", "select", []string{"", "0", "1"}, "实质：空/0=默认固定路径，1=每部署派生不可猜路径（API_PATH 填写时优先）。重启后生效。", true},
+			{"EDGE_HOST", "中继优选入口", "text", nil, "实质：中继节点公布的优选入口地址（IP/域名）；留空用内置默认。重启后生效。", true},
+			{"EDGE_PORT", "中继优选端口", "text", nil, "实质：中继节点公布的优选入口端口；留空 443。重启后生效。", true},
+			{"TLS_PORT", "直连独立端口", "text", nil, "实质：直连 TCP 节点独立监听端口（面板多端口映射时用）；留空与主端口相同。重启后生效。", true},
+			{"UDP_PORT", "UDP 独立端口", "text", nil, "实质：UDP 节点独立监听端口；留空与主端口相同。重启后生效。", true},
+			{"UDP_BRUTAL", "UDP Brutal 拥塞", "toggle", nil, "实质：开=信任客户端声明带宽强发（大规格默认开、小规格默认关）；重启后生效，客户端需重新导入订阅。", true},
+			{"UDP_UP_MBPS", "Brutal 上传上限 Mbps", "text", nil, "实质：客户端下载方向上限；留空默认 100。重启后生效。", true},
+			{"UDP_DOWN_MBPS", "Brutal 下载上限 Mbps", "text", nil, "实质：客户端上传方向上限；留空默认 50。重启后生效。", true},
+			{"UDP_LAX", "UDP 不安全连接", "toggle", nil, "实质：订阅 UDP 节点带 insecure=1（默认开）；关=仅证书指纹。保存即刷新订阅。", false},
+			{"UDP_MASK", "UDP 混淆", "toggle", nil, "实质：UDP 流量混淆；开启后 UDP 游戏回包自动停用。重启后生效，客户端需重新导入订阅。", true},
+			{"UDP_MASK_KEY", "UDP 混淆口令", "secret", nil, "实质：混淆口令，未设置时自动派生，留空不改。重启后生效。", true},
+			{"CONN_LIMIT", "连接数上限", "text", nil, "实质：全局并发连接上限；留空按规格档位。重启后生效。", true},
+			{"DNS_FINAL", "出口 DNS", "text", nil, "实质：节点出口解析用的 DNS（如 1.1.1.1 或 https://…/dns-query）；留空自动。重启后生效。", true},
+			{"AS_TAG", "节点地区标签", "text", nil, "实质：订阅节点名地区标签，填 0 关闭自动探测；留空自动。保存即刷新订阅。", false},
+			{"NOTIFY_API", "值班提醒接口", "text", nil, "实质：通知接口基地址（自建反代时填）；留空官方。保存即生效。", false},
+			{"UUID", "节点身份 UUID", "secret", nil, "实质：全部节点共用身份（v4 UUID）；改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
+			{"DEBUG_LOG", "调试日志", "select", []string{"", "1", "0"}, "实质：详细诊断日志开关；排查问题时开。重启后生效。", true},
 		}
 	}
 	return []adminField{
 		{"SIM_PLAYERS", "bot 暖场", "toggle", nil, "暖场 bot 填充房间，声明身份。", false},
 		{"SIM_LEVEL", "暖场强度", "select", []string{"quiet", "normal", "lively"}, "", false},
 		{"UDP_GAME", "UDP 游戏回包", "toggle", nil, "关闭时 UDP 只走数据面。", false},
+		{"SIM_MAX", "暖场人数上限", "text", nil, "bot 暖场最多人数；留空按强度档位。保存即生效。", false},
+		{"SIM_TZ", "暖场时区", "text", nil, "昼夜曲线时区（如 Asia/Shanghai）；留空跟随服务器。保存即生效。", false},
 	}
+}
+
+// validManualNodeHost mirrors manualNodeHost's acceptance test for
+// a value that has not been saved yet, so the console rejects a
+// typo instead of silently falling back to detection.
+func validManualNodeHost(v string) bool {
+	return normalizeManualNodeHost(v) != ""
 }
 
 func (s *runtimeState) adminFieldValue(f adminField) string {
 	return strings.TrimSpace(s.getEnv(f.key, ""))
+}
+
+// isTempRelayHost reports whether host is a quick-tunnel hostname
+// assigned at runtime, as opposed to a fixed hostname the operator
+// configured.
+func isTempRelayHost(host string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), ".trycloudflare.com")
+}
+
+// tempRelayHost returns the live quick-tunnel hostname, or "" when
+// the relay is fixed/off. The connector publishes it as PUBLIC_HOST,
+// so it must never be mistaken for operator configuration: the panel
+// shows it as a placeholder hint, not as the field value.
+func (s *runtimeState) tempRelayHost() string {
+	s.mu.RLock()
+	candidates := []string{s.argoDomain, s.tunnelHost}
+	mode := s.tunnelMode
+	s.mu.RUnlock()
+	candidates = append(candidates, s.relayHost())
+	for _, host := range candidates {
+		host = normalizeRelayHost(host)
+		if host != "" && (isTempRelayHost(host) || mode == "quick") {
+			return host
+		}
+	}
+	return ""
 }
 
 func (s *runtimeState) adminSettingsForm(scope, base, csrf string) string {
@@ -609,16 +758,66 @@ func (s *runtimeState) adminSettingsForm(scope, base, csrf string) string {
 	snap, uptime := s.snapshotValues()
 	fmt.Fprintf(&b, "<p class=\"note\">在线 %d · 房间 %d · 运行 %d 秒</p>",
 		snap.players, len(snap.rooms), uptime)
+	if scope == "secret" {
+		// Operator door only: the node subscription itself (base64),
+		// copyable, plus its URL. Cached value only -- never refresh
+		// synchronously here (public-IP probe would hang the page);
+		// the background refresh keeps it current.
+		s.mu.RLock()
+		sub := s.cachedSub
+		haveIP := s.serverIP != ""
+		s.mu.RUnlock()
+		b.WriteString("<label>节点订阅（base64）</label>")
+		if sub == "" {
+			b.WriteString("<p class=\"note\">节点生成中，稍后刷新本页。</p>")
+		} else {
+			b.WriteString("<textarea id=\"node-sub\" rows=\"6\" readonly>" +
+				html.EscapeString(sub) + "</textarea>")
+			b.WriteString("<button type=\"button\" onclick=\"var t=document.getElementById('node-sub');t.select();if(navigator.clipboard){navigator.clipboard.writeText(t.value)}else{document.execCommand('copy')}\">复制节点</button>")
+			if haveIP {
+				if link := s.subscriptionURL(); link != "" {
+					b.WriteString("<label>订阅地址</label><input type=\"text\" readonly value=\"" +
+						html.EscapeString(link) + "\">")
+				}
+			}
+		}
+	}
 	b.WriteString("<form method=\"post\" action=\"" + base + "/save\">")
 	b.WriteString("<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">")
 	for _, f := range adminFields(scope) {
-		managed := s.envManaged(f.key)
+		managed := s.envManaged(f.key) && !relayConsoleKey(f.key)
 		dis := ""
 		if managed {
 			dis = " disabled"
 		}
-		b.WriteString("<label>" + html.EscapeString(f.label) + "</label>")
+		label := f.label
+		if scope == "secret" {
+			effect := "热生效"
+			if f.restart {
+				effect = "重启生效"
+			}
+			label += "（" + f.key + " · " + effect + "）"
+		}
+		b.WriteString("<label>" + html.EscapeString(label) + "</label>")
 		val := s.adminFieldValue(f)
+		if f.key == "TUNNEL_SECRET" || f.key == "PUBLIC_HOST" {
+			val = s.configuredRelayValue(f.key)
+		}
+		placeholder := ""
+		if f.key == "PUBLIC_HOST" && (val == "" || isTempRelayHost(val)) {
+			if temp := s.tempRelayHost(); temp != "" {
+				// Quick-tunnel hostname as a hint only: visible in
+				// the box, but not the value, so typing a fixed
+				// hostname starts from empty and saving empty
+				// keeps the temporary relay untouched. It is a
+				// runtime-published value, not panel-managed
+				// configuration, so the field stays editable.
+				placeholder = "临时隧道：" + temp + "（填固定域名保存即更新）"
+				val = ""
+				managed = false
+				dis = ""
+			}
+		}
 		switch f.kind {
 		case "toggle":
 			on := envTruthy(val)
@@ -632,6 +831,9 @@ func (s *runtimeState) adminSettingsForm(scope, base, csrf string) string {
 				on = true
 			}
 			if f.key == "UDP_GAME" && val == "" {
+				on = true
+			}
+			if f.key == "UDP_LAX" && val == "" {
 				on = true
 			}
 			sel := func(v bool) string {
@@ -659,23 +861,34 @@ func (s *runtimeState) adminSettingsForm(scope, base, csrf string) string {
 			}
 			b.WriteString("</select>")
 		case "secret":
-			state := "未设置"
-			if val != "" {
-				state = "已设置"
-			}
-			b.WriteString("<input type=\"password\" name=\"" + f.key +
-				"\" placeholder=\"" + state + "，留空不改\" autocomplete=\"off\"" + dis + ">")
-		default:
+			// Operator door only: show the current value so it can be
+			// inspected/edited. Empty on save still means keep.
 			b.WriteString("<input type=\"text\" name=\"" + f.key + "\" value=\"" +
-				html.EscapeString(val) + "\"" + dis + ">")
+				html.EscapeString(val) + "\" placeholder=\"未设置，留空不改\" autocomplete=\"off\"" + dis + ">")
+		default:
+			ph := ""
+			if placeholder != "" {
+				ph = " placeholder=\"" + html.EscapeString(placeholder) + "\""
+			}
+			b.WriteString("<input type=\"text\" name=\"" + f.key + "\" value=\"" +
+				html.EscapeString(val) + "\"" + ph + dis + ">")
 		}
 		if managed {
-			b.WriteString("<p class=\"note\">由面板环境变量接管。</p>")
+			b.WriteString("<p class=\"note\">由面板环境变量接管，如需修改请改面板变量后重启。</p>")
+		} else if relayConsoleKey(f.key) && s.envManaged(f.key) && f.key != "PUBLIC_HOST" {
+			b.WriteString("<p class=\"note\">面板环境变量也有此项；在此直接填写保存后以控制台为准，重启后仍以控制台保存值为准。</p>")
+			if f.note != "" {
+				b.WriteString("<p class=\"note\">" + html.EscapeString(f.note) + "</p>")
+			}
 		} else if f.note != "" {
 			b.WriteString("<p class=\"note\">" + html.EscapeString(f.note) + "</p>")
 		}
 	}
-	b.WriteString("<button type=\"submit\">保存</button></form>")
+	b.WriteString("<button class=\"savebar\" type=\"submit\">保存</button></form>")
+	if state, _ := s.adminPasswordState(); state != "env" {
+		b.WriteString("<p class=\"note\">管理员口令可自愿修改，不改也能正常使用后台。</p>")
+		b.WriteString(adminPasswordForm(base, csrf))
+	}
 	b.WriteString("<form method=\"post\" action=\"" + base + "/logout\">" +
 		"<button type=\"submit\">退出登录</button></form>")
 	b.WriteString("<p class=\"note\">建议经 https 访问后台。</p>")
@@ -691,7 +904,7 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	relayOn := s.tunnelRequested()
 	relayRestart := false
 	for _, f := range adminFields(scope) {
-		if s.envManaged(f.key) {
+		if s.envManaged(f.key) && !relayConsoleKey(f.key) {
 			continue
 		}
 		raw, present := form[f.key]
@@ -699,8 +912,8 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			continue
 		}
 		v := strings.TrimSpace(raw[0])
-		if f.kind == "secret" && v == "" {
-			continue // write-only: empty means keep
+		if f.kind == "secret" && v == "" && f.key != "TUNNEL_SECRET" {
+			continue // empty means keep the current value
 		}
 		if f.kind == "toggle" {
 			if v != "1" {
@@ -718,8 +931,45 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 				continue
 			}
 		}
-		if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
+		limit := 512
+		if f.key == "TUNNEL_SECRET" {
+			limit = 4096
+		}
+		if len(v) > limit || strings.ContainsAny(v, "\r\n\x00") {
 			continue
+		}
+		if f.key == "PUBLIC_HOST" && v != "" && normalizeRelayHost(v) == "" {
+			return restart, fmt.Errorf("中继固定域名格式不正确（只填域名，不要带 https:// 或路径）")
+		}
+		if f.key == "NODE_PORT" && v != "" {
+			if p, err := strconv.Atoi(v); err != nil || p < 1 || p > 65535 {
+				return restart, fmt.Errorf("手动入口端口须为 1-65535 的数字")
+			}
+		}
+		if f.key == "NODE_HOST" && v != "" && !validManualNodeHost(v) {
+			return restart, fmt.Errorf("手动入口 IP/域名格式不正确")
+		}
+		switch f.key {
+		case "EDGE_PORT", "TLS_PORT", "UDP_PORT":
+			if v != "" {
+				if p, err := strconv.Atoi(v); err != nil || p < 1 || p > 65535 {
+					return restart, fmt.Errorf("%s 须为 1-65535 的数字", f.label)
+				}
+			}
+		case "UDP_UP_MBPS", "UDP_DOWN_MBPS", "CONN_LIMIT", "SIM_MAX":
+			if v != "" {
+				if n, err := strconv.Atoi(v); err != nil || n < 0 || n > 100000 {
+					return restart, fmt.Errorf("%s 须为非负数字", f.label)
+				}
+			}
+		case "UUID":
+			if v != "" && !isValidUUIDv4(v) {
+				return restart, fmt.Errorf("节点身份 UUID 须为 v4 UUID 格式")
+			}
+		case "API_PATH":
+			if strings.ContainsAny(v, " \\?#") || strings.Contains(v, "..") {
+				return restart, fmt.Errorf("订阅路径格式不正确（不要带空格、?、# 或 ..）")
+			}
 		}
 		updates[f.key] = v
 		if f.restart {
@@ -730,9 +980,23 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			relayTouched = true
 			relayOn = v == "1"
 		case "TUNNEL_SECRET", "PUBLIC_HOST":
-			relayRestart = true
-			// The connector reads the live environ at cf_start.
-			_ = os.Setenv(f.key, v)
+			// The form always submits the shown values; only an
+			// actual change restarts the connector.
+			if v != s.configuredRelayValue(f.key) {
+				relayRestart = true
+			}
+		}
+	}
+	relaySaved := relayTouched || relayRestart
+	if relaySaved {
+		// Mark console ownership so these values keep winning
+		// over panel variables after a restart, and mirror them
+		// into the live environ before the connector restarts.
+		updates["RELAY_CONSOLE"] = "1"
+		for _, key := range []string{"TUNNEL_SECRET", "PUBLIC_HOST"} {
+			if _, ok := updates[key]; !ok {
+				updates[key] = s.configuredRelayValue(key)
+			}
 		}
 	}
 	if len(updates) > 0 {
@@ -740,10 +1004,34 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			return restart, err
 		}
 	}
-	if relayTouched {
-		s.applyRelayToggle(relayOn, false)
-	} else if relayRestart && s.tunnelRequested() {
+	if relaySaved {
+		publishRelayEnv(updates)
+	}
+	switch {
+	case relayTouched && !relayOn:
+		s.applyRelayToggle(false, false)
+	case relayRestart && (relayOn || s.tunnelRequested()):
+		// Token/host edited while the relay is on: restart the
+		// connector in place with the new values. The toggle is
+		// always submitted with the form, so this must not be
+		// masked by the plain "on" path (which is a no-op for a
+		// connector that is already running).
 		s.applyRelayToggle(true, true)
+	case relayTouched:
+		s.applyRelayToggle(relayOn, false)
+	}
+	if _, ok := updates["NODE_HOST"]; ok {
+		// Drop the cached detected address so clearing the manual
+		// value re-probes instead of keeping the old manual host.
+		s.mu.Lock()
+		s.serverIP = ""
+		s.mu.Unlock()
+	}
+	for _, key := range []string{"NODE_HOST", "NODE_PORT", "UDP_LAX", "AS_TAG"} {
+		if _, ok := updates[key]; ok {
+			go s.refreshSubscription()
+			break
+		}
 	}
 	return restart, nil
 }

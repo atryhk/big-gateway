@@ -158,13 +158,19 @@ func getenvLive(name string) string {
 	return C.GoString(ptr)
 }
 
-// getenvAny returns the first non-empty value for name, preferring Go's
-// snapshot and falling back to the live libc environ.
+// getenvAny returns the value for name from the live libc environ
+// when the name is present there at all (even empty, which is how a
+// console save clears a token/host), else Go's snapshot. Live-first
+// is what lets a backend edit of the tunnel token/hostname take
+// effect on the next cf_start without restarting the process: the
+// snapshot still holds whatever was there when this module loaded.
 func getenvAny(name string) string {
-	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
-		return v
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	if ptr := C.getenv(cname); ptr != nil {
+		return strings.TrimSpace(C.GoString(ptr))
 	}
-	return strings.TrimSpace(getenvLive(name))
+	return strings.TrimSpace(os.Getenv(name))
 }
 
 // firstEnv returns the first non-empty value among names.

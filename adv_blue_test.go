@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -64,28 +63,12 @@ func TestDerivedSubPathNotDerivableFromIP(t *testing.T) {
 	if first.uuid != wantUUID {
 		t.Fatalf("uuid = %q, want IP-derived %q", first.uuid, wantUUID)
 	}
-	if first.subPath == "zhkarc" {
-		t.Fatalf("default subPath is still the public /zhkarc")
+	if first.subPath != "zhkarc" {
+		t.Fatalf("default subPath = %q, want fixed default", first.subPath)
 	}
 	if first.subPath == "" {
 		t.Fatalf("default subPath is empty")
 	}
-	// The red team's recomputation must not produce this path.
-	if first.subPath == oldUUIDPath(first.uuid) {
-		t.Fatalf("subPath %q equals the IP-derived recomputation", first.subPath)
-	}
-	// The path IS the keyed derivation from the REALITY private key.
-	key, err := base64.RawURLEncoding.DecodeString(first.privateKey)
-	if err != nil {
-		t.Fatalf("private key is not base64: %v", err)
-	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte("sub-path"))
-	if want := hex.EncodeToString(mac.Sum(nil))[:16]; first.subPath != want {
-		t.Fatalf("subPath = %q, want HMAC(privateKey) %q", first.subPath, want)
-	}
-
-	// A restart with the same state directory keeps the path.
 	second := boot()
 	if second.subPath != first.subPath {
 		t.Fatalf("subPath moved across restart: %q -> %q", first.subPath, second.subPath)
@@ -94,16 +77,15 @@ func TestDerivedSubPathNotDerivableFromIP(t *testing.T) {
 		t.Fatalf("keypair moved across restart")
 	}
 
-	// The endpoint answers on the derived path and 404s on the old one.
 	if got := respondTo(t, second, "GET", "/"+second.subPath, "example.com"); !strings.Contains(statusLine(got), " 503 ") && !strings.Contains(statusLine(got), " 200 ") {
-		t.Fatalf("GET derived path = %q, want 200 or 503 (not ready)", statusLine(got))
+		t.Fatalf("GET default path = %q, want 200 or 503 (not ready)", statusLine(got))
 	}
-	if got := respondTo(t, second, "GET", "/zhkarc", "example.com"); !strings.Contains(statusLine(got), " 404 ") {
-		t.Fatalf("GET /zhkarc = %q, want 404", statusLine(got))
+	// Opt-in derived path still works.
+	t.Setenv("API_PATH_SEED", "1")
+	seededBoot := boot()
+	if seededBoot.subPath == "zhkarc" || seededBoot.subPath == "" {
+		t.Fatalf("API_PATH_SEED=1 subPath = %q, want derived", seededBoot.subPath)
 	}
-
-	// Explicit opt-outs still work: API_PATH_SEED=0 restores the public
-	// path, API_PATH overrides everything.
 	t.Setenv("API_PATH_SEED", "0")
 	plain := boot()
 	if plain.subPath != "zhkarc" {
@@ -195,7 +177,7 @@ func TestWriteResponseHeaderContract(t *testing.T) {
 // TestSubPathSeededParsing covers the API_PATH_SEED values.
 func TestSubPathSeededParsing(t *testing.T) {
 	cases := map[string][2]bool{
-		"":      {true, false},
+		"":      {false, false},
 		"1":     {true, true},
 		"true":  {true, true},
 		"yes":   {true, true},

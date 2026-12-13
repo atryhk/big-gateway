@@ -69,6 +69,13 @@ func normalizeRelayHost(raw string) string {
 // path would return whatever was there at startup and ignore the fresh value.
 // setenv replaces the entry in place, which is the view getenv(3) has.
 func (s *runtimeState) relayHost() string {
+	// A console-saved fixed hostname wins over the temporary one
+	// still sitting in the environ until the connector republishes.
+	if s.relayConsoleOwned() {
+		if host := normalizeRelayHost(s.configuredRelayValue("PUBLIC_HOST")); host != "" {
+			return host
+		}
+	}
 	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
 		if v, ok := envFromLibc(key); ok {
 			if host := normalizeRelayHost(v); host != "" {

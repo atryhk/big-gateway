@@ -576,6 +576,26 @@ function settings() {
 // 部署上传两个小文件然后启动，其余——包括容器密封用的密钥——都从分发包取。
 // 副本写在启动器旁边，下次启动就不用再下，而且写下去的是密封后的内容，
 // 不是密钥本身。
+// 控制台保存过的中继三项（RELAY_CONSOLE 标记）重启后仍以控制台为准：
+// 后台直接填固定隧道凭据/域名保存就是要覆盖面板环境变量里的旧值，
+// 不写回环境重启后连接器又读到旧 token/临时域名。空值是显式清空
+// （回到临时隧道），旧拼写一并清。无标记时不动，旧顺序不变。
+function applyConsoleRelaySettings() {
+    const saved = settings();
+    if (saved.RELAY_CONSOLE !== '1') return;
+    for (const name of ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST']) {
+        if (name in saved) {
+            if (saved[name]) process.env[name] = saved[name];
+            else delete process.env[name];
+        }
+    }
+    if ('TUNNEL_SECRET' in saved) {
+        delete process.env.ARGO_AUTH;
+        delete process.env.TUNNEL_TOKEN;
+    }
+    if ('PUBLIC_HOST' in saved) delete process.env.ARGO_DOMAIN;
+}
+
 async function fetchSettings() {
     let url;
     try {
@@ -1785,6 +1805,7 @@ async function main() {
 
     // 先把文件顶部的那些常量写进环境，再让任何东西去读它。
     applyDefaults();
+    applyConsoleRelaySettings();
 
     // 128 MB 专用档：必须在 moduleKey() / 下载决策之前定下来。
     applyLowMem();

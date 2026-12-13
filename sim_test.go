@@ -289,3 +289,74 @@ func TestSimStateDeletion(t *testing.T) {
 	// restore env UUID for any later test in this package run
 	t.Setenv("UUID", simUUID)
 }
+
+// Manual ingress host/port (operator console): typed values outrank
+// the detected egress address in every direct node and in the
+// subscription URL; empty means detect as before.
+func TestSimManualNodeHostPort(t *testing.T) {
+	s := simBoot(t, map[string]string{
+		"NODE_HOST": "198.51.100.7", // TEST-NET-2, ingress != egress
+		"NODE_PORT": "23456",
+		"AS_TAG":    "0",
+	})
+	lines := simDecode(t, s)
+	if len(lines) != 2 {
+		t.Fatalf("manual: got %d nodes, want 2", len(lines))
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "@198.51.100.7:23456") {
+			t.Fatalf("node does not carry manual host:port: %s", line)
+		}
+		if strings.Contains(line, simIP) {
+			t.Fatalf("node still carries detected IP: %s", line)
+		}
+	}
+	if link := s.subscriptionURL(); !strings.Contains(link, "http://198.51.100.7:23456/") {
+		t.Fatalf("subscriptionURL = %q, want manual host:port", link)
+	}
+	if got := s.detectPublicIP(); got != "198.51.100.7" {
+		t.Fatalf("detectPublicIP = %q, want manual host without probing", got)
+	}
+
+	// Hostname form and decoration stripping; garbage falls back.
+	t.Setenv("NODE_HOST", "")
+	t.Setenv("NODE_PORT", "")
+	for raw, want := range map[string]string{
+		"ingress.example.com":         "ingress.example.com",
+		"https://198.51.100.7:9999/x": "198.51.100.7",
+		"[2001:db8::1]:8443":          "2001:db8::1",
+		"not a host!":                 "",
+		"localhost":                   "",
+		"":                            "",
+	} {
+		probe := &runtimeState{envOverrides: map[string]string{"NODE_HOST": raw}}
+		if got := probe.manualNodeHost(); got != want {
+			t.Fatalf("manualNodeHost(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	for raw, want := range map[string]int{"23456": 23456, "0": 0, "65536": 0, "abc": 0, "": 0} {
+		probe := &runtimeState{envOverrides: map[string]string{"NODE_PORT": raw}}
+		if got := probe.manualNodePort(); got != want {
+			t.Fatalf("manualNodePort(%q) = %d, want %d", raw, got, want)
+		}
+	}
+
+	// Console save: valid values persist, typos are rejected.
+	t.Setenv("NODE_HOST", "")
+	t.Setenv("NODE_PORT", "")
+	st := adminTestState(t)
+	if _, err := st.adminSave("secret", url.Values{
+		"NODE_HOST": {"198.51.100.7"}, "NODE_PORT": {"23456"},
+	}); err != nil {
+		t.Fatalf("adminSave manual: %v", err)
+	}
+	if st.envOverrides["NODE_HOST"] != "198.51.100.7" || st.envOverrides["NODE_PORT"] != "23456" {
+		t.Fatalf("overrides = %v", st.envOverrides)
+	}
+	if _, err := st.adminSave("secret", url.Values{"NODE_PORT": {"99999"}}); err == nil {
+		t.Fatalf("adminSave accepted out-of-range NODE_PORT")
+	}
+	if _, err := st.adminSave("secret", url.Values{"NODE_HOST": {"not a host!"}}); err == nil {
+		t.Fatalf("adminSave accepted invalid NODE_HOST")
+	}
+}

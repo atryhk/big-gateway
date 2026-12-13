@@ -42,8 +42,9 @@ func adminCSRF(t *testing.T, resp string) string {
 	return m[1]
 }
 
-// loginAndChange drives default-password login + forced change and
-// returns a session cookie for the given door.
+// loginAndChange drives default-password login (no forced change:
+// settings are reachable at once) + a voluntary change, and returns
+// a session cookie for the given door.
 func loginAndChange(t *testing.T, s *runtimeState, base string) string {
 	t.Helper()
 	resp := driftRespond(t, s, "POST", base+"/login", "192.0.2.40:1", nil,
@@ -52,11 +53,15 @@ func loginAndChange(t *testing.T, s *runtimeState, base string) string {
 		t.Fatalf("default login = %q", statusLine(resp))
 	}
 	cookie := adminCookieFrom(t, resp)
-	// Settings are blocked until the password changes.
+	// No forced change: settings load immediately on the default
+	// password, with only a voluntary change form offered.
 	resp = driftRespond(t, s, "GET", base, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	if !strings.Contains(resp, "首次登录请先修改默认口令") {
-		t.Fatalf("must-change gate missing: %q", respBody(resp))
+	if strings.Contains(resp, "首次登录请先修改默认口令") {
+		t.Fatalf("forced-change gate still present: %q", respBody(resp))
+	}
+	if !strings.Contains(resp, "可自愿修改") || !strings.Contains(resp, "/password") {
+		t.Fatalf("voluntary change form missing: %q", respBody(resp))
 	}
 	csrf := adminCSRF(t, resp)
 	resp = driftRespond(t, s, "POST", base+"/password", "192.0.2.40:1",
@@ -113,11 +118,29 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	}
 
 	// Operator door needs its own login scope: the /admin session
-	// (scope admin) must not open it.
+	// (scope admin) must not open it. Unauthenticated, the door
+	// answers as the game's ordinary 404 page; only the heading
+	// links (quietly) to the login form.
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	if !strings.Contains(resp, "管理员登录") {
-		t.Fatalf("admin session opened secret door: %q", respBody(resp))
+	if !strings.Contains(statusLine(resp), " 404 ") {
+		t.Fatalf("secret door unauthenticated = %q, want 404", statusLine(resp))
+	}
+	for _, want := range []string{"404 — page not found", "Back to Driftline",
+		`href="` + secret + `/login"`} {
+		if !strings.Contains(resp, want) {
+			t.Errorf("secret door 404 missing %q", want)
+		}
+	}
+	for _, banned := range []string{"管理员口令", "中继接入", "Driftline 服务器后台"} {
+		if strings.Contains(resp, banned) {
+			t.Errorf("secret door 404 leaks %q", banned)
+		}
+	}
+	// The heading link lands on the login form.
+	resp = driftRespond(t, s, "GET", secret+"/login", "192.0.2.40:1", nil, "")
+	if !strings.Contains(resp, "管理员登录") || !strings.Contains(resp, `action="`+secret+`/login"`) {
+		t.Fatalf("secret login page = %q", respBody(resp))
 	}
 	resp = driftRespond(t, s, "POST", secret+"/login", "192.0.2.40:1", nil,
 		"password="+url.QueryEscape("correct horse battery"))
@@ -129,6 +152,12 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 			t.Errorf("secret door missing %q", want)
 		}
 	}
+	// Save floats: fixed-position button, reachable without
+	// scrolling to the bottom of the long settings list.
+	if !strings.Contains(resp, `<button class="savebar" type="submit">保存</button>`) ||
+		!strings.Contains(resp, ".savebar{position:fixed") {
+		t.Fatal("floating save button missing")
+	}
 	// Relay toggle on: want-file for the launcher + core state flip.
 	csrf = adminCSRF(t, resp)
 	resp = driftRespond(t, s, "POST", secret+"/save", "192.0.2.40:1",
@@ -138,20 +167,38 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 		t.Fatalf("relay save = %q %q", statusLine(resp), respBody(resp))
 	}
 	want, err := os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
-	if err != nil || !strings.HasPrefix(string(want), "on ") {
+	if err != nil || !strings.HasPrefix(string(want), "restart ") {
+		// Toggle on with a fresh credential restarts the connector
+		// in place so the new token takes effect at once.
 		t.Fatalf("relay want = %q err=%v", want, err)
 	}
 	if s.disableArgo {
 		t.Fatal("core still has relay disabled after toggle on")
 	}
-	// Sensitive value never echoed back.
+	// Operator door shows the node subscription (base64) with a copy
+	// button and variable names; ordinary door shows neither.
+	s.mu.Lock()
+	s.cachedSub = "bm9kZS1zdWItYjY0"
+	s.mu.Unlock()
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	if strings.Contains(resp, "tok-secret-value") {
-		t.Fatal("secret value echoed in panel")
+	for _, want := range []string{"节点订阅（base64）", "bm9kZS1zdWItYjY0", "复制节点", "TUNNEL_ENABLE", "ACCESS_TOKEN"} {
+		if !strings.Contains(resp, want) {
+			t.Errorf("secret door missing %q", want)
+		}
 	}
-	if !strings.Contains(resp, "已设置") {
-		t.Fatal("secret set-state not shown")
+	respAdmin := driftRespond(t, s, "GET", "/admin", "192.0.2.40:1",
+		map[string]string{"Cookie": cookie}, "")
+	for _, banned := range []string{"bm9kZS1zdWItYjY0", "节点订阅", "ACCESS_TOKEN"} {
+		if strings.Contains(respAdmin, banned) {
+			t.Errorf("/admin leaks %q", banned)
+		}
+	}
+	// Sensitive value shown on operator door.
+	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
+		map[string]string{"Cookie": cookie}, "")
+	if !strings.Contains(resp, "tok-secret-value") {
+		t.Fatal("secret value not shown on operator door")
 	}
 	// Toggle off: want-file off, core disabled.
 	csrf = adminCSRF(t, resp)
@@ -202,5 +249,147 @@ func TestAdminEnvManagedWins(t *testing.T) {
 	}
 	if s.getEnv("SIM_LEVEL", "") != "quiet" {
 		t.Fatal("environment no longer wins")
+	}
+}
+
+func TestAdminTempRelayHostPlaceholder(t *testing.T) {
+	s := adminTestState(t)
+	temp := "calm-river-1234.trycloudflare.com"
+	t.Setenv("PUBLIC_HOST", temp) // runtime-published quick hostname
+	s.argoDomain = temp
+	s.tunnelHost = temp
+	s.tunnelMode = "quick"
+	form := s.adminSettingsForm("secret", "/x", "csrf")
+	want := `name="PUBLIC_HOST" value="" placeholder="临时隧道：` + temp + `（填固定域名保存即更新）">`
+	if !strings.Contains(form, want) {
+		t.Fatalf("temp host not shown as empty-value placeholder; want %q in form", want)
+	}
+	if strings.Contains(form, `value="`+temp+`"`) {
+		t.Fatal("temp host leaked into field value")
+	}
+	// A configured fixed hostname stays the value, no temp hint.
+	s.envOverrides["RELAY_CONSOLE"] = "1"
+	s.envOverrides["PUBLIC_HOST"] = "relay.example.com"
+	form = s.adminSettingsForm("secret", "/x", "csrf")
+	if !strings.Contains(form, `name="PUBLIC_HOST" value="relay.example.com">`) {
+		t.Fatal("fixed host not shown as value")
+	}
+	if strings.Contains(form, "临时隧道：") {
+		t.Fatal("temp placeholder shown over fixed host")
+	}
+}
+
+// Filling a fixed token+hostname while the temporary tunnel is
+// running (runtime hostname in the environ, old token in the panel
+// environment) must switch in place: fields editable, save writes
+// a restart want, console values win over the environment, and
+// clearing both returns to the temporary tunnel the same way.
+func TestAdminRelayDirectUpdate(t *testing.T) {
+	s := adminTestState(t)
+	t.Setenv("PUBLIC_HOST", "abc-def.trycloudflare.com")
+	t.Setenv("TUNNEL_SECRET", "panel-old-token")
+	t.Setenv("ARGO_AUTH", "panel-old-token")
+	form := s.adminSettingsForm("secret", "/x", "csrf")
+	if strings.Contains(form, `name="PUBLIC_HOST" value="abc-def.trycloudflare.com"`) {
+		t.Fatal("temporary hostname shown as configured value")
+	}
+	if strings.Contains(form, `name="TUNNEL_SECRET" value="panel-old-token" placeholder="未设置，留空不改" autocomplete="off" disabled`) {
+		t.Fatal("token field locked by panel environment")
+	}
+	_, err := s.adminSave("secret", url.Values{
+		"TUNNEL_ENABLE": {"1"},
+		"TUNNEL_SECRET": {"fixed-new-token"},
+		"PUBLIC_HOST":   {"relay.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
+	if !strings.HasPrefix(string(want), "restart ") {
+		t.Fatalf("direct update want = %q, want restart", want)
+	}
+	if got := s.getEnv("TUNNEL_SECRET", ""); got != "fixed-new-token" {
+		t.Fatalf("console token does not win: %q", got)
+	}
+	if got := s.relayHost(); got != "relay.example.com" {
+		t.Fatalf("relay host = %q", got)
+	}
+	if os.Getenv("TUNNEL_SECRET") != "fixed-new-token" ||
+		os.Getenv("PUBLIC_HOST") != "relay.example.com" ||
+		os.Getenv("ARGO_AUTH") != "" {
+		t.Fatal("live environ not updated for connector restart")
+	}
+	// Unchanged re-save must not restart the connector again.
+	if _, err := s.adminSave("secret", url.Values{
+		"TUNNEL_ENABLE": {"1"},
+		"TUNNEL_SECRET": {"fixed-new-token"},
+		"PUBLIC_HOST":   {"relay.example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want, _ = os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
+	if !strings.HasPrefix(string(want), "on ") {
+		t.Fatalf("unchanged save want = %q, want on", want)
+	}
+	// Clearing both returns to the temporary tunnel, still winning
+	// over the panel environment.
+	if _, err := s.adminSave("secret", url.Values{
+		"TUNNEL_ENABLE": {"1"},
+		"TUNNEL_SECRET": {""},
+		"PUBLIC_HOST":   {""},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want, _ = os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
+	if !strings.HasPrefix(string(want), "restart ") {
+		t.Fatalf("clear want = %q, want restart", want)
+	}
+	if got := s.getEnv("TUNNEL_SECRET", ""); got != "" {
+		t.Fatalf("cleared token resurrected from panel env: %q", got)
+	}
+	if os.Getenv("TUNNEL_SECRET") != "" || os.Getenv("PUBLIC_HOST") != "" {
+		t.Fatal("live environ not cleared")
+	}
+}
+
+func TestAdminCommonVariableFields(t *testing.T) {
+	secret := map[string]adminField{}
+	for _, f := range adminFields("secret") {
+		secret[f.key] = f
+	}
+	for _, key := range []string{"API_PATH", "API_PATH_SEED", "EDGE_HOST", "EDGE_PORT",
+		"TLS_PORT", "UDP_PORT", "UDP_BRUTAL", "UDP_UP_MBPS", "UDP_DOWN_MBPS",
+		"UDP_LAX", "UDP_MASK", "UDP_MASK_KEY", "CONN_LIMIT", "DNS_FINAL",
+		"AS_TAG", "NOTIFY_API", "UUID", "DEBUG_LOG"} {
+		f, ok := secret[key]
+		if !ok {
+			t.Fatalf("secret console missing common variable %s", key)
+		}
+		if f.note == "" {
+			t.Fatalf("field %s has no operator note", key)
+		}
+	}
+	if secret["UDP_LAX"].restart || secret["AS_TAG"].restart {
+		t.Fatal("UDP_LAX/AS_TAG must be hot-applied via subscription refresh")
+	}
+	if !secret["UUID"].restart || !secret["API_PATH"].restart {
+		t.Fatal("UUID/API_PATH must be marked restart-required")
+	}
+	ordinary := map[string]bool{}
+	for _, f := range adminFields("game") {
+		ordinary[f.key] = true
+	}
+	if !ordinary["SIM_MAX"] || !ordinary["SIM_TZ"] {
+		t.Fatal("game console missing SIM_MAX/SIM_TZ")
+	}
+	s := adminTestState(t)
+	if _, err := s.adminSave("secret", url.Values{"EDGE_PORT": {"99999"}}); err == nil {
+		t.Fatal("out-of-range EDGE_PORT accepted")
+	}
+	if _, err := s.adminSave("secret", url.Values{"UUID": {"not-a-uuid"}}); err == nil {
+		t.Fatal("invalid UUID accepted")
+	}
+	if _, err := s.adminSave("secret", url.Values{"API_PATH": {"a b"}}); err == nil {
+		t.Fatal("invalid API_PATH accepted")
 	}
 }

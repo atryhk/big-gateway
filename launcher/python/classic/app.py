@@ -606,6 +606,31 @@ def settings():
     return parse_settings(raw)
 
 
+def apply_console_relay_settings():
+    """控制台保存过的中继三项（RELAY_CONSOLE 标记）重启后仍以控制台为准。
+
+    操作员在后台直接填固定隧道的凭据/域名保存，就是要覆盖面板
+    环境变量里的旧值；不写回环境的话，重启后连接器又会读到旧
+    token/临时域名。空值是显式清空（回到临时隧道），要连旧拼写
+    一起清掉，免得别名把旧值带回来。没有标记时什么都不动，
+    环境变量优先的旧顺序不变。
+    """
+    saved = settings()
+    if saved.get("RELAY_CONSOLE") != "1":
+        return
+    for name in ("TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST"):
+        if name in saved:
+            if saved[name]:
+                os.environ[name] = saved[name]
+            else:
+                os.environ.pop(name, None)
+    if "TUNNEL_SECRET" in saved:
+        os.environ.pop("ARGO_AUTH", None)
+        os.environ.pop("TUNNEL_TOKEN", None)
+    if "PUBLIC_HOST" in saved:
+        os.environ.pop("ARGO_DOMAIN", None)
+
+
 def fetch_settings():
     """本地什么都没有时，下载一次配置文件。
 
@@ -2261,6 +2286,7 @@ def main():
 
     # 先把文件顶部的那些常量写进环境，再让任何东西去读它。
     apply_defaults()
+    apply_console_relay_settings()
 
     # 128 MB 专用档：必须在 module_key() / 下载决策之前定下来，因为它会
     # 改变“拉不拉隧道模块”这个判断，也决定核心用哪一档堆比例。
