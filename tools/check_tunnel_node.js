@@ -78,8 +78,8 @@ for (const [label, env, wantTunnel, wantNoEgress] of CASES) {
 // environment.
 clearEnv();
 launcher.applyDefaults();
-check('applyDefaults with empty constants sets nothing',
-    process.env.TUNNEL_ENABLE === undefined, true);
+check('applyDefaults publishes the default TUNNEL_ENABLE=1',
+    process.env.TUNNEL_ENABLE, '1');
 
 clearEnv();
 process.env.TUNNEL_ENABLE = '0';
