@@ -142,9 +142,10 @@ jobs:
       - name: Launcher syntax and gates
         run: |
           set -euo pipefail
-          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py launcher/python/offline/app.py
           node --check launcher/node/classic/index.js
           node --check launcher/node/thin/index.js
+          node --check launcher/node/offline/index.js
           python3 tools/check_thin_launcher.py
           python3 tools/check_launcher_key.py
           python3 tools/check_disk_names.py
@@ -181,8 +182,9 @@ jobs:
                    tg_defaults.go \
                    tools/guard_logic.c tools/guard_logic.h \
                    tools/guard_logic_test.c tools/decoy.c \
-                   tools/core_exports.map pack.sh launcher/python/classic/app.py launcher/python/thin/app.py \
-                   launcher/node/classic/index.js launcher/node/thin/index.js \
+                   tools/core_exports.map tools/plain_exports.map engine_abi.go pack.sh \
+                   launcher/python/classic/app.py launcher/python/thin/app.py launcher/python/offline/app.py \
+                   launcher/node/classic/index.js launcher/node/thin/index.js launcher/node/offline/index.js \
                    link.go; do
             if [ ! -f "$f" ]; then
               echo "::error::missing tracked source: $f"
@@ -225,9 +227,10 @@ jobs:
 
       - name: Launcher syntax
         run: |
-          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py launcher/python/offline/app.py
           node --check launcher/node/classic/index.js
           node --check launcher/node/thin/index.js
+          node --check launcher/node/offline/index.js
 
       - name: Launcher tunnel decision
         # The launcher decides whether the 17 MB tunnel module is fetched; the
@@ -384,7 +387,7 @@ jobs:
           argo = s("IN_ENABLE_ARGO").lower()
           if argo == "false":
               vals["OFFLINE_MODE"] = "true"
-          elif argo == "true":
+          else:  # true, or push build with no inputs: temporary tunnel on by default
               # Only TUNNEL_ENABLE here. OFFLINE_MODE overrides it in
               # tunnelRequested(), so writing both would leave the tunnel off
               # even when the box is ticked -- which is exactly what a stray
@@ -491,9 +494,30 @@ jobs:
       - name: Upload core
         uses: actions/upload-artifact@v4
         with:
-          retention-days: 2
+          retention-days: 1
           name: librt-core-${{ matrix.arch }}
           path: librt-core-${{ matrix.arch }}.so
+          if-no-files-found: error
+
+      # Offline deployments load this build directly from disk: same
+      # core, plain engine ABI, no sealed pack and no update channel.
+      # The gate below is the strings/entropy/symbol contract for
+      # a readable .so.
+      - name: Build plain engine
+        env:
+          TAGS: ${{ env.SINGBOX_TAGS }}
+          PLAIN_ENGINE: "1"
+        run: |
+          set -euo pipefail
+          OUT="plain-${{ matrix.arch }}.so" bash build.sh
+          python3 tools/check_plain_engine.py "plain-${{ matrix.arch }}.so"
+
+      - name: Upload plain engine
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 1
+          name: plain-${{ matrix.arch }}
+          path: plain-${{ matrix.arch }}.so
           if-no-files-found: error
 
   # The one test that waits out a real 180s TTL. It used to live inside
@@ -583,7 +607,7 @@ jobs:
       - name: Upload loader
         uses: actions/upload-artifact@v4
         with:
-          retention-days: 2
+          retention-days: 1
           name: librt-${{ matrix.arch }}
           path: librt-${{ matrix.arch }}.so
           if-no-files-found: error
@@ -594,7 +618,7 @@ jobs:
       - name: Upload clean engine
         uses: actions/upload-artifact@v4
         with:
-          retention-days: 2
+          retention-days: 1
           name: clean-${{ matrix.arch }}
           path: clean-${{ matrix.arch }}.so
           if-no-files-found: error
@@ -602,7 +626,7 @@ jobs:
       - name: Upload segment fixture
         uses: actions/upload-artifact@v4
         with:
-          retention-days: 2
+          retention-days: 1
           name: segments-${{ matrix.arch }}
           path: work/payload/s*.bin
           if-no-files-found: error
@@ -1299,7 +1323,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          retention-days: 2
+          retention-days: 1
           name: helpers
           path: |
             fetch-x86.bin
@@ -1350,6 +1374,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: clean-*
+          path: artifacts
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: plain-*
           path: artifacts
           merge-multiple: true
 
@@ -1455,6 +1485,7 @@ jobs:
                    artifacts/engine-x86.so artifacts/engine-arm.so \
                    artifacts/clean-x86.so artifacts/clean-arm.so \
                    artifacts/net-x86.so artifacts/net-arm.so \
+                   artifacts/plain-x86.so artifacts/plain-arm.so \
                    artifacts/default.c7; do
             ok=0
             for attempt in 1 2 3; do

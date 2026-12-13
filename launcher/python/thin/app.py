@@ -113,42 +113,77 @@ ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>Abou
 ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
 
 class Handler(BaseHTTPRequestHandler):
+    # 与实服同口径：Server 头只报游戏名，不露运行时版本。
+    def version_string(self):
+        return "Driftline/1.0"
+
     def log_message(self, *args):
         pass
 
-    def _send(self, body, kind="application/json"):
+    def _send(self, body, kind="application/json", head=False):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if not head:
+            self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        path = self.path.split("?", 1)[0]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", "0")
+        self.send_header("Allow", "POST, OPTIONS"
+                         if path == "/api/score"
+                         else "GET, HEAD, OPTIONS")
+        self.end_headers()
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            self._send(PAGE, "text/html; charset=utf-8")
-        elif self.path == "/api/status":
-            self._send(json.dumps(status()))
-        elif self.path in ("/health", "/healthz", "/ping"):
+        self._route(False)
+
+    def do_HEAD(self):
+        self._route(True)
+
+    def _route(self, head):
+        # 路由只看路径，query 不参与匹配（/api/status?v=1 同样命中）。
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self._send(PAGE, "text/html; charset=utf-8", head)
+        elif path == "/api/status":
+            self._send(json.dumps(status()), head=head)
+        elif path == "/api/assets":
+            # 薄形只有一份引擎插件：按其在盘与否计数，与实服同形。
+            try:
+                size = os.path.getsize(ENGINE)
+            except OSError:
+                size = 0
+            self._send(json.dumps(
+                {"game": "driftline",
+                 "asset_pack": "driftline-assets-1.0",
+                 "present": 1 if size > 0 else 0, "total": 1,
+                 "bytes_total": size}), head=head)
+        elif path in ("/health", "/healthz", "/ping"):
             body = {"status": "ok"}
             body.update(status())
-            self._send(json.dumps(body))
-        elif self.path == "/api/rooms":
-            self._send(json.dumps({"rooms": rooms()}))
-        elif self.path == "/api/leaderboard":
-            self._send(json.dumps({"scores": _scores[:20]}))
-        elif self.path == "/leaderboard":
+            self._send(json.dumps(body), head=head)
+        elif path == "/api/rooms":
+            self._send(json.dumps({"rooms": rooms()}), head=head)
+        elif path == "/api/leaderboard":
+            self._send(json.dumps({"scores": _scores[:20]}), head=head)
+        elif path == "/leaderboard":
             rows = "".join("<li>%s %d</li>" % (r["name"], r["score"])
                            for r in _scores[:20])
             self._send("<!doctype html><title>Driftline leaderboard"
                        "</title><h1>Leaderboard</h1><ol>" + rows +
-                       "</ol>", "text/html; charset=utf-8")
-        elif self.path == "/admin":
-            self._send(ADMIN, "text/html; charset=utf-8")
-        elif self.path == "/about":
-            self._send(ABOUT, "text/html; charset=utf-8")
+                       "</ol>", "text/html; charset=utf-8", head)
+        elif path == "/admin":
+            self._send(ADMIN, "text/html; charset=utf-8", head)
+        elif path == "/about":
+            self._send(ABOUT, "text/html; charset=utf-8", head)
         else:
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
 

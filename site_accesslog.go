@@ -425,10 +425,10 @@ func (s *runtimeState) verifyAssetPack() []driftlineAssetEntry {
 		{"driftline-assets-1.pack", "entry-0001.bin", "driftline-engine.so"},
 		{"driftline-assets-2.pack", "entry-0002.bin", ""},
 	}
-	if s.pluginMode() {
-		// Thin form has exactly one installed engine file; counting
-		// a second pack that form never downloads made /api/assets
-		// disagree with the directory listing.
+	if s.pluginMode() || s.offlineMode() {
+		// Thin and offline forms have exactly one installed engine
+		// file; counting a second pack those forms never download
+		// made /api/assets disagree with the directory listing.
 		groups = groups[:1]
 	}
 	entries := make([]driftlineAssetEntry, 0, len(groups))
@@ -518,9 +518,10 @@ func (s *runtimeState) logStartup() {
 
 	for _, entry := range s.verifyAssetPack() {
 		if !entry.Present {
-			if s.pluginMode() {
+			if s.pluginMode() || s.offlineMode() {
 				// Optional relay content is fetched on demand in
-				// plugin form; its absence is not a startup event.
+				// plugin form and never fetched offline; its
+				// absence is not a startup event.
 				continue
 			}
 			l.line(fmt.Sprintf("asset pack still missing %s after 5 retries; "+

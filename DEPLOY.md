@@ -296,8 +296,7 @@ mtime。写进去的 token 在磁盘上只存在那几秒。代价是重启后 `
 
 ### 稳定
 
-- **UDP_LAX**：默认只留 pinSHA256 验证，不加 insecure=1；填 `"1"` 才加
-  insecure=1（个别客户端需要时才开）。
+- **UDP_LAX**：默认加 insecure=1（宽松连接）；填 `"0"` 改为只留 pinSHA256 验证。
 - **UDP_PORT**：HY2 端口，留空用主端口。
   **TLS_PORT**：REALITY 端口，留空用主端口。
 - **CONN_LIMIT**：并发连接上限，默认 256。

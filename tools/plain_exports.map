@@ -1,0 +1,15 @@
+/* Dynamic symbol policy for the plain (offline) engine build.
+ *
+ * Only the five engine entry points are visible. The rt* entry points
+ * and every Go, cgo and sing-box symbol stay local.
+ */
+{
+	global:
+		driftline_engine_boot;
+		driftline_engine_shutdown;
+		driftline_engine_diag;
+		driftline_engine_status;
+		driftline_engine_register_path;
+	local:
+		*;
+};

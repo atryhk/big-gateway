@@ -57,14 +57,15 @@ if [ "${1:-}" = "--expect-stripped" ]; then
 	shift
 fi
 
-SO="${1:?usage: gate_cgo_avx.sh [--expect-stripped] <x86 .so>}"
+SO="${1:?usage: gate_cgo_avx.sh [--expect-stripped] <x86 .so> [symbol]}"
+EXPECT_SYMBOL="${2:-rt0}"
 [ -f "$SO" ] || { echo "FATAL: gate_cgo_avx: no such file: $SO" >&2; exit 2; }
 
 if [ "$EXPECT_STRIPPED" = "1" ]; then
 	# The shipped artifact must still be the artifact: .dynsym survives
 	# strip, so rt0 has to be there; anything else is the wrong file.
-	if ! nm -D --defined-only "$SO" 2>/dev/null | grep -qw rt0; then
-		echo "FATAL: gate_cgo_avx --expect-stripped: no rt0 in .dynsym of $SO" >&2
+	if ! nm -D --defined-only "$SO" 2>/dev/null | grep -qw "$EXPECT_SYMBOL"; then
+		echo "FATAL: gate_cgo_avx --expect-stripped: no $EXPECT_SYMBOL in .dynsym of $SO" >&2
 		echo "  Not the core artifact (or not an ELF at all)." >&2
 		exit 2
 	fi
@@ -80,7 +81,7 @@ if [ "$EXPECT_STRIPPED" = "1" ]; then
 		echo "FATAL: gate_cgo_avx --expect-stripped: symbols still present in $SO" >&2
 		exit 1
 	fi
-	echo "gate_cgo_avx: $SO stripped: no .symtab, rt0 still exported"
+	echo "gate_cgo_avx: $SO stripped: no .symtab, $EXPECT_SYMBOL still exported"
 	exit 0
 fi
 

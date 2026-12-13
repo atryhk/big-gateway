@@ -271,6 +271,14 @@ func (s *runtimeState) pluginMode() bool {
 		os.Getenv("ENGINE_THIN") == "1" || s.getEnv("ENGINE_THIN", "") == "1"
 }
 
+// offlineMode reports the fully offline form: the plain engine .so
+// sits beside the launcher, nothing is downloaded and there is no
+// second pack to miss.
+func (s *runtimeState) offlineMode() bool {
+	return os.Getenv("DRIFTLINE_ENGINE_MODE") == "offline" ||
+		s.getEnv("DRIFTLINE_ENGINE_MODE", "") == "offline"
+}
+
 // netPluginManager is the plugin-mode entry point, started from rt0.
 func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 	if !s.pluginMode() {

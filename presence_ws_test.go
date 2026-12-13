@@ -116,7 +116,15 @@ func TestPresenceWSBadHandshake(t *testing.T) {
 // packs; /api/assets must count it so present agrees with rooms
 // actually serving.
 func TestAssetsCountsThinEngineFile(t *testing.T) {
-	t.Setenv("DRIFTLINE_ENGINE_MODE", "plugin")
+	for _, mode := range []string{"plugin", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			testAssetsCountsEngineFile(t, mode)
+		})
+	}
+}
+
+func testAssetsCountsEngineFile(t *testing.T, mode string) {
+	t.Setenv("DRIFTLINE_ENGINE_MODE", mode)
 	base := t.TempDir()
 	engine := []byte("engine-bytes")
 	if err := os.WriteFile(filepath.Join(base, "driftline-engine.so"),

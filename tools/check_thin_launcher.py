@@ -52,6 +52,20 @@ def main():
               and "32" in thin and "driftline.json" in thin
               and "leaderboard.json" not in thin
               and "About Driftline" in thin)
+    for lang, fn in (("python", "app.py"), ("node", "index.js")):
+        offline = read("launcher/%s/offline/%s" % (lang, fn))
+        lines = offline.count("\n") + 1
+        check("%s offline under 600 lines" % lang, lines < 600,
+              "%d lines" % lines)
+        for word in SENSITIVE:
+            check("%s offline has no %s" % (lang, word), word not in offline)
+        for word in ("ASSET_BASE", "assets.json", "raw.githubusercontent",
+                     "manifest", "download"):
+            check("%s offline has no %s" % (lang, word), word not in offline)
+        check("%s offline loads local engine only" % lang,
+              "driftline-engine.so" in offline
+              and "driftline_engine_boot" in offline
+              and "offline" in offline)
     clean = read("tools/clean_engine.c")
     check("clean engine has no legacy jpeg symbols", "jpeg_" not in clean)
     req = read("launcher/python/thin/requirements.txt")

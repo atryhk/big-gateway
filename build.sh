@@ -5,6 +5,7 @@
 #   ./build.sh                        # -> librt-core-x86.so (or arm, by host arch)
 #   OUT=librt-core-arm.so ./build.sh
 #   GARBLE=0 ./build.sh               # plain build, no obfuscation
+#   PLAIN_ENGINE=1 ./build.sh         # offline plain engine .so
 #
 # Run pack.sh after this to produce the small final librt-*.so loader.
 #
@@ -67,8 +68,19 @@ case "$ARCH" in
 amd64) ARCH=x86 ;;
 arm64) ARCH=arm ;;
 esac
-OUT="${OUT:-librt-core-${ARCH}.so}"
+PLAIN_ENGINE="${PLAIN_ENGINE:-0}"
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	OUT="${OUT:-plain-${ARCH}.so}"
+else
+	OUT="${OUT:-librt-core-${ARCH}.so}"
+fi
 GARBLE="${GARBLE:-1}"
+# Garble literals stay opt-in even for the plain engine: measured
+# 2026-12-13, forcing them on inflated the .so 23MB -> 65MB, pushed
+# a 256KiB entropy window to 7.96 (the offline form promises no
+# full-entropy segment), and still left the protocol type names
+# readable in the runtime type strings. Size and entropy lose,
+# nothing is hidden that was not already traded away.
 GARBLE_LITERALS="${GARBLE_LITERALS:-0}"
 SEED="${SEED:-}"
 # GATE_ARTIFACT names the file the SIGILL gate inspects, explicitly.
@@ -94,7 +106,12 @@ LDFLAGS="${LDFLAGS:--w -buildid=}"
 # carry no _cgoexp_* wrappers and no service_* names in .dynsym.
 # cgo runs the external linker from a temp dir, so the script path has to be
 # absolute or ld cannot find it.
-EXPORT_MAP="${EXPORT_MAP:-$PWD/tools/core_exports.map}"
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	EXPORT_MAP_NAME="plain_exports.map"
+else
+	EXPORT_MAP_NAME="core_exports.map"
+fi
+EXPORT_MAP="${EXPORT_MAP:-$PWD/tools/$EXPORT_MAP_NAME}"
 LDFLAGS="$LDFLAGS -extldflags=-Wl,--version-script=$EXPORT_MAP"
 
 # with_reality_server was merged into with_utls in sing-box 1.14; keeping it
@@ -152,7 +169,10 @@ case "$OUT" in
 esac
 # The version script must resolve inside the build tree; keep any
 # caller LDFLAGS and only repoint the extldflags tail.
-LDFLAGS="${LDFLAGS%% -extldflags=*} -extldflags=-Wl,--version-script=$BUILD_TREE/tools/core_exports.map"
+LDFLAGS="${LDFLAGS%% -extldflags=*} -extldflags=-Wl,--version-script=$BUILD_TREE/tools/$EXPORT_MAP_NAME"
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	LDFLAGS="$LDFLAGS,-soname,libdriftline-engine.so.1"
+fi
 
 build_plain() {
 	echo "building (plain) with tags: $TAGS"
@@ -261,15 +281,36 @@ strip "$OUT"
 # says nothing about the shipped file's state. --expect-stripped checks
 # the opposite property -- .symtab gone, rt0 still exported -- and fails
 # the build if the strip step silently did nothing.
-bash tools/gate_cgo_avx.sh --expect-stripped "$OUT"
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	bash tools/gate_cgo_avx.sh --expect-stripped "$OUT" driftline_engine_boot
+else
+	bash tools/gate_cgo_avx.sh --expect-stripped "$OUT"
+fi
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.
-for sym in rt0 rt1 rt2 rt3; do
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	ABI_SYMS="driftline_engine_boot driftline_engine_shutdown driftline_engine_diag driftline_engine_status driftline_engine_register_path"
+else
+	ABI_SYMS="rt0 rt1 rt2 rt3"
+fi
+for sym in $ABI_SYMS; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym missing from $OUT (obfuscation broke the C ABI)" >&2
 		exit 1
 	fi
 done
+if [ "$PLAIN_ENGINE" = "1" ]; then
+	for sym in rt0 rt1 rt2 rt3; do
+		if nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
+			echo "FATAL: $sym must stay local in the plain engine $OUT" >&2
+			exit 1
+		fi
+	done
+	if ! readelf -d "$OUT" 2>/dev/null | grep -q 'Library soname: \[libdriftline-engine.so.1\]'; then
+		echo "FATAL: plain engine SONAME is not libdriftline-engine.so.1 in $OUT" >&2
+		exit 1
+	fi
+fi
 if nm -D --defined-only "$OUT" 2>/dev/null | grep -qw service_start; then
 	echo "FATAL: old service_* ABI still exported from $OUT" >&2
 	exit 1

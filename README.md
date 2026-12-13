@@ -91,21 +91,28 @@ launcher/
 │   ├── classic/        ← Python classic 版（留包自愈、离线兜底）：资源包留磁盘，重启自愈、离线能起
 │   │   ├── app.py
 │   │   └── requirements.txt
-│   └── thin/           ← Python thin 版（瘦身启动器，后续瘦身）
+│   ├── thin/           ← Python thin 版（瘦身启动器，后续瘦身）
+│   │   ├── app.py
+│   │   └── requirements.txt
+│   └── offline/        ← Python offline 版（彻底离线占位，复制 thin 待改造：无高熵、无复活、纯游戏+本地明文引擎）
 │       ├── app.py
 │       └── requirements.txt
 └── node/
     ├── classic/        ← Node classic 版
     │   ├── index.js
     │   └── package.json
-    └── thin/           ← Node thin 版
+    ├── thin/           ← Node thin 版
+    │   ├── index.js
+    │   └── package.json
+    └── offline/        ← Node offline 版（彻底离线占位，复制 thin 待改造）
         ├── index.js
         └── package.json
 ```
 
 选一组上传即可，组内文件名都叫 `app.py` / `index.js`。classic 版重启直接复用
-本地资源包、离线也能起；thin 版为瘦身启动器（占位，后续瘦身），每次重启都要
-重新下载，下载失败会明说原因。
+本地资源包、离线也能起；thin 版为瘦身启动器，每次重启都要
+重新下载，下载失败会明说原因；offline 版为彻底离线占位（当前复制 thin，
+待改造成无高熵、无资源更新、无复活、纯游戏启动器+本地明文引擎）。
 
 服务器上只要把对应那一对放到同一个目录：
 
@@ -119,7 +126,7 @@ launcher/
 
 ```bash
 mkdir -p lrt && cd lrt
-# 从仓库 launcher/python/classic/（或 thin/）拿 app.py 和 requirements.txt
+# 从仓库 launcher/python/classic/（或 thin/、offline/）拿 app.py 和 requirements.txt
 pip install -r requirements.txt
 SERVER_PORT=8080 python3 app.py
 ```
@@ -133,7 +140,7 @@ SERVER_PORT=8080 python3 app.py
 
 ```bash
 mkdir -p lrt && cd lrt
-# 从仓库 launcher/node/classic/（或 thin/）拿 index.js 和 package.json
+# 从仓库 launcher/node/classic/（或 thin/、offline/）拿 index.js 和 package.json
 npm install
 SERVER_PORT=8080 node index.js
 ```
@@ -567,7 +574,7 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `UDP_GAME` | UDP 游戏回包开关，默认开：同端口 UDP 收到 Driftline 游戏包（join/ping/heartbeat/房间列表）回真实游戏响应，在线数与 HTTP health 一致；`UDP_GAME=0` 关闭，行为与旧版一致。开 salamander 混淆时自动关闭（见上） |
 | `ADMIN_PASSWORD` / `ADMIN_PATH` | 服务器后台：`/admin` 只放游戏设置（bot 暖场/强度、UDP 游戏回包）；节点与机密变量集中在核心内置的特设路径（启动器文件不出现该路径），中继开关保存即热生效（下载/拆除约几秒），小规格与入口名称重启生效。首次登录用核心内置默认口令并强制修改，改后加盐哈希存密封 settings；`ADMIN_PASSWORD` 环境变量可覆盖默认口令，`ADMIN_PATH` 可改特设路径。优先级：环境变量 > 后台 settings > 文件头默认 > 内置；环境变量接管的字段后台禁用。建议经 https 访问后台 |
 | `SIM_PLAYERS` / `SIM_LEVEL` / `SIM_MAX` / `SIM_TZ` | Ambient pilots（bot 暖场）：竞技场由 bot 飞行员暖场避免空房，在线人数随本地时间昼夜起伏，真人加入后 bot 逐步让位，排行榜包含 bot 对局分数。`SIM_PLAYERS=0` 关闭；`SIM_LEVEL=quiet\|normal\|lively`（128MB 低内存默认 quiet）；`SIM_TZ` 昼夜时区 |
-| `UDP_BRUTAL` / `UDP_UP_MBPS` / `UDP_DOWN_MBPS` | Hysteria2 Brutal 拥塞控制：`UDP_BRUTAL=1` 才开（默认关，走标准 BBR）；只在客户端也声明带宽时才生效（NekoBox 里填下载 100 / 上传 50），否则仍是 BBR；不填则默认 100 / 50 上限 |
+| `UDP_BRUTAL` / `UDP_UP_MBPS` / `UDP_DOWN_MBPS` | Hysteria2 Brutal 拥塞控制：大影默认开（下载100/上传50），`UDP_BRUTAL=0` 关；只在客户端也声明带宽时才生效（NekoBox 里填下载 100 / 上传 50），否则仍是 BBR；不填则默认 100 / 50 上限 |
 | `API_PATH` | 订阅路径，默认 `/zhkarc`；填了就用你填的（可带前导 `/`） |
 | `API_PATH_SEED` | `true` 时不使用 `/zhkarc`，改为按实例身份派生（重启不变、各部署不同） |
 | `ACCESS_TOKEN` | 设置后订阅必须带 `?token=`，否则一律 404 |
@@ -762,8 +769,10 @@ vmess 入站（应为 `101`，不是 `404`）。
 ├── launcher/                   # 上传到服务器的就是这里的其中一组
 │   ├── python/classic/            # Python classic 版 app.py + requirements.txt
 │   ├── python/thin/            # Python thin 版（瘦身启动器）
+│   ├── python/offline/         # Python offline 版（彻底离线占位）
 │   ├── node/classic/              # Node classic 版 index.js + package.json
-│   └── node/thin/              # Node thin 版
+│   ├── node/thin/              # Node thin 版
+│   └── node/offline/           # Node offline 版（彻底离线占位）
 ├── tunnelwrap/                 # 隧道模块（编译为 fetch-<arch>.bin）
 │   ├── main.go                 # cloudflared 的 C ABI 包装：quick / fixed / probe / state
 │   ├── go.mod                  # 独立模块，自带 cloudflared 依赖与 replace

@@ -89,10 +89,9 @@ func TestSimSubscriptionMatrix(t *testing.T) {
 		t.Fatalf("node1 scheme=%q want hysteria2", sch)
 	}
 	t.Logf("default HY2 params: %v", q)
-	// Pin-only by default: insecure=1 is opt-in (UDP_LAX=1) now, not the
-	// default. The pin is what the client verifies against.
-	if q.Get("insecure") != "" {
-		t.Fatalf("default HY2 insecure=%q want absent (pin-only)", q.Get("insecure"))
+	// insecure=1 by default (operator choice); UDP_LAX=0 is pin-only.
+	if q.Get("insecure") != "1" {
+		t.Fatalf("default HY2 insecure=%q want 1", q.Get("insecure"))
 	}
 	if q.Get("pinSHA256") == "" {
 		t.Fatalf("default HY2 missing pinSHA256")
@@ -118,8 +117,8 @@ func TestSimSubscriptionMatrix(t *testing.T) {
 	if q2.Get("obfs-password") != s2.hy2ObfsPwd {
 		t.Fatalf("obfs-password %q != derived %q", q2.Get("obfs-password"), s2.hy2ObfsPwd)
 	}
-	if q2.Get("insecure") != "" {
-		t.Fatalf("UDP_MASK=1 insecure=%q want absent (pin-only default)", q2.Get("insecure"))
+	if q2.Get("insecure") != "1" {
+		t.Fatalf("UDP_MASK=1 insecure=%q want 1 (default)", q2.Get("insecure"))
 	}
 
 	// --- UDP_LAX=1 restores the old insecure default ---

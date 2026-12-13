@@ -56,6 +56,11 @@ FILES = (
     ("clean-arm.so", "engine", True),
     ("net-x86.so", "module", True),
     ("net-arm.so", "module", True),
+    # Offline deployments: the plain engine .so, loaded from disk
+    # beside the offline launcher. No update channel reads it; it
+    # is published so an operator can fetch the matching build.
+    ("plain-x86.so", "engine", True),
+    ("plain-arm.so", "engine", True),
 )
 
 DEFAULT_REPO = "atryhk/edge-kit-xl"

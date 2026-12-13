@@ -9,7 +9,7 @@ UDP_MASK_KEY = ""  # 伪装用的密钥；留空自动处理，一般不用填
 UDP_BRUTAL = "1"  # HY2 暴力拥塞控制，1=开（跑满下面设好的带宽、丢包也不减速），0=关（用默认算法，丢包就减速）
 UDP_UP_MBPS = "100"  # Brutal 开时，手机下载速度上限（兆每秒）；其实是服务器的上行
 UDP_DOWN_MBPS = "50"  # Brutal 开时，手机上传速度上限（兆每秒）；其实是服务器的下行
-TUNNEL_ENABLE = ""  # 是否启用 Cloudflare 隧道，1=开，0=关（关了只走直连端口）；留空用打包好的默认值（现在默认开）
+TUNNEL_ENABLE = "1"  # 是否启用 Cloudflare 隧道，1=开，0=关（关了只走直连端口）；留空用打包好的默认值（现在默认开）
 TUNNEL_SECRET = ""  # 固定隧道（named tunnel）的密钥；用临时隧道（quick tunnel）就留空
 PUBLIC_HOST = ""  # 固定隧道的域名；用临时隧道就留空，会自动分配一个
 OFFLINE_MODE = ""  # 离线模式，填 "true"=不联网、不建隧道；平时留空
@@ -22,7 +22,7 @@ ACCESS_TOKEN = ""  # 订阅口令；留空=知道地址就能拉订阅（现在�
 TLS_SNI = ""  # REALITY 伪装成的目标网站域名；留空用默认
 UDP_SNI = ""  # HY2 用的 SNI（同上）；留空用默认
 NODE_PREFIX = ""  # 订阅里三个节点名字前面的前缀；留空用默认
-UDP_LAX = ""  # HY2 链接宽松模式，1=链接里加 insecure=1（兼容老客户端，但不校验证书指纹）；0=只用指纹校验，更严；默认 0
+UDP_LAX = "1"  # HY2 链接宽松模式，1=链接里加 insecure=1（兼容老客户端，但不校验证书指纹）；0=只用指纹校验，更严；默认 1
 UDP_PORT = ""  # HY2 端口；留空=跟主端口用同一个
 TLS_PORT = ""  # REALITY 端口；留空=跟主端口用同一个
 CONN_LIMIT = ""  # 最大连接数；留空用默认（512）

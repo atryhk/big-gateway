@@ -35,6 +35,7 @@ import sys
 # region/v2 hostnames, log text), so no reader is fooled by removing two.
 MARKERS = (
     b"github.com/sagernet",
+    b"SagerNet",
     b"sagernet",
     b"sing-box",
 )
