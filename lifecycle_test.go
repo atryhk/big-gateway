@@ -167,6 +167,17 @@ func TestStateCorruptionMatrix(t *testing.T) {
 			if len(got.nodes) != 2 {
 				t.Fatalf("%s %s: got %d nodes, want 2", file, how, len(got.nodes))
 			}
+			if how == "sealed-garbage" {
+				// Entry-level damage (valid JSON, unopenable
+				// entry): the store is damaged as a whole and
+				// the .bak generation restores the identity
+				// intact (audit 1.1). Regeneration below is
+				// only for entries that unseal to garbage.
+				if !sameIdentity(got, orig) {
+					t.Fatalf("%s %s: identity not restored from backup:\n%+v\n%+v", file, how, orig, got)
+				}
+				continue
+			}
 			switch file {
 			case ".c1", ".c2":
 				// The certificate is regenerated; the keypair and the

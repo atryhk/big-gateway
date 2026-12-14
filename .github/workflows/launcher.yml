@@ -72,9 +72,10 @@ jobs:
       - name: Syntax
         run: |
           set -euo pipefail
-          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py
+          python3 -m py_compile launcher/python/classic/app.py launcher/python/thin/app.py launcher/python/offline/app.py
           node --check launcher/node/classic/index.js
           node --check launcher/node/thin/index.js
+          node --check launcher/node/offline/index.js
 
       - name: Dependencies
         # The checks import the launcher, which opens a sealed settings file and
@@ -132,6 +133,9 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet -r tools/requirements-ci.txt
           python3 tools/check_workflow_paths.py
+
+      - name: Probe face checklist (fallback routes/assets)
+        run: python3 tools/check_probe_face.py
 
       - name: Every check script is called somewhere
         # M8 already happened once: eight product checks were listed in the

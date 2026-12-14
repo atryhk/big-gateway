@@ -1,15 +1,19 @@
 """thin 启动器瘦身检查：行数、敏感词、明文地址、classic 不变。
 
-thin 是真游戏服启动器：<600 行、无加载链花样、无 base64 藏址、
-无机密变量。classic 保持完整逻辑，两组只共享游戏叙事。
+thin 是真游戏服启动器：python <700 / node <600 行（另有字节/
+长行伴随上限防并行）、无加载链花样、base64/hex 解码只许计数
+写死的索引验签形态（无藏址/藏载荷）、无机密变量。
+classic 保持完整逻辑，两组只共享游戏叙事。
 
 Run: python3 tools/check_thin_launcher.py
 """
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SENSITIVE = ("memfd", "base64", "unseal", "mallopt", "LD_PRELOAD",
+# base64 不在此表：thin 走下方精确白名单，offline 另行全禁。
+SENSITIVE = ("memfd", "unseal", "mallopt", "LD_PRELOAD",
              "NOTIFY_TOKEN", "TUNNEL_SECRET", "KSRT_", "probe",
              "noexec", "cgroup",
              # 自述词门禁：启动器是玩家/巡查都能读的文件，注释与
@@ -19,6 +23,146 @@ SENSITIVE = ("memfd", "base64", "unseal", "mallopt", "LD_PRELOAD",
              "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN",
              # 双层话语门禁（巡逻猫图鉴第一局）：内部形态词不进启动器。
              "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板")
+
+
+# 行数上限按实测+余量定（2026-12-14 裁定）：python thin 三仓实测
+# 615-645 行，其中纯标准库手写 Ed25519 索引验签约 70 行（无第三方
+# 依赖可借）；node 用 crypto 内置验签约 20 行、实测 455-502 行。
+# 故 python 上限 700（旧 600 + 验签块，UPDATE_KEYS 填入数把公钥
+# 仍有余量），node 维持 600。把 python 瘦身回 600 须压缩游戏面、
+# 注释或验签可读性，无生存收益，不取；上限仍远低于 classic 的
+# 两千余行，防膨胀意图不变。
+THIN_LINE_LIMIT = {"python": 700, "node": 600}
+
+# 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
+# 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
+# >200 字符行数与最长行，三仓同口径。基线实测：py thin 三仓
+# 25319-27721 B、>200 字符行 2 行、最长行 1748（ABOUT 单行
+# HTML）；node thin 19072-20946 B、>200 字符行 0 行、最长行
+# <=162；offline py <=16557 B/1 行/1407，node <=13568 B/0 行/
+# 117。上限按基线加小额余量定（py thin 字节 32KB 为天花板），
+# 再涨须重新归因，不许只改数字放行。
+SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
+    ("thin", "python"): (32768, 2, 1748),
+    ("thin", "node"): (24576, 2, 256),
+    ("offline", "python"): (20480, 2, 1748),
+    ("offline", "node"): (16384, 2, 256),
+}
+
+# base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
+# 解码形态——索引签名与 UPDATE_KEYS 发布公钥，外加 import 与
+# UPDATE_KEYS 注释提及。每种形态计数写死（解码各恰 1 处、合计
+# 恰 2 处，import 恰 1 处，注释至多 1 处，多一处即 FAIL），
+# 防借白名单变量名/形态复用成解码通道（明镜复审 P0-1）。
+# 白名单形态先计数再剔除，残余文本再出现解码相关词一律拦
+# （藏址、藏载荷、拆分拼接解码都落不进白名单形态）。
+# offline 无更新通道，不走白名单、仍全禁。
+# (形态名, 正则, 最少次数, 最多次数)
+B64_ALLOWED = {
+    "python": (("import", r"(?m)^import base64$", 1, 1),
+               ("signature decode",
+                r'base64\.b64decode\(sig\.get\("signature"\) or ""\)',
+                1, 1),
+               ("public key decode", r"base64\.b64decode\(encoded\)",
+                1, 1),
+               ("UPDATE_KEYS comment",
+                r"(?m)^#.*UPDATE_KEYS.*base64.*$", 0, 1)),
+    "node": (("signature decode",
+              r"Buffer\.from\(sig\.signature \|\| '', 'base64'\)",
+              1, 1),
+             ("public key decode",
+              r"Buffer\.from\(encoded, 'base64'\)", 1, 1),
+             ("UPDATE_KEYS comment",
+              r"(?m)^//.*UPDATE_KEYS.*base64.*$", 0, 1)),
+}
+# 残余词表大小写不敏感查：Node 编码名大小写不敏感，'BASE64'、
+# 'base64url' 都是真解码通道；btoa/atob、codecs、fromhex、
+# unhexlify、__import__ 拼名等变体一并封（明镜复审 P0-2/3）。
+# buffer.from 入表：node thin 合法 Buffer.from 恰那 2 处验签
+# 解码加 1 处 SPKI 前缀（hex 段计数），剔除后残余再出现即
+# 新增解码调用（含变量编码名绕过）；offline 零容忍。
+B64_RESIDUE = ("base64", "b64decode", "b64encode", "atob", "btoa",
+               "binascii", "a2b_base64", "base64_codec", "codecs",
+               "fromhex", "unhexlify", "__import__", "buffer.from")
+# hex 通道：node thin 只许 SPKI 前缀那一处精确形态（恰 1 处）
+# 与哈希 digest('hex')（编码输出、非解码）；其余 'hex'/"hex"
+# 编码字面量（含 'HEX' 大小写变体、分段拼接后解码）一律拦。
+# python 无合法 hex 解码：fromhex 已在残余词表，带引号 'hex'
+# 亦拦。offline 两语言均无合法 hex 字面量。
+HEX_SPKI = r"Buffer\.from\('302a300506032b6570032100', 'hex'\)"
+HEX_DIGEST = r"\.digest\('hex'\)"
+HEX_LITERAL = r"['\"\x60]hex['\"\x60]"
+
+# 验签不得为过门禁而删：thin 必须保留索引验签入口与公钥表。
+# 签名路线三仓同构、配置不同：合影公钥已内嵌且无未签名例外；
+# 小影/大影公钥待配置时明说只走哈希硬门，钥一经内嵌即强制验签。
+VERIFY_MARKERS = {
+    "python": ("UPDATE_KEYS", "ed25519_verify", "_verify_index"),
+    "node": ("UPDATE_KEYS", "verifyIndex", "crypto.verify"),
+}
+
+
+def b64_violations(lang, text):
+    """thin 解码白名单违规：形态计数越界 + 残余变体词。
+
+    每种白名单形态先计数（越界记违规）再剔除；残余文本大小写
+    不敏感查解码相关词。返回空清单才算过。
+    """
+    rest = text
+    problems = []
+    for label, pattern, lo, hi in B64_ALLOWED[lang]:
+        hits = len(re.findall(pattern, rest))
+        if not lo <= hits <= hi:
+            problems.append("%s x%d" % (label, hits))
+        rest = re.sub(pattern, "", rest)
+    if lang == "node":
+        # SPKI 前缀的 Buffer.from 不在 base64 白名单内，先剔除
+        # 再查残余 buffer.from（其计数在 hex_violations 把关）。
+        rest = re.sub(HEX_SPKI, "", rest)
+    low = rest.lower()
+    problems += [word for word in B64_RESIDUE if word in low]
+    return problems
+
+
+def hex_violations(lang, text, thin):
+    """hex 解码通道违规：node thin 只许 SPKI 前缀一处 + digest。"""
+    rest = text
+    problems = []
+    if lang == "node" and thin:
+        spki = len(re.findall(HEX_SPKI, rest))
+        if spki != 1:
+            problems.append("SPKI hex prefix x%d" % spki)
+        rest = re.sub(HEX_SPKI, "", rest)
+        rest = re.sub(HEX_DIGEST, "", rest)
+    if re.search(HEX_LITERAL, rest, re.IGNORECASE):
+        problems.append("hex encoding literal")
+    return problems
+
+
+def update_keys_block(lang, text):
+    """UPDATE_KEYS 赋值块原文；找不到返回空串（验签存在性另查）。"""
+    if lang == "python":
+        match = re.search(r"(?ms)^UPDATE_KEYS = \((.*?)\)", text)
+    else:
+        match = re.search(r"(?ms)^const UPDATE_KEYS = \[(.*?)\];", text)
+    return match.group(0) if match else ""
+
+
+def quoted_literals(text):
+    return [single or double for single, double in
+            re.findall(r"'([^'\n]+)'|\"([^\"\n]+)\"", text)]
+
+
+def payload_literals(text):
+    """大块 base64 字面量（藏址/藏载荷形态）。
+
+    发布公钥是 44 字 base64，只许出现在 UPDATE_KEYS 内；其余
+    >=32 字的纯 base64 字母表字面量一律算载荷。node 的 DER
+    前缀 hex 24 字在阈值下，不误伤。
+    """
+    return [s for s in quoted_literals(text)
+            if len(s) >= 32
+            and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", s)]
 
 
 def read(rel):
@@ -34,14 +178,50 @@ def main():
         if not ok:
             fails.append(label)
 
+    def check_size(form, lang, text):
+        byte_limit, long_limit, max_limit = SIZE_LIMITS[(form, lang)]
+        size = len(text.encode("utf-8"))
+        lengths = [len(line) for line in text.split("\n")]
+        long_lines = sum(1 for n in lengths if n > 200)
+        check("%s %s under %d bytes" % (lang, form, byte_limit),
+              size <= byte_limit, "%d bytes" % size)
+        check("%s %s long lines over 200 chars at most %d"
+              % (lang, form, long_limit),
+              long_lines <= long_limit, "%d line(s)" % long_lines)
+        check("%s %s longest line at most %d chars"
+              % (lang, form, max_limit),
+              max(lengths) <= max_limit, "%d chars" % max(lengths))
+
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         thin = read("launcher/%s/thin/%s" % (lang, fn))
         classic = read("launcher/%s/classic/%s" % (lang, fn))
         lines = thin.count("\n") + 1
-        check("%s thin under 600 lines" % lang, lines < 600, "%d lines" % lines)
+        limit = THIN_LINE_LIMIT[lang]
+        check("%s thin under %d lines" % (lang, limit), lines < limit,
+              "%d lines" % lines)
+        check_size("thin", lang, thin)
         check("%s thin differs from classic" % lang, thin != classic)
         for word in SENSITIVE:
             check("%s thin has no %s" % (lang, word), word not in thin)
+        residue = b64_violations(lang, thin)
+        check("%s thin base64 only for index signature verify" % lang,
+              not residue, ",".join(residue))
+        hex_bad = hex_violations(lang, thin, thin=True)
+        check("%s thin hex only for SPKI prefix and hash digest" % lang,
+              not hex_bad, ",".join(hex_bad))
+        block = update_keys_block(lang, thin)
+        keys = quoted_literals(block)
+        check("%s thin UPDATE_KEYS are ed25519 public keys" % lang,
+              len(keys) <= 4 and all(
+                  re.fullmatch(r"[A-Za-z0-9+/]{43}=", key)
+                  for key in keys),
+              "%d key(s)" % len(keys))
+        payload = payload_literals(
+            thin.replace(block, "", 1) if block else thin)
+        check("%s thin has no base64 payload literal" % lang,
+              not payload, "%d literal(s)" % len(payload))
+        check("%s thin keeps index signature verify" % lang,
+              all(marker in thin for marker in VERIFY_MARKERS[lang]))
         check("%s thin asset base is plaintext" % lang,
               "https://raw.githubusercontent.com/atryhk/edge-kit" in thin)
         check("%s thin has manifest hash update" % lang,
@@ -59,8 +239,18 @@ def main():
         lines = offline.count("\n") + 1
         check("%s offline under 600 lines" % lang, lines < 600,
               "%d lines" % lines)
+        check_size("offline", lang, offline)
         for word in SENSITIVE:
             check("%s offline has no %s" % (lang, word), word not in offline)
+        offline_low = offline.lower()
+        for word in B64_RESIDUE:
+            check("%s offline has no %s" % (lang, word),
+                  word not in offline_low)
+        hex_bad = hex_violations(lang, offline, thin=False)
+        check("%s offline has no hex encoding literal" % lang,
+              not hex_bad, ",".join(hex_bad))
+        check("%s offline has no base64 payload literal" % lang,
+              not payload_literals(offline))
         for word in ("ASSET_BASE", "assets.json", "raw.githubusercontent",
                      "manifest", "download"):
             check("%s offline has no %s" % (lang, word), word not in offline)

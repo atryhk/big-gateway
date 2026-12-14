@@ -412,7 +412,10 @@ func removeStoreEntries(t *testing.T, base string, names ...string) {
 }
 
 // corruptStoreEntry replaces a store entry with a decodable but
-// unopenable blob (the store-merge shape of a corrupted fragment).
+// unopenable blob (the store-merge shape of a corrupted fragment)
+// and removes the backup copy, so the corruption is unrecoverable:
+// with a live .bak, loadStore would restore the original entry and
+// the caller would never see the damage.
 func corruptStoreEntry(t *testing.T, base, name string) {
 	t.Helper()
 	dir := filepath.Join(base, ".local", "state")
@@ -426,6 +429,7 @@ func corruptStoreEntry(t *testing.T, base, name string) {
 	if err := os.WriteFile(filepath.Join(dir, storeFileName), append(body, '\n'), 0600); err != nil {
 		t.Fatalf("write store: %v", err)
 	}
+	_ = os.Remove(filepath.Join(dir, storeFileName+".bak"))
 }
 
 // generateCert produces a pair X509KeyPair accepts, and ensureKeysAndCerts

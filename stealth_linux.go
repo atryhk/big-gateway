@@ -175,7 +175,7 @@ func stealthBoot() {
 		return
 	}
 	debug.SetTraceback("none")
-	_ = os.Setenv("GOTRACEBACK", "none")
+	_ = envSet("GOTRACEBACK", "none")
 	scrubEnv()
 	C.drop_core_limit()
 	if strings.TrimSpace(os.Getenv("KSRT_HARDEN")) == "1" {
@@ -427,11 +427,15 @@ func scrubEnv() {
 		return
 	}
 	if !rewriteEnvironBlock() {
+		// wipe_prefix rewrites entry strings in place; hold the
+		// environ write lock so no envFromLibc copy races it.
+		libcEnvMu.Lock()
 		for _, p := range sensitivePrefixes {
 			cp := C.CString(p)
 			C.wipe_prefix(cp)
 			C.free(unsafe.Pointer(cp))
 		}
+		libcEnvMu.Unlock()
 	}
 	syncEnvironArray()
 }
@@ -570,6 +574,10 @@ func syncEnvironArray() {
 	for _, k := range sensitivePrefixes {
 		names[k] = true
 	}
+	// Names are collected above (app.mu released) so the environ
+	// write lock is never held while taking app.mu -- snapshotEnv
+	// nests app.mu -> libcEnvMu, and the order must not invert.
+	libcEnvMu.Lock()
 	for name := range names {
 		if environKeep[name] {
 			continue
@@ -582,6 +590,7 @@ func syncEnvironArray() {
 		C.unset_env(cp)
 		C.free(unsafe.Pointer(cp))
 	}
+	libcEnvMu.Unlock()
 }
 
 // scrubArgv blanks every cmdline argument after argv[0] by writing into the

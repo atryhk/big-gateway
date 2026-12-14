@@ -546,11 +546,14 @@ func (s *runtimeState) logStartup() {
 		names []string
 	}{
 		{s.runtimeDir, []string{"driftline-store.json", "driftline-store.db"}},
+		{s.runtimeDir, []string{"driftline-store.json.bak"}},
 		{s.runtimeDir, []string{"driftline.json"}},
 		{s.runtimeDir, []string{"driftline-cache.db", ".c3"}},
 		{s.runtimeDir, []string{"driftline-cache-legacy.db"}},
+		{s.runtimeDir, []string{"driftline-assets.json"}},
 		{s.runtimeDir, []string{"session.dat"}},
 		{s.baseDir, []string{"driftline-settings.dat"}},
+		{s.baseDir, []string{"driftline-settings.dat.bak"}},
 	} {
 		for _, name := range shard.names {
 			size, _, err := hashFile(filepath.Join(shard.dir, name))
@@ -568,7 +571,7 @@ func (s *runtimeState) logStartup() {
 	if host := sanitizeSyncHost(s.getEnv("SYNC_HOST", "")); host != "" {
 		l.line("leaderboard sync enabled for " + host)
 	} else {
-		l.line("leaderboard sync disabled (SYNC_HOST not set)")
+		l.line("leaderboard sync off")
 	}
 	l.line(fmt.Sprintf("listening on http://0.0.0.0:%d (tcp+udp), capacity %d",
 		s.port, driftlineCapacity))

@@ -4,8 +4,10 @@
 竞技场房间、排行榜、bot 暖场与资源更新。原生引擎插件由资源
 更新通道下载到本地后普通加载；游戏设置在 /admin 页面修改。
 """
+import base64
 import ctypes
 import hashlib
+import html
 import json
 import os
 import platform
@@ -16,8 +18,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 资源更新地址：引擎插件与游戏资源从这里拉取。
-ASSET_BASE = os.environ.get(
-    "ASSET_BASE", "https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib")
+UPDATE_URL = (os.environ.get("DRIFTLINE_UPDATE_URL")
+              or os.environ.get("ASSET_BASE") or "https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib")
+ASSET_BASE = UPDATE_URL  # 旧名别名，引擎侧双读
 PORT = int(os.environ.get("SERVER_PORT") or os.environ.get("PORT") or "3000")
 BASE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(BASE, "driftline-engine.so")
@@ -31,13 +34,42 @@ _scores = {}
 _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
 
 
+def _sanitize_name(raw):
+    """排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。"""
+    cleaned = "".join(ch for ch in raw
+                      if ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f)
+    cleaned = cleaned.strip()[:24].strip()
+    return cleaned or "pilot"
+
+
+_score_hits = {}
+_score_lock = threading.Lock()
+
+
+def _score_allowed(key):
+    """收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。"""
+    now = time.time()
+    with _score_lock:
+        hits = [t for t in _score_hits.get(key, []) if now - t < 60]
+        if len(hits) >= 6:
+            _score_hits[key] = hits
+            return False
+        hits.append(now)
+        _score_hits[key] = hits
+        if len(_score_hits) > 4096:
+            for stale in [k for k, v in _score_hits.items()
+                          if not v or now - v[-1] >= 60]:
+                del _score_hits[stale]
+        return True
+
+
 def _load_scores():
     """排行榜落盘读取：与引擎同一文件同一格式，重启不清零。"""
     try:
         os.chmod(_SCORE_FILE, 0o600)
         with open(_SCORE_FILE, encoding="utf-8") as handle:
             rows = json.load(handle).get("scores", [])
-        return [{"name": str(r["name"]), "score": int(r["score"]),
+        return [{"name": _sanitize_name(str(r["name"])), "score": int(r["score"]),
                  "at": int(r.get("at", 0))} for r in rows]
     except FileNotFoundError:
         # 排行榜文件是状态目录的既定形状：新部署先落空榜，
@@ -98,15 +130,14 @@ def _tick_players():
 
 
 def rooms():
-    # 与引擎同口径：arena-1 容量 32，人数溢出才开 arena-2/3（16）。
-    out = [{"name": "arena-1", "players": min(_players, 32),
-            "capacity": 32}]
-    left = _players - 32
-    for i in (2, 3):
-        if left > 0:
-            out.append({"name": "arena-%d" % i,
-                        "players": min(left, 16), "capacity": 16})
-            left -= 16
+    # 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
+    out, left = [], _players
+    for i, capacity in enumerate((16, 8, 8), 1):
+        n = min(left, capacity)
+        if i == 1 or n > 0:
+            out.append({"name": "arena-%d" % i, "players": n,
+                        "capacity": capacity})
+        left -= n
     return out
 
 
@@ -117,18 +148,68 @@ def status():
             "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
 
 
-PAGE = """<!doctype html><title>Driftline</title>
-<h1>Driftline 竞技场</h1><p>房间开放中，bot 飞行员暖场，真人优先。</p>
-<p id=s>加载中…</p><script>
-fetch('/api/status').then(r=>r.json()).then(d=>{
- document.getElementById('s').textContent=
-  '在线 '+d.players_online+' · 房间 '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' · ')});
-</script>"""
+
+# ---- 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）----
+GAME_CSS = ("body{font-family:system-ui,sans-serif;background:#0b1020;"
+            "color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}"
+            "a{color:#8fd0ff}li{margin:.2rem 0}")
+GAME_JS = ("fetch('/api/status').then(r=>r.json()).then(d=>{"
+           "document.getElementById('s').textContent='Online '"
+           "+d.players_online+' - '+d.rooms.map(r=>r.name+' '"
+           "+r.players+'/'+r.capacity).join(' - ')});"
+           "fetch('/api/leaderboard').then(r=>r.json()).then(d=>{"
+           "document.getElementById('board').innerHTML=d.scores.slice(0,10)"
+           ".map(s=>'<li>'+s.name.replace(/[<>&]/g,'')+' '+s.score+'</li>')"
+           ".join('')});")
+ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' \
+             '{"name":"arena-2","capacity":8},' \
+             '{"name":"arena-3","capacity":8}]}'
+FAVICON = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+           "<rect width='32' height='32' fill='#0b1020'/>"
+           "<path d='M16 4 L26 26 L16 20 L6 26 Z' fill='#8fd0ff'/></svg>")
+NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+             "<title>404 - Driftline</title>"
+             "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head>"
+             "<body><h1>404 - page not found</h1>"
+             "<p>The arena you asked for is not here.</p>"
+             "<p><a href=\"/\">Play</a> - "
+             "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+def _ensure_assets():
+    """资产真落盘：缺失才写，运营方改过的不覆盖。"""
+    try:
+        folder = os.path.join(BASE, "assets")
+        os.makedirs(folder, exist_ok=True)
+        for name, body in (("game.css", GAME_CSS), ("game.js", GAME_JS),
+                           ("arena.json", ARENA_JSON),
+                           ("favicon.svg", FAVICON)):
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(body)
+    except OSError:
+        pass
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Driftline</title><link rel="stylesheet" href="/assets/game.css">
+<link rel="icon" href="/favicon.ico"></head><body>
+<h1>Driftline arena</h1>
+<p>Rooms are open. Ambient bot pilots keep the arena warm; human pilots
+always get priority and bots yield as humans join.</p>
+<p id=s>Loading...</p>
+<h2>Leaderboard</h2><ol id=board></ol>
+<p><a href="/leaderboard">Leaderboard</a> - <a href="/about">About</a> -
+<a href="/admin">Admin</a></p>
+<script src="/assets/game.js"></script></body></html>"""
 
 
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. The lobby count includes ambient bot pilots. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
 
-ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
+ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
+         '<title>Driftline Admin</title></head><body>'
+         '<h1>Driftline Admin</h1>'
+         '<p>Maintenance mode: the game engine is not running, so '
+         'administration is unavailable. 维护模式：引擎未运行，'
+         'Administration is unavailable.</p></body></html>')
 
 class Handler(BaseHTTPRequestHandler):
     # 与引擎同口径：Server 头只报游戏名，不露运行时版本。
@@ -156,6 +237,42 @@ class Handler(BaseHTTPRequestHandler):
                          if path == "/api/score"
                          else "GET, HEAD, OPTIONS")
         self.end_headers()
+
+    def do_POST(self):
+        # 兜底服同样收分：与引擎同一排行榜文件同一格式。
+        if self.path.split("?", 1)[0] != "/api/score":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 4096)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            name = _sanitize_name(str(data["name"]))
+            score = int(data["score"])
+            if not 0 <= score <= 10000000:
+                raise ValueError
+        except Exception:
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not _score_allowed(self.client_address[0]):
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        _scores.append({"name": name, "score": score,
+                        "at": int(time.time())})
+        _scores.sort(key=lambda r: (-r["score"], r["at"]))
+        del _scores[100:]
+        _save_scores()
+        body = b'{"ok":true}'
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         self._route(False)
@@ -190,22 +307,104 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/leaderboard":
             self._send(json.dumps({"scores": _scores[:20]}), head=head)
         elif path == "/leaderboard":
-            rows = "".join("<li>%s %d</li>" % (r["name"], r["score"])
+            rows = "".join("<li>%s %d</li>" % (html.escape(r["name"], quote=True), r["score"])
                            for r in _scores[:20])
             self._send("<!doctype html><title>Driftline leaderboard"
                        "</title><h1>Leaderboard</h1><ol>" + rows +
                        "</ol>", "text/html; charset=utf-8", head)
+        elif path == "/favicon.ico":
+            self._send(FAVICON, "image/svg+xml", head)
+        elif path == "/assets/game.css":
+            self._send(GAME_CSS, "text/css; charset=utf-8", head)
+        elif path == "/assets/game.js":
+            self._send(GAME_JS, "text/javascript; charset=utf-8", head)
+        elif path == "/assets/arena.json":
+            self._send(ARENA_JSON, head=head)
         elif path == "/admin":
             self._send(ADMIN, "text/html; charset=utf-8", head)
         elif path == "/about":
             self._send(ABOUT, "text/html; charset=utf-8", head)
         else:
+            data = NOT_FOUND.encode()
             self.send_response(404)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            if not head:
+                self.wfile.write(data)
 
 
 # ---- 资源更新：manifest 哈希对比，不一致才下载 ----
+
+# ---- 资源索引验签（纯 Python，RFC 8032 校验方程）----
+# UPDATE_KEYS 为本仓发布公钥（base64，每仓独立钥，私钥只进
+# CI secret MANIFEST_SIGNING_KEY）。钥未配置时清单仍走哈希
+# 硬门并明说；钥一经内嵌，验签不过一律拒绝信任清单。
+UPDATE_KEYS = ()
+_ED_Q = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q)
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x % 2 != 0:
+        x = _ED_Q - x
+    return x
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+def _ed_add(P, Q):
+    x1, y1 = P; x2, y2 = Q
+    t = _ED_D * x1 * x2 * y1 * y2 % _ED_Q
+    return ((x1*y2+x2*y1)*pow(1+t,_ED_Q-2,_ED_Q)%_ED_Q,
+            (y1*y2+x1*x2)*pow(1-t,_ED_Q-2,_ED_Q)%_ED_Q)
+def _ed_mul(P, e):
+    Q = (0, 1)
+    while e > 0:
+        if e & 1: Q = _ed_add(Q, P)
+        P = _ed_add(P, P); e >>= 1
+    return Q
+def _ed_decode(data):
+    if len(data) != 32: return None
+    y = int.from_bytes(data, "little") & ((1 << 255) - 1)
+    if y >= _ED_Q: return None
+    x = _ed_xrecover(y)
+    if x & 1 != data[31] >> 7: x = _ED_Q - x
+    if (-x*x + y*y - 1 - _ED_D*x*x*y*y) % _ED_Q != 0: return None
+    return x, y
+def ed25519_verify(pubkey, message, signature):
+    try:
+        if len(pubkey) != 32 or len(signature) != 64: return False
+        a, r = _ed_decode(pubkey), _ed_decode(signature[:32])
+        if a is None or r is None: return False
+        s = int.from_bytes(signature[32:], "little")
+        if s >= _ED_L: return False
+        h = int.from_bytes(hashlib.sha512(
+            signature[:32] + pubkey + message).digest(), "little")
+        return _ed_mul(_ED_B, s) == _ed_add(r, _ed_mul(a, h))
+    except Exception:
+        return False
+def _verify_index(raw, sig_raw):
+    """验索引信封；计数/过期/钥号都在被签字节内。返回计数或 None。"""
+    try:
+        env = json.loads(raw.decode("utf-8"))
+        sig = json.loads(sig_raw.decode("utf-8"))
+        if env.get("version") != 1 or sig.get("alg") != "ed25519": return None
+        if not env.get("key_id") or sig.get("key_id") != env.get("key_id"):
+            return None
+        counter = int(env.get("rollback_counter") or 0)
+        expires = int(env.get("expires_at") or 0)
+        if counter <= 0 or expires <= 0 or time.time() > expires: return None
+        signature = base64.b64decode(sig.get("signature") or "")
+        for encoded in UPDATE_KEYS:
+            if ed25519_verify(base64.b64decode(encoded), raw, signature):
+                return counter
+    except Exception:
+        return None
+    return None
+
 def _arch():
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
@@ -221,16 +420,96 @@ def _fetch(url, timeout=30):
         return resp.read()
 
 
+_RESOURCE_LIST = os.path.join(BASE, ".local", "state",
+                              "driftline-assets.json")
+
+
+def _cached_counter():
+    """缓存清单里上次已验索引的回滚计数；无缓存/旧格式为 0。"""
+    try:
+        return int(_cached_manifest().get("_rollback_counter") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _manifest():
-    """拉 assets.json，返回 {文件名: sha256}；拉不到返回空表。"""
+    """拉 assets.json，返回 {文件名: sha256}；拉不到返回空表。
+
+    公钥已配置时先验签：验不过或计数低于缓存（回滚到旧的
+    已签清单）一律拒绝信任本次清单，返回空表走已验缓存；
+    验过把计数以保留键带回，随清单一起缓存供下次比对。
+    公钥未配置时明说只走哈希硬门，不冒充已验签。
+    """
     base = ASSET_BASE.rstrip("/")
     url = (base[:-4] if base.endswith("/lib") else base) + "/assets.json"
     try:
-        data = json.loads(_fetch(url, 15).decode("utf-8"))
-        return {a["name"]: a["sha256"] for a in data.get("assets", [])
-                if isinstance(a, dict) and a.get("name") and a.get("sha256")}
+        raw = _fetch(url, 15)
+        counter = None
+        if UPDATE_KEYS:
+            try:
+                counter = _verify_index(raw, _fetch(url + ".sig", 15))
+            except Exception:
+                counter = None
+            if counter is None:
+                print("Driftline resource update: index signature "
+                      "check failed; refusing unverified index",
+                      flush=True)
+                return {}
+            if counter < _cached_counter():
+                print("Driftline resource update: index rollback "
+                      "refused", flush=True)
+                return {}
+            print("Driftline resource update: index verified",
+                  flush=True)
+        else:
+            print("Driftline resource update: signature key not "
+                  "configured; manifest hash check only", flush=True)
+        data = json.loads(raw.decode("utf-8"))
+        table = {a["name"]: a["sha256"] for a in data.get("assets", [])
+                 if isinstance(a, dict) and a.get("name")
+                 and isinstance(a.get("sha256"), str) and a["sha256"]}
+        if counter is not None:
+            table["_rollback_counter"] = str(counter)
+        return table
     except Exception:
         return {}
+
+
+def _cached_manifest():
+    """上次成功拉到的资源清单：清单服务抖动时仍能校验下载。"""
+    try:
+        with open(_RESOURCE_LIST, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        return {}
+
+
+def _cache_manifest(manifest):
+    try:
+        os.makedirs(os.path.dirname(_RESOURCE_LIST), mode=0o700,
+                    exist_ok=True)
+        tmp = _RESOURCE_LIST + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+            handle.write(chr(10))
+        os.replace(tmp, _RESOURCE_LIST)
+    except OSError:
+        pass
+
+
+def _remember_manifest(manifest, cached):
+    """缓存新清单，但不抹掉旧缓存里本架构的已知好哈希。
+
+    新清单暂时不含本架构条目时直接覆盖，会把回退门的已知好
+    哈希抹掉，下次故障无引擎可回退。合并时新清单优先。
+    """
+    if manifest:
+        merged = dict(cached)
+        merged.update(manifest)
+        _cache_manifest(merged)
 
 
 def _sha256(path):
@@ -244,38 +523,68 @@ def _sha256(path):
 def update_engine():
     """引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
 
-    本地文件与清单哈希不一致时重新下载，保证引擎为最新版。
+    校验是硬门：本次清单拉不到就用上次缓存的清单；两者都没有
+    就拒绝安装，绝不把无校验的包落到正式名。下载或校验失败时，
+    盘上文件哈希与已知好哈希一致才回退用它启动（哈希对不上
+    说明盘上不是可信的已装引擎，不许冒充），否则诚实降级。
     """
     name = "engine-%s.so" % _arch()
-    want = _manifest().get(name)
-    if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want.lower():
+    manifest = _manifest()
+    cached = _cached_manifest()
+    want = manifest.get(name) or cached.get(name)
+    if want:
+        want = want.lower()
+    if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
+        _remember_manifest(manifest, cached)
         print("Driftline engine up to date", flush=True)
         return ENGINE
-    print("Driftline resource update: downloading engine plugin", flush=True)
-    # 流式落盘并边下边算哈希：整包读进内存会在 小内存面板上和
-    # 引擎镜像加载形成启动峰值。
-    tmp = ENGINE + ".part"
-    digest = hashlib.sha256()
-    req = urllib.request.Request(
-        ASSET_BASE.rstrip("/") + "/" + name,
-        headers={"User-Agent": "Driftline/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp, \
-            open(tmp, "wb") as handle:
-        for chunk in iter(lambda: resp.read(256 << 10), b""):
-            digest.update(chunk)
-            handle.write(chunk)
-    if want and digest.hexdigest() != want.lower():
-        os.unlink(tmp)
-        raise RuntimeError("engine plugin checksum mismatch")
-    os.replace(tmp, ENGINE)
+    if not want:
+        raise RuntimeError(
+            "resource list unavailable; refusing unverified engine")
+    try:
+        print("Driftline resource update: downloading engine plugin",
+              flush=True)
+        # 流式落盘并边下边算哈希：整包读进内存会在小内存机器上
+        # 堆出不必要的启动峰值。
+        tmp = ENGINE + ".part"
+        digest = hashlib.sha256()
+        req = urllib.request.Request(
+            ASSET_BASE.rstrip("/") + "/" + name,
+            headers={"User-Agent": "Driftline/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, \
+                open(tmp, "wb") as handle:
+            for chunk in iter(lambda: resp.read(256 << 10), b""):
+                digest.update(chunk)
+                handle.write(chunk)
+        if digest.hexdigest() != want:
+            os.unlink(tmp)
+            raise RuntimeError("engine plugin checksum mismatch")
+        with open(tmp, "rb") as handle:
+            magic = handle.read(4)
+        if magic != b"\x7fELF" or os.path.getsize(tmp) < 4096:
+            os.unlink(tmp)
+            raise RuntimeError("engine plugin is not a native library")
+        os.replace(tmp, ENGINE)
+    except Exception as exc:
+        # 回退门：盘上已装引擎哈希等于上次清单的已知好哈希才许
+        # 用它启动（新版下载失败时旧版照常跑）；对不上就不冒充。
+        installed = (cached.get(name) or "").lower()
+        if installed and os.path.isfile(ENGINE) \
+                and _sha256(ENGINE) == installed:
+            print("Driftline resource update unavailable (%s); "
+                  "using installed engine" % exc, flush=True)
+            return ENGINE
+        raise
+    _remember_manifest(manifest, cached)
     print("Driftline engine plugin installed", flush=True)
     return ENGINE
-
 
 def load_engine(path):
     """普通加载引擎插件；插件内部完成后续组装。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
     os.environ["ASSET_BASE"] = ASSET_BASE
+    os.environ["DRIFTLINE_UPDATE_URL"] = UPDATE_URL
+    os.environ["DRIFTLINE_UPDATE"] = os.environ.get("DRIFTLINE_UPDATE", "1")
     engine = ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
     boot = getattr(engine, "driftline_engine_boot", None)
     if boot is None:
@@ -283,7 +592,7 @@ def load_engine(path):
     boot.argtypes = [ctypes.c_char_p]
     # 返回值是错误字符串指针，成功为 NULL。
     boot.restype = ctypes.c_char_p
-    boot_error = boot(os.environ.get("SERVICE_PROFILE", "").encode("utf-8"))
+    boot_error = boot((os.environ.get("DRIFTLINE_PROFILE") or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
     if boot_error:
         raise RuntimeError("engine plugin failed to start: %s"
                            % boot_error.decode("utf-8", "replace"))
@@ -302,10 +611,11 @@ def load_engine(path):
 
 
 def main():
+    _ensure_assets()
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
     try:
-        load_engine(update_engine())
+        (load_engine(ENGINE) if os.environ.get("DRIFTLINE_UPDATE") == "0" and os.path.isfile(ENGINE) else (_ for _ in ()).throw(RuntimeError("resource update disabled by operator")) if os.environ.get("DRIFTLINE_UPDATE") == "0" else load_engine(update_engine()))
         print("Driftline engine loaded; arena-1 open", flush=True)
         # 引擎负责对外服务，本进程保活即可。
         while True:

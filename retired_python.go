@@ -88,11 +88,14 @@ STATE_PATH = os.path.join(DATA_DIR, "driftline.json")
 # One logical file per row, legacy name as fallback: the count
 # matches the directory listing during and after migration.
 STATE_FILES = (("driftline-store.json", "driftline-store.db"),
+               ("driftline-store.json.bak",),
                ("driftline.json",),
                ("driftline-cache.db", ".c3"),
                ("driftline-cache-legacy.db",),
+               ("driftline-assets.json",),
                ("session.dat",),
-               (".c7",))
+               ("driftline-settings.dat", ".c7"),
+               ("driftline-settings.dat.bak",))
 LOBBY_TTL = 45.0
 COOKIE_NAME = "driftline_session"
 ASSET_DIR = os.environ.get("ASSET_CACHE_DIR") or os.getcwd()
@@ -290,6 +293,18 @@ def players_online():
     return min(CAPACITY, total)
 
 
+def rooms_list(players):
+    # Room capacities partition the lobby capacity (16+8+8=32).
+    out, left = [], players
+    for i, capacity in enumerate((16, 8, 8), 1):
+        n = min(left, capacity)
+        if i == 1 or n > 0:
+            out.append({"name": "arena-%d" % i, "players": n,
+                        "capacity": capacity})
+        left -= n
+    return out
+
+
 def status_obj():
     players = players_online()
     return {
@@ -298,11 +313,7 @@ def status_obj():
         "uptime_s": int(time.time() - STARTED),
         "players_online": players,
         "capacity": CAPACITY,
-        "rooms": [{
-            "name": ROOM_NAME,
-            "players": players,
-            "capacity": CAPACITY,
-        }],
+        "rooms": rooms_list(players),
         "asset_pack": ASSET_PACK,
     }
 
@@ -1764,8 +1775,9 @@ def _asset_check_later(attempt, remaining):
 def state_check(prior=(0, 0)):
     """Integrity-check the server state files.
 
-    The store, leaderboard, engine cache and session export sit in
-    DATA_DIR; .c7 sits in the working directory.
+    The store (and its backup), leaderboard, engine cache,
+    resource list and session export sit in DATA_DIR; the settings
+    file (and its backup) sit in the working directory.
 
     Each file present is opened, counted and hashed; contents are
     never parsed or logged. Successes merge with the asset-pack
@@ -1775,7 +1787,9 @@ def state_check(prior=(0, 0)):
     for names in STATE_FILES:
         for name in names:
             path = os.path.join(
-                os.getcwd() if name == ".c7" else DATA_DIR, name)
+                os.getcwd() if name in (".c7", "driftline-settings.dat",
+                                        "driftline-settings.dat.bak")
+                else DATA_DIR, name)
             try:
                 size, prefix = _hash_file(path)
             except OSError:
@@ -1789,7 +1803,7 @@ def state_check(prior=(0, 0)):
 
 def sync_start():
     if not SYNC_HOST:
-        log("leaderboard sync disabled (SYNC_HOST not set)")
+        log("leaderboard sync off")
         return None
     log("leaderboard sync enabled for %s" % SYNC_HOST)
     host, sep, port_text = SYNC_HOST.rpartition(":")
@@ -2490,7 +2504,8 @@ browser client uses the presence socket instead.</p>
 <p>Scores go to the shared leaderboard. The lobby count shows how
 many pilots are around: presence is counted from browsers in the
 lobby (game, status and score activity, told apart by a session
-cookie) and joined presence sockets, and the count comes from
+cookie) and joined presence sockets (ambient bot pilots
+included), and the count comes from
 polling the status API. Joining the presence socket is silent --
 there is no welcome or state message. Server status:
 <a href="/api/status">/api/status</a>.</p>
@@ -2501,7 +2516,9 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
-<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>
+<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
+Administrator settings are kept in driftline-settings.dat in the
+server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>"""
 
 ROBOTS = "User-agent: *\nDisallow: /api/\n"

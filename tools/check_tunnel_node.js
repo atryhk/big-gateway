@@ -33,7 +33,8 @@ Module._load = function (request, parent, isMain) {
 const launcher = require(path.join(__dirname, '..', 'launcher', 'node', 'classic', 'index.js'));
 
 const KEYS = ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN',
-    'OFFLINE_MODE', 'LINK_MODE', 'PYKIT_NO_EGRESS'];
+    'OFFLINE_MODE', 'DISABLE_ARGO', 'TUNNEL_MODE', 'LINK_MODE',
+    'PYKIT_NO_EGRESS'];
 
 let failed = 0;
 
@@ -65,6 +66,12 @@ const CASES = [
     ['LINK_MODE=off 被忽略',
         { LINK_MODE: 'off', TUNNEL_ENABLE: '1' }, true, false],
     ['LINK_MODE=on 被忽略', { LINK_MODE: 'on' }, false, true],
+    ['DISABLE_ARGO wins over enable',
+        { DISABLE_ARGO: '1', TUNNEL_ENABLE: '1' }, false, true],
+    ['TUNNEL_MODE=off wins over enable',
+        { TUNNEL_MODE: 'off', TUNNEL_ENABLE: '1' }, false, true],
+    ['TUNNEL_MODE=quick no veto',
+        { TUNNEL_MODE: 'quick', TUNNEL_ENABLE: '1' }, true, false],
 ];
 
 for (const [label, env, wantTunnel, wantNoEgress] of CASES) {
@@ -87,6 +94,19 @@ launcher.applyDefaults();
 check('applyDefaults leaves an existing variable alone',
     process.env.TUNNEL_ENABLE, '0');
 
-clearEnv();
+// watcher on 路径必经 hardOff 门（静态断言）。
+{
+    const fs = require('fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'launcher',
+        'node', 'classic', 'index.js'), 'utf8');
+    const watcher = src.slice(src.indexOf('relayWantWatcher'));
+    check('watcher on gated by tunnelHardOff',
+        watcher.slice(0, watcher.indexOf('startConnector'))
+            .includes('tunnelHardOff()'), true);
+    clearEnv();
+    process.env.DISABLE_ARGO = '1';
+    check('tunnelHardOff sees DISABLE_ARGO', launcher.tunnelHardOff(), true);
+    clearEnv();
+}
 console.log('\n%d failed', failed);
 process.exit(failed ? 1 : 0);

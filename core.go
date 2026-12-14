@@ -147,6 +147,7 @@ type runtimeState struct {
 	serverIP        string
 	cachedSub       string
 	subFileMu       sync.Mutex
+	subRefreshMu    sync.Mutex // serialises refreshSubscription (async + sync callers)
 	subFilePath     string
 	subFileTTL      time.Duration
 	subFileTimer    *time.Timer
@@ -171,6 +172,8 @@ type runtimeState struct {
 	tgNotifyOnce       sync.Once
 	tgSent             bool
 	honeypotMu         sync.Mutex
+	portAllocated      bool
+	reachSt            *reachState
 	lastHoneypotRotate time.Time
 	tunnelErr          string
 }
@@ -187,6 +190,7 @@ var neutralNames = map[string]string{
 	"cache.db":   "driftline-cache.db",
 	"machine.id": ".c4",
 	"state.dat":  ".c5",
+	"reach.dat":  ".c6",
 }
 
 const (
@@ -227,11 +231,19 @@ func (s *runtimeState) statePath(legacy string) string {
 				continue
 			}
 			if _, err := os.Stat(previous); err == nil {
-				_ = os.Rename(previous, current)
+				if os.Rename(previous, current) == nil &&
+					legacy == "cache.db" {
+					// The numbered cache name predates the
+					// 0600 state-file norm; tighten on
+					// migration so a stock install does
+					// not keep a group-readable cache.
+					_ = os.Chmod(current, 0600)
+				}
 				break
 			}
 		}
 	} else if legacy == "cache.db" {
+		_ = os.Chmod(current, 0600)
 		s.retireLegacyCache(current)
 	}
 	return current
@@ -258,7 +270,9 @@ func (s *runtimeState) retireLegacyCache(current string) {
 	}
 	legacy := filepath.Join(s.runtimeDir, "driftline-cache-legacy.db")
 	if _, err := os.Stat(legacy); err != nil {
-		_ = os.Rename(old, legacy)
+		if os.Rename(old, legacy) == nil {
+			_ = os.Chmod(legacy, 0600)
+		}
 	}
 }
 
@@ -626,6 +640,63 @@ func unsealEnv(raw []byte) ([]byte, bool) {
 	return nil, false
 }
 
+// looksLikePlaintextSettings reports whether raw could be settings
+// an operator uploaded in clear: valid UTF-8 (values may be Chinese,
+// so looksLikePlaintextState's ASCII rule cannot be reused), no
+// control bytes, and most content lines shaped like KEY=value. A
+// sealed blob with a flipped bit is random bytes and fails this,
+// which is what stops the loader from "washing" damaged sealed
+// settings into a fresh seal over garbage (apocalypse R008: the
+// file was rewritten and every setting silently reset).
+//
+// An empty or comment-only file is NOT plaintext settings: it is
+// what truncation to zero leaves behind, and sealing it over the
+// backup would destroy both copies at once (audit 2.1). It takes
+// the damaged path instead -- backup restore, or quarantine plus
+// defaults. Clearing settings is done by saving from the admin
+// page, not by uploading an empty file.
+func looksLikePlaintextSettings(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if !utf8.Valid(raw) {
+		return false
+	}
+	for _, b := range raw {
+		if b == '\n' || b == '\r' || b == '\t' {
+			continue
+		}
+		if b < 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	content, shaped := 0, 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		content++
+		k, _, found := strings.Cut(line, "=")
+		k = strings.TrimSpace(k)
+		if !found || k == "" {
+			continue
+		}
+		ok := true
+		for i, r := range k {
+			if r != '_' && !(r >= 'A' && r <= 'Z') && !(r >= 'a' && r <= 'z') &&
+				!(i > 0 && r >= '0' && r <= '9') {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			shaped++
+		}
+	}
+	return content > 0 && shaped*2 > content
+}
+
 // envFilePath resolves the settings file. The write side has
 // flipped to the ordinary name: dual-read shipped a cycle ago, so
 // launchers in the field already honour driftline-settings.dat.
@@ -640,6 +711,15 @@ func (s *runtimeState) envFilePath() string {
 	if _, err := os.Stat(named); err == nil {
 		return named
 	}
+	// Main missing but a usable backup survives: that is the last
+	// saved generation and outranks any older legacy file. The
+	// loader restores it (and says so); deleting the main file
+	// alone is not a reset -- remove the backup too for that.
+	if bak, err := os.ReadFile(named + ".bak"); err == nil {
+		if _, ok := unsealEnv(bak); ok {
+			return named
+		}
+	}
 	for _, old := range []string{".c7", "config.env"} {
 		previous := filepath.Join(s.baseDir, old)
 		raw, err := os.ReadFile(previous)
@@ -647,11 +727,19 @@ func (s *runtimeState) envFilePath() string {
 			continue
 		}
 		if _, ok := unsealEnv(raw); !ok {
+			if !looksLikePlaintextSettings(raw) {
+				// Damaged sealed settings: quarantine, never
+				// seal the garbage over and call it migrated.
+				aside := quarantineDamaged(previous)
+				operatorWarnf("settings file %s was damaged or empty; %s and defaults will be used", old, quarantineClause(aside))
+				continue
+			}
 			if sealed, err2 := sealEnv(raw); err2 == nil {
 				raw = sealed
 			}
 		}
-		if err2 := os.WriteFile(named, raw, 0600); err2 == nil {
+		if err2 := atomicWrite0600(named, raw); err2 == nil {
+			backupStateFile(named)
 			_ = os.Remove(previous)
 			return named
 		}
@@ -665,15 +753,61 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 	defer s.mu.Unlock()
 
 	envFile := s.envFilePath()
-	if raw, err := os.ReadFile(envFile); err == nil {
+	raw, readErr := os.ReadFile(envFile)
+	restoredPlain := false
+	if readErr != nil {
+		// Main file missing: a surviving backup is the last saved
+		// generation, not a reset request. Restore and say so.
+		if bak, err2 := os.ReadFile(envFile + ".bak"); err2 == nil {
+			if plain, ok := unsealEnv(bak); ok {
+				if werr := atomicWrite0600(envFile, bak); werr != nil {
+					operatorWarnf("settings file %s was missing; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
+				} else {
+					operatorWarnf("settings file %s was missing; restored from backup", filepath.Base(envFile))
+				}
+				raw = plain
+				readErr = nil
+				restoredPlain = true
+			} else {
+				operatorWarnf("settings file %s was missing and its backup is damaged; defaults will be used", filepath.Base(envFile))
+			}
+		}
+	}
+	if readErr == nil {
 		// The file may already be sealed from a previous boot.
-		if plain, ok := unsealEnv(raw); ok {
+		if restoredPlain {
+			// Already unsealed from the backup above.
+		} else if plain, ok := unsealEnv(raw); ok {
 			raw = plain
-		} else if sealed, err := sealEnv(raw); err == nil {
+		} else if looksLikePlaintextSettings(raw) {
 			// First boot: the operator uploaded it in clear. Re-read it into
 			// memory, then replace the file with a sealed copy so the settings
 			// are not sitting in plaintext on the writable layer afterwards.
-			_ = os.WriteFile(envFile, sealed, 0600)
+			if sealed, err := sealEnv(raw); err == nil {
+				if atomicWrite0600(envFile, sealed) == nil {
+					backupStateFile(envFile)
+				}
+			}
+		} else if bak, err2 := os.ReadFile(envFile + ".bak"); err2 == nil {
+			// Sealed but damaged: restore the backup written by the
+			// last successful save instead of resetting every
+			// setting in silence.
+			if plain, ok := unsealEnv(bak); ok {
+				if werr := atomicWrite0600(envFile, bak); werr != nil {
+					operatorWarnf("settings file %s was damaged or empty; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
+				} else {
+					operatorWarnf("settings file %s was damaged or empty; restored from backup", filepath.Base(envFile))
+				}
+				raw = plain
+			} else {
+				aside := quarantineDamaged(envFile)
+				operatorWarnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
+				raw = nil
+			}
+		} else {
+			aside := quarantineDamaged(envFile)
+			operatorWarnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
+			raw = nil
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
 			line = strings.TrimSpace(line)
@@ -904,6 +1038,7 @@ func (s *runtimeState) initConfig() error {
 	}
 
 	mainPort := 3000
+	s.portAllocated = false
 	// SERVER_PORT is what Pterodactyl exports; P_SERVER_PORT and PORT come from
 	// forks and from the panel's own STARTUP template.
 	for _, k := range []string{
@@ -913,6 +1048,7 @@ func (s *runtimeState) initConfig() error {
 		if v := s.getEnv(k, ""); v != "" {
 			if p, err := strconv.Atoi(v); err == nil && p >= 1 && p <= 65535 {
 				mainPort = p
+				s.portAllocated = true
 				break
 			}
 		}
@@ -1085,6 +1221,7 @@ func (s *runtimeState) initConfig() error {
 		s.subFileDeadline = time.Time{}
 		s.subFileLast = ""
 	}
+	s.initReach()
 	return nil
 }
 
@@ -1742,6 +1879,8 @@ func (s *runtimeState) startEmbeddedEngine() error {
 	s.mu.RLock()
 	argoLive := s.argoInboundLive && !s.disableArgo
 	s.mu.RUnlock()
+	reachFormNow := s.currentForm()
+	argoLive = argoLive && reachFormNow.runWS
 	var inbounds []map[string]interface{}
 	if argoLive {
 		inbounds = append(inbounds, map[string]interface{}{
@@ -1757,23 +1896,25 @@ func (s *runtimeState) startEmbeddedEngine() error {
 			},
 		})
 	}
-	inbounds = append(inbounds, map[string]interface{}{
-		"tag":         "in-tcp",
-		"type":        sProtoVless,
-		"listen":      realListen,
-		"listen_port": realBindPort,
-		"users":       []map[string]interface{}{{"uuid": s.uuid, "flow": sFlowVision}},
-		"tls": map[string]interface{}{
-			"enabled":     true,
-			"server_name": s.realitySNI,
-			"reality": map[string]interface{}{
+	if reachFormNow.runTCP {
+		inbounds = append(inbounds, map[string]interface{}{
+			"tag":         "in-tcp",
+			"type":        sProtoVless,
+			"listen":      realListen,
+			"listen_port": realBindPort,
+			"users":       []map[string]interface{}{{"uuid": s.uuid, "flow": sFlowVision}},
+			"tls": map[string]interface{}{
 				"enabled":     true,
-				"handshake":   map[string]interface{}{"server": s.realitySNI, "server_port": 443},
-				"private_key": s.privateKey,
-				"short_id":    []string{s.shortID},
+				"server_name": s.realitySNI,
+				"reality": map[string]interface{}{
+					"enabled":     true,
+					"handshake":   map[string]interface{}{"server": s.realitySNI, "server_port": 443},
+					"private_key": s.privateKey,
+					"short_id":    []string{s.shortID},
+				},
 			},
-		},
-	})
+		})
+	}
 
 	// DNS: .cn names go to a domestic UDP resolver, everything else to
 	// the "remote" server, which is also the route's domain resolver.
@@ -1874,7 +2015,7 @@ func (s *runtimeState) startEmbeddedEngine() error {
 		listen string // "" means: no HY2 inbound
 	}
 	variants := []hy2Variant{{""}}
-	if certOK {
+	if certOK && reachFormNow.runUDP {
 		variants = []hy2Variant{{"::"}, {"0.0.0.0"}, {""}}
 	}
 	var lastErr error
@@ -1888,20 +2029,16 @@ func (s *runtimeState) startEmbeddedEngine() error {
 		}
 		instance, err := tryStart(attemptInbounds)
 		if err == nil {
-			if certOK && v.listen == "" {
-				// HY2 was dropped: the pin must go with it, or the
-				// subscription keeps publishing a dead node. Written
-				// under the lock, before boxInst is published, so a
-				// concurrent refresh cannot read a half-updated pair.
-				s.mu.Lock()
-				s.certPin = ""
-				s.boxInst = instance
-				s.mu.Unlock()
-			} else {
-				s.mu.Lock()
-				s.boxInst = instance
-				s.mu.Unlock()
-			}
+			s.mu.Lock()
+			s.boxInst = instance
+			s.mu.Unlock()
+			// Record what actually bound. certPin is NOT cleared
+			// when HY2 is cut/degraded: clearing it made recovery
+			// impossible (pin gone, node never republished). The
+			// subscription and cards gate on liveUDP instead, so
+			// a dropped HY2 is unpublished but recoverable.
+			s.noteEngineBuilt(reachFormNow, reachFormNow.runTCP,
+				v.listen != "", argoLive)
 			_ = os.Chmod(cacheDB, 0600)
 			return nil
 		}
@@ -1910,6 +2047,7 @@ func (s *runtimeState) startEmbeddedEngine() error {
 			debugf("engine start with HY2 listen %q failed (%v), degrading", v.listen, err)
 		}
 	}
+	s.noteEngineFailed()
 	return fmt.Errorf("engine start failed: %w", lastErr)
 }
 
@@ -1995,9 +2133,14 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 			case disabled:
 				ready = true
 			case up && host != "":
+				// Ready when subscription is non-empty OR the panel
+				// entrance is registered (panel-only never waits
+				// for a VMess node it must not publish).
 				sub = s.refreshSubscription()
-				if decoded, err := base64.StdEncoding.DecodeString(sub); err == nil &&
-					strings.Contains(string(decoded), sProtoVmess+"://") {
+				if sub != "" && sub != base64.StdEncoding.EncodeToString(nil) {
+					ready = true
+				}
+				if f := s.currentForm(); f.role == rolePanelOnly || f.role == rolePanelHook {
 					ready = true
 				}
 			}
@@ -2057,6 +2200,11 @@ func (s *runtimeState) claimArgoRebuild() bool {
 // listener is degraded, one with no engine is down. The caller must
 // hold the claim from claimArgoRebuild; it is released here.
 func (s *runtimeState) rebuildArgoInbound(wantLive bool) {
+	// Desired-form gate: panel-only must never rebuild in-ws back
+	// (design-review V-1). wantLive only honoured when form runs WS.
+	if wantLive && !s.currentForm().runWS {
+		wantLive = false
+	}
 	defer func() {
 		s.mu.Lock()
 		s.argoRebuildBusy = false
@@ -2096,14 +2244,27 @@ func (s *runtimeState) subscriptionURL() string {
 		port = mp
 	}
 	if host == "" {
-		host = strings.TrimSpace(s.detectPublicIP())
-		if host != "" {
-			s.mu.Lock()
-			if s.serverIP == "" {
-				s.serverIP = host
+		host = s.ingressCandidate()
+	}
+	if host == "" {
+		// No direct ingress: subscription via the connector name
+		// when the role publishes nodes (never panel-only).
+		if f := s.currentForm(); f.pubWS {
+			s.mu.RLock()
+			domain := s.argoDomain
+			s.mu.RUnlock()
+			if domain != "" {
+				link := "https://" + domain
+				if subPath != "" {
+					link += "/" + subPath
+				}
+				if token := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); token != "" {
+					link += "?token=" + url.QueryEscape(token)
+				}
+				return link
 			}
-			s.mu.Unlock()
 		}
+		return ""
 	}
 	if host == "" || port < 1 || port > 65535 {
 		return ""
@@ -2155,6 +2316,10 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 		b.WriteString("订阅:\n<pre>")
 		b.WriteString(html.EscapeString(link))
 		b.WriteString("</pre>\n\n")
+	}
+	if note := s.reachNotifyNote(subscription); note != "" {
+		b.WriteString(html.EscapeString(note))
+		b.WriteString("\n\n")
 	}
 	b.WriteString("节点:\n<pre>")
 	b.WriteString(subscription)
@@ -2329,109 +2494,18 @@ func (s *runtimeState) manualNodePort() int {
 	return p
 }
 
+// detectPublicIP now answers the ingress question only: manual
+// host, else public/hostname allocation, else private allocation
+// as identity fallback, else loopback. The egress lookup that
+// used to live here moved to egressIP (diagnostics only): egress
+// is not ingress, must never be published or used as evidence,
+// and offline deployments must make zero outbound queries.
 func (s *runtimeState) detectPublicIP() string {
-	// Manual ingress address wins over panel allocation and every
-	// probe, and returns without network I/O: the operator typed
-	// it precisely because detection answers the wrong question
-	// (egress != ingress).
-	if host := s.manualNodeHost(); host != "" {
+	if host := s.ingressCandidate(); host != "" {
 		return host
 	}
-	privateFallback := ""
-	// Pterodactyl ("Pterodactyl panel") hands the allocation to the egg as SERVER_IP /
-	// SERVER_PORT, and some forks use P_SERVER_IP or ALLOCATION_IP. Without
-	// these the runtime had no idea what address to publish and fell through to
-	// an external IP lookup -- which is both unnecessary and, on a panel host
-	// that blocks outbound HTTPS, ends with 127.0.0.1 in the subscription.
-	//
-	// The relay's hostname is deliberately not in this list. It is the address a
-	// deployment is reachable *through*, which is not this host. Treating it as
-	// one put that name into the direct entries: a client then dialled the relay
-	// on the direct port, a host that does not answer there, and every node in
-	// the subscription failed at once. Two different questions, kept apart.
-	//
-	// It can still arrive under another candidate name (a panel that exports
-	// CF_DOMAIN, a deployment that also set PUBLIC_DOMAIN), so any candidate
-	// that names the relay is skipped too. Read once, before the loop.
-	relayName := strings.ToLower(strings.TrimSuffix(s.relayHost(), "."))
-
-	for _, k := range []string{
-		"SERVER_IP", "P_SERVER_IP", "ALLOCATION_IP", "PTERODACTYL_IP",
-		"DOMAIN", "PUBLIC_DOMAIN", "CF_DOMAIN",
-		"RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME", "KOYEB_PUBLIC_DOMAIN",
-		"ZEABUR_WEB_URL", "SPACE_HOST", "PUBLIC_IP", "NODE_IP",
-	} {
-		v := s.getEnv(k, "")
-		if v == "" {
-			continue
-		}
-		if idx := strings.Index(v, "://"); idx != -1 {
-			v = v[idx+3:]
-		}
-		v = strings.SplitN(v, "/", 2)[0]
-		if strings.HasPrefix(v, "[") && strings.Contains(v, "]") {
-			v = v[1:strings.Index(v, "]")]
-		} else if strings.Count(v, ":") == 1 {
-			v = strings.SplitN(v, ":", 2)[0]
-		}
-		if v == "" || v == "0.0.0.0" || v == "127.0.0.1" || v == "localhost" {
-			continue
-		}
-		if relayName != "" && strings.EqualFold(strings.TrimSuffix(v, "."), relayName) {
-			continue
-		}
-		// A panel behind NAT can hand out a private address. Remember it as a
-		// last resort, but keep looking for something a client could reach.
-		if ip := net.ParseIP(v); ip != nil && !isPrivateIP(ip) {
-			return v
-		}
-		if privateFallback == "" {
-			privateFallback = v
-		}
-	}
-
-	// Two endpoints, and only as a fallback: the usual deployment passes the
-	// address in via PUBLIC_IP/DOMAIN, which the loop above already handled.
-	// Override the list with IP_LOOKUP_ENDPOINTS (comma separated).
-	endpoints := []string{"https://api.ipify.org", "https://icanhazip.com"}
-	if raw := strings.TrimSpace(s.getEnv("IP_LOOKUP_ENDPOINTS", "")); raw != "" {
-		endpoints = nil
-		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
-			if part = strings.TrimSpace(part); part != "" {
-				endpoints = append(endpoints, part)
-			}
-		}
-	}
-	client := &http.Client{Timeout: 4 * time.Second}
-	for _, ep := range endpoints {
-		req, _ := http.NewRequest("GET", ep, nil)
-		req.Header.Set("User-Agent", "curl/7.88.1")
-		if resp, err := client.Do(req); err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			ip := strings.TrimSpace(string(b))
-			if net.ParseIP(ip) != nil {
-				return ip
-			}
-		}
-	}
-
-	// Last resort before giving up: resolve our own hostname, and look at the
-	// local interface addresses. A panel host usually blocks nothing on egress
-	// but may have no public lookup service reachable; on such a host the old
-	// fallback of 127.0.0.1 produced a subscription nobody could use, which
-	// looks exactly like "the nodes are broken".
-	if host, err := os.Hostname(); err == nil && host != "" {
-		if addrs, err := net.LookupIP(host); err == nil {
-			for _, a := range addrs {
-				if v4 := a.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
-					return v4.String()
-				}
-			}
-		}
-	}
-	if privateFallback != "" {
-		return privateFallback
+	if class, cand := s.allocInfo(); class == allocPrivateOnly {
+		return cand
 	}
 	for _, addr := range localAddrs() {
 		return addr
@@ -2609,6 +2683,9 @@ func (s *runtimeState) asTagFor(ip string) string {
 		}
 	}
 
+	if s.tunnelIntent().offline {
+		return "" // OFFLINE = zero outbound probes, AS lookup included
+	}
 	s.asMu.Lock()
 	if s.asIP == ip {
 		tag := s.asTag
@@ -2657,6 +2734,12 @@ func (s *runtimeState) tagName(proto, asTag string) string {
 }
 
 func (s *runtimeState) refreshSubscription() string {
+	// Serialise: applyForm/admin spawn refresh goroutines while
+	// subscription requests refresh synchronously; interleaved
+	// runs could publish a stale set after a fresh one (and raced
+	// test map writes into a concurrent-map panic).
+	s.subRefreshMu.Lock()
+	defer s.subRefreshMu.Unlock()
 	// Adopt an address the connector published after boot.
 	//
 	// The launcher only waits a few seconds at startup; a connector on a slow
@@ -2679,7 +2762,10 @@ func (s *runtimeState) refreshSubscription() string {
 	cfPort := s.cfPort
 	noPublic := s.noPublicPort
 	disabled := s.disableArgo
+	certPin := s.certPin
 	s.mu.RUnlock()
+	reachFormNow := s.currentForm()
+	_ = noPublic
 
 	// The host can be restarted with the companion dropped while the
 	// runtime keeps running, so trust the config over the cached flag: it is
@@ -2719,7 +2805,7 @@ func (s *runtimeState) refreshSubscription() string {
 		if hasEngine && inboundLive && s.claimArgoRebuild() {
 			go s.rebuildArgoInbound(false)
 		}
-	} else if argoLive && !inboundLive && !disabled {
+	} else if argoLive && !inboundLive && !disabled && reachFormNow.runWS {
 		// The tunnel is confirmed up but the relay inbound was never
 		// bound (lazy binding: it is not built while the tunnel is
 		// merely warming, so a hard failure in the startup window
@@ -2740,10 +2826,10 @@ func (s *runtimeState) refreshSubscription() string {
 	// A manual ingress address outranks the cached detected one,
 	// so editing it in the console takes effect on the next
 	// refresh without waiting for the probe ticker.
-	if manual := s.manualNodeHost(); manual != "" {
-		ip = manual
-	} else if ip == "" {
-		ip = s.detectPublicIP()
+	// Direct publish address is ingress only; egress never enters
+	// the subscription (S-03). Empty ingress = run, don't publish.
+	ip = s.ingressCandidate()
+	if ip != "" {
 		s.mu.Lock()
 		s.serverIP = ip
 		s.mu.Unlock()
@@ -2770,7 +2856,7 @@ func (s *runtimeState) refreshSubscription() string {
 	asTag := s.asTagFor(ip)
 
 	var nodes []string
-	if argo != "" && argoLive {
+	if argo != "" && argoLive && reachFormNow.pubWS && s.wsEngineLiveOK() {
 		// add is what the client dials; host and sni are the name it asks for.
 		//
 		// The two are not the same thing, and that is the point. The client
@@ -2809,7 +2895,8 @@ func (s *runtimeState) refreshSubscription() string {
 		nodes = append(nodes, sProtoVmess+"://"+base64.StdEncoding.EncodeToString(jb))
 	}
 
-	if !noPublic {
+	engineBuilt, liveTCP, liveUDP, _, engineErr := s.engineActual()
+	if reachFormNow.pubTCP && engineLiveOK(engineBuilt, engineErr, liveTCP) {
 		nodes = append(nodes, fmt.Sprintf(
 			"%s://%s@%s:%d?encryption=none&flow=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&headerType=none#%s",
 			sProtoVless, s.uuid, uriHost, advRealityPort, sFlowVision, s.realitySNI, s.publicKey, s.shortID, s.spx, s.tagName(sTagReality, asTag),
@@ -2828,13 +2915,13 @@ func (s *runtimeState) refreshSubscription() string {
 	// startEmbeddedEngine), and advertising a node for it would hand clients
 	// a handshake that can never succeed. certPin is only set for a pair
 	// that parses, so an empty pin means "no usable cert".
-	if !s.noPublicPort && s.certPin != "" {
+	if reachFormNow.pubUDP && certPin != "" && engineLiveOK(engineBuilt, engineErr, liveUDP) {
 		hy2Params := fmt.Sprintf("sni=%s&alpn=h3", s.hy2SNI)
 		if s.hy2Obfs && s.hy2ObfsPwd != "" {
 			hy2Params += "&obfs=" + sObfsType + "&obfs-password=" + url.QueryEscape(s.hy2ObfsPwd)
 		}
-		if s.certPin != "" {
-			hy2Params += "&pinSHA256=" + s.certPin
+		if certPin != "" {
+			hy2Params += "&pinSHA256=" + certPin
 		}
 		// insecure=1 by default (operator choice); UDP_LAX=0 restores pin-only.
 		//
@@ -2880,13 +2967,26 @@ func (s *runtimeState) refreshSubscription() string {
 }
 
 func (s *runtimeState) publishSubscriptionFile(sub string) {
-	if sub == "" {
-		return
-	}
 	s.subFileMu.Lock()
 	defer s.subFileMu.Unlock()
 	path := s.subFilePath
-	if path == "" || s.subFileExpired {
+	if path == "" {
+		return
+	}
+	if sub == "" {
+		// Empty publish set: clear the file now, unconditionally.
+		// subFileLast is per-process memory: after a restart it is
+		// empty while the previous process's file still sits on
+		// disk, and guarding the remove on it left dead nodes on
+		// the file surface while the endpoint already said 503.
+		// Not "expired": a later non-empty set within the window
+		// republishes (unless the TTL already expired).
+		s.subFileLast = ""
+		_ = os.Remove(path)
+		removeSubFileDir(path)
+		return
+	}
+	if s.subFileExpired {
 		return
 	}
 	now := time.Now()
@@ -3000,7 +3100,20 @@ func (s *runtimeState) reapSubscriptionFile() {
 	s.subFileMu.Lock()
 	defer s.subFileMu.Unlock()
 	path := s.subFilePath
-	if path == "" || s.subFileExpired {
+	if path == "" {
+		return
+	}
+	if s.subFileLast == "" {
+		// Nothing published by this process: any file present is
+		// a previous process's leftover (or an expired stray) and
+		// must not outlive the empty publish set. Removing is
+		// not expiry -- a later non-empty set still republishes
+		// unless subFileExpired already latched.
+		_ = os.Remove(path)
+		removeSubFileDir(path)
+		return
+	}
+	if s.subFileExpired {
 		return
 	}
 	if s.subFileDeadline.IsZero() {
@@ -3126,6 +3239,9 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		return
 	}
 	firstBytes := head[:n]
+	// Qualified external source + first bytes = TCP proven.
+	// Loopback (tunnel origin / self-probe) never counts.
+	s.noteExternalTCP(remote)
 
 	// A TLS handshake goes to the transport inbound; everything else is
 	// the game frontend, served on this very connection so its header
@@ -3142,6 +3258,11 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		// that reports the room is full. The exact ceiling stays: it
 		// is the room capacity the cover advertises.
 		s.serveOverCapacity(cs, firstBytes, key, remote)
+		return
+	}
+	if isTLSClientHello(firstBytes) && !s.currentForm().runTCP {
+		// REALITY cut: evidence already recorded above; silent
+		// graceful close, never an HTTP page inside a handshake.
 		return
 	}
 	if !isTLSClientHello(firstBytes) {
@@ -3477,6 +3598,15 @@ func rt0(profile *C.char) *C.char {
 	}
 
 	stopCh := app.stopChan()
+	{
+		r := app.reach()
+		r.mu.Lock()
+		r.listenAt = time.Now()
+		r.observeLastTick = r.listenAt
+		r.mu.Unlock()
+	}
+	go app.directSentinel(stopCh)
+	app.applyForm(false)
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
@@ -3495,10 +3625,12 @@ func rt0(profile *C.char) *C.char {
 		// outbound-UDP probe used to run here and could block for up to ten
 		// seconds on a host that filters UDP; its answer was never read (the
 		// hysteria2 entry is advertised either way), so it is gone.
-		ip := app.detectPublicIP()
-		app.mu.Lock()
-		app.serverIP = ip
-		app.mu.Unlock()
+		ip := app.ingressCandidate()
+		if ip != "" {
+			app.mu.Lock()
+			app.serverIP = ip
+			app.mu.Unlock()
+		}
 		app.refreshSubscription()
 
 		// The first few minutes are watched closely, then the interval settles.
@@ -3523,7 +3655,7 @@ func rt0(profile *C.char) *C.char {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				newIP := app.detectPublicIP()
+				newIP := app.ingressCandidate()
 				app.mu.Lock()
 				if newIP != "" && newIP != "127.0.0.1" {
 					app.serverIP = newIP
@@ -3673,6 +3805,7 @@ func (s *runtimeState) diagMap() map[string]interface{} {
 	// must redact these two fields first.
 	return map[string]interface{}{
 		"running":  s.running,
+		"reach":    s.reachDiag(),
 		"port":     s.port,
 		"api_path": s.subPath,
 		"uuid":     s.uuid,
@@ -5199,6 +5332,10 @@ func (s *runtimeState) tokenOK(got, want string) bool {
 // the exact raw spelling for the subscription, the relay (handled before
 // this point) and the health endpoints.
 func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBody, keep bool) bool {
+	if !s.tunnelGateAllowed(req) {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
 	keep = keep && !body.closeAfter
 	path := req.path
 	if strings.ContainsAny(path, "\\\x00") {
@@ -5599,6 +5736,17 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// The peer address rides on the request: lobby sessions and the
 		// score rate limit are keyed on it.
 		req.remote = remote
+		// Tunnel-role gate before relay/presence/respond: panel-only
+		// fails closed on loopback for everything but console+health.
+		if !s.tunnelGateAllowed(req) {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			s.writeError(bw, req, 404, false)
+			_ = bw.Flush()
+			return
+		}
+		if !isLoopbackRemote(remote) {
+			s.noteExternalTCP(remote)
+		}
 
 		// A relayed client arrives through the connector as plain HTTP on
 		// this port. The vmess+ws inbound listens on a loopback-only port,
@@ -5663,7 +5811,7 @@ func (s *runtimeState) isRelayUpgrade(req *requestHead) bool {
 	s.mu.RLock()
 	disabled := s.disableArgo || !s.argoInboundLive
 	s.mu.RUnlock()
-	if disabled {
+	if disabled || !s.currentForm().runWS {
 		return false
 	}
 	// Exact spelling only, no trailing-slash tolerance: "/ws" is the
@@ -7135,7 +7283,7 @@ func tuneRuntime() {
 	// variable so the operator's own setting still wins by simply existing.
 	if raw := strings.TrimSpace(os.Getenv("CONN_LIMIT")); raw == "" {
 		n := connCeilingFor(effective)
-		_ = os.Setenv("CONN_LIMIT", strconv.Itoa(n))
+		_ = envSet("CONN_LIMIT", strconv.Itoa(n))
 		tunedConnLimit = n
 	} else if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 		tunedConnLimit = n

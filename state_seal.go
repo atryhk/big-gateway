@@ -8,10 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -342,19 +344,221 @@ type storeDoc struct {
 	Entries map[string]string `json:"entries"`
 }
 
-func loadStore(dir string) storeDoc {
-	doc := storeDoc{Version: 1, Entries: map[string]string{}}
-	for _, name := range []string{storeFileName, legacyStoreFileName} {
-		raw, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
-		var parsed storeDoc
-		if json.Unmarshal(raw, &parsed) == nil && parsed.Entries != nil {
-			return parsed
+// operatorWarnf is the always-visible operator log line for damaged
+// state. logf is DEBUG_LOG-gated by design, which made a truncated
+// store regenerate the server identity with zero trace (apocalypse
+// R007) and a bit-flipped settings file silently reset (R008). A
+// plain game-server warning on stdout is ordinary operator output,
+// the same channel the launcher already prints on.
+func operatorWarnf(format string, args ...interface{}) {
+	fmt.Printf("Driftline WARNING: "+format+"\n", args...)
+}
+
+// atomicWrite0600 writes body to path via a same-directory temp file,
+// fsync, and rename, so a kill mid-write never leaves a torn file.
+func atomicWrite0600(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".s-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// backupStateFile copies the current (known-good) file to path+".bak"
+// atomically. Best-effort: a failed backup never fails the save, but
+// it is never silent either -- a stale backup quietly stops being
+// the last generation, and the operator log must say so.
+func backupStateFile(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		operatorWarnf("could not read %s to refresh its backup; backup may be stale", filepath.Base(path))
+		return
+	}
+	if err := atomicWrite0600(path+".bak", raw); err != nil {
+		operatorWarnf("could not write backup %s (%v); backup may be stale", filepath.Base(path)+".bak", err)
+	}
+}
+
+// quarantineDamaged moves a damaged state file aside as
+// path+".bad-<unix>", keeping only the newest quarantine so repeated
+// damage cannot pile files up. Older quarantines are deleted only
+// after the new one is safely in place: deleting first and then
+// failing the rename would destroy the old evidence and lose the
+// new bytes too. Returns the new name, or "".
+func quarantineDamaged(path string) string {
+	aside := fmt.Sprintf("%s.bad-%d", path, time.Now().Unix())
+	if err := os.Rename(path, aside); err != nil {
+		return ""
+	}
+	_ = os.Chmod(aside, 0600)
+	if old, err := filepath.Glob(path + ".bad-*"); err == nil {
+		for _, name := range old {
+			if name != aside {
+				_ = os.Remove(name)
+			}
 		}
 	}
-	return doc
+	return aside
+}
+
+// quarantineClause phrases where damaged bytes went, honestly:
+// callers must not log "kept as ." when the rename failed and the
+// next save will overwrite the damaged bytes.
+func quarantineClause(aside string) string {
+	if aside == "" {
+		return "could not be kept aside"
+	}
+	return "kept as " + filepath.Base(aside)
+}
+
+// parseStore validates the document and every entry in it. JSON
+// structure alone is not enough: a bit flip inside a base64 entry
+// leaves valid JSON holding an unopenable identity, and treating
+// that as healthy skips the backup until the next save overwrites
+// both (audit 1.1). An entry that does not base64-decode and
+// unseal -- under either the fetched or the constant key, legacy
+// form included -- makes the whole document damaged.
+func parseStore(raw []byte) (storeDoc, bool) {
+	var parsed storeDoc
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Entries == nil {
+		return storeDoc{}, false
+	}
+	for _, encoded := range parsed.Entries {
+		blob, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return storeDoc{}, false
+		}
+		if _, _, _, ok := unsealStateDetailed(blob); !ok {
+			return storeDoc{}, false
+		}
+	}
+	return parsed, true
+}
+
+// quarantineStaleFragments keeps numbered fragment files beside an
+// unrecoverably damaged store from being resurrected as the current
+// identity. The generation rule is that a store entry wins over a
+// stale fragment and a damaged store entry is damage, not a reason
+// to fall back to the fragment the store superseded; returning an
+// empty doc while the fragments stay in place would break that rule
+// on the very next read. The fragments are quarantined, not
+// deleted, so the bytes stay available to the operator. A fresh
+// install (no store copy ever existed) never reaches here, so the
+// plaintext-fragment migration path is untouched.
+func quarantineStaleFragments(dir string) {
+	kept := false
+	for _, name := range []string{".c1", ".c2", ".c4", ".c5"} {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if quarantineDamaged(path) != "" {
+			kept = true
+		}
+	}
+	if kept {
+		operatorWarnf("older state fragments beside the damaged store were kept aside and will not be resurrected")
+	}
+}
+
+// loadStore reads the store, distinguishing missing from damaged.
+// A damaged main file is never silently treated as empty (the next
+// save would overwrite the remaining entries and the identity would
+// regenerate with no trace): the .bak copy written by every save is
+// restored first; if that fails too, the damaged bytes are
+// quarantined and the regeneration is announced on the operator log.
+func loadStore(dir string) storeDoc {
+	empty := storeDoc{Version: 1, Entries: map[string]string{}}
+	main := filepath.Join(dir, storeFileName)
+	raw, err := os.ReadFile(main)
+	// damagedCopy records that some store copy existed but could
+	// not be opened. If no copy is usable, stale fragments beside
+	// the store must not be resurrected (see
+	// quarantineStaleFragments); a store that never existed leaves
+	// the fragment migration path alone.
+	damagedCopy := false
+	if err == nil {
+		if doc, ok := parseStore(raw); ok {
+			return doc
+		}
+		damagedCopy = true
+	}
+	// Main is missing or damaged. Prefer the backup: it is the
+	// last successfully saved generation, so identity survives.
+	// A missing main with a live backup is a deletion accident,
+	// not a reset request -- resetting means removing both.
+	missing := err != nil
+	if bak, err2 := os.ReadFile(main + ".bak"); err2 == nil {
+		if doc, ok := parseStore(bak); ok {
+			what := "was damaged"
+			if missing {
+				what = "was missing"
+			}
+			if werr := atomicWrite0600(main, bak); werr != nil {
+				operatorWarnf("server store %s %s; backup loaded but the main file could not be rewritten (%v), identity preserved for this run", storeFileName, what, werr)
+			} else {
+				operatorWarnf("server store %s %s; restored from backup, identity preserved", storeFileName, what)
+			}
+			return doc
+		}
+		damagedCopy = true
+		operatorWarnf("server store backup %s is damaged and cannot be used", storeFileName+".bak")
+	}
+	legacyPath := filepath.Join(dir, legacyStoreFileName)
+	if legacy, err2 := os.ReadFile(legacyPath); err2 == nil {
+		if doc, ok := parseStore(legacy); ok {
+			// Repair the main file from the older store so this
+			// does not repeat (and re-warn) on every load.
+			if !missing {
+				_ = quarantineDamaged(main)
+			}
+			if werr := atomicWrite0600(main, legacy); werr != nil {
+				operatorWarnf("server store %s was unusable; older store file loaded but the main file could not be rewritten (%v)", storeFileName, werr)
+			} else {
+				backupStateFile(main)
+				operatorWarnf("server store %s was unusable; restored from the older store file", storeFileName)
+			}
+			return doc
+		}
+		damagedCopy = true
+		aside := quarantineDamaged(legacyPath)
+		operatorWarnf("older server store %s was damaged; %s", legacyStoreFileName, quarantineClause(aside))
+	}
+	if missing {
+		if damagedCopy {
+			quarantineStaleFragments(dir)
+		}
+		return empty
+	}
+	quarantineStaleFragments(dir)
+	aside := quarantineDamaged(main)
+	operatorWarnf("server store %s was damaged and no usable backup exists; damaged file %s and a new server identity will be created", storeFileName, quarantineClause(aside))
+	return empty
 }
 
 // saveStoreEntry seals raw under the fragment name inside the store.
@@ -375,26 +579,14 @@ func saveStoreEntry(path string, raw []byte) error {
 		return err
 	}
 	body = append(body, '\n')
-	tmp, err := os.CreateTemp(dir, "."+storeFileName+".s-*")
-	if err != nil {
+	if err := atomicWrite0600(filepath.Join(dir, storeFileName), body); err != nil {
 		return err
 	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(body); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, filepath.Join(dir, storeFileName)); err != nil {
-		return err
-	}
+	// Keep a same-generation backup beside the store: if the main
+	// file is later truncated or torn, loadStore restores this copy
+	// instead of regenerating the identity. Written only after a
+	// successful save, so a damaged main can never poison it.
+	backupStateFile(filepath.Join(dir, storeFileName))
 	// The new name holds the store now; the legacy name is dead
 	// weight with a misleading extension.
 	_ = os.Remove(filepath.Join(dir, legacyStoreFileName))

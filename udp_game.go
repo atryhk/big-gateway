@@ -183,11 +183,14 @@ var udpGameLimiter = &udpGameRateLimiter{counts: make(map[string]int)}
 // classification is repeated here so the handler is safe on its
 // own and unit-testable without the overlay.
 func (s *runtimeState) handleUDPGamePacket(pkt []byte, addr net.Addr) []byte {
-	if !s.udpGameEnabled() {
-		return nil
-	}
 	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)
 	if !ok {
+		return nil
+	}
+	// Weak UDP evidence (double-packet gate in reach.go), recorded
+	// even when replies are disabled; reply gate below unchanged.
+	s.noteUDPDatagram(addr, true, s.udpGameEnabled())
+	if !s.udpGameEnabled() {
 		return nil
 	}
 	now := time.Now()

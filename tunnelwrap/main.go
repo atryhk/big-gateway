@@ -139,6 +139,20 @@ var (
 //	"Your quick Tunnel has been created! Visit it at https://x.trycloudflare.com"
 var hostPattern = regexp.MustCompile(`https://[A-Za-z0-9-]+\.trycloudflare\.com`)
 
+// libcEnvMu serialises this module's libc environ access: glibc
+// getenv takes no lock while setenv/unsetenv realloc and free the
+// environ array, so an unlocked getenv racing a write segfaults on
+// the freed array (core R102). This lock only covers writers inside
+// this module -- the core module is a separate Go runtime and the
+// launcher writes from Python/Node, neither can share it.
+var libcEnvMu sync.RWMutex
+
+func envSet(key, value string) error {
+	libcEnvMu.Lock()
+	defer libcEnvMu.Unlock()
+	return os.Setenv(key, value)
+}
+
 // getenvLive reads a variable through libc getenv, which sees values added
 // with setenv after process start. Go's os.Getenv reads the environ snapshot
 // taken when the runtime started, so it is blind to anything the launcher
@@ -151,6 +165,8 @@ var hostPattern = regexp.MustCompile(`https://[A-Za-z0-9-]+\.trycloudflare\.com`
 func getenvLive(name string) string {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
+	libcEnvMu.RLock()
+	defer libcEnvMu.RUnlock()
 	ptr := C.getenv(cname)
 	if ptr == nil {
 		return ""
@@ -167,8 +183,15 @@ func getenvLive(name string) string {
 func getenvAny(name string) string {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	if ptr := C.getenv(cname); ptr != nil {
-		return strings.TrimSpace(C.GoString(ptr))
+	libcEnvMu.RLock()
+	ptr := C.getenv(cname)
+	var live string
+	if ptr != nil {
+		live = C.GoString(ptr)
+	}
+	libcEnvMu.RUnlock()
+	if ptr != nil {
+		return strings.TrimSpace(live)
 	}
 	return strings.TrimSpace(os.Getenv(name))
 }
@@ -215,7 +238,7 @@ func applyUpstreamProxy() {
 		"https_proxy", "http_proxy", "all_proxy",
 	} {
 		if getenvAny(key) == "" {
-			_ = os.Setenv(key, proxy)
+			_ = envSet(key, proxy)
 		}
 	}
 }
@@ -290,7 +313,7 @@ func start(localURL string) int {
 	}
 	hostMu.Unlock()
 
-	_ = os.Setenv("QUIC_GO_DISABLE_ECN", "1")
+	_ = envSet("QUIC_GO_DISABLE_ECN", "1")
 	registerBuildInfoOnce()
 
 	info := cliutil.GetBuildInfo("embedded", "embedded")
@@ -333,7 +356,7 @@ func start(localURL string) int {
 	// client through TUNNEL_TOKEN (the fixed branch).
 	args := []string{"cf", "tunnel", "--no-autoupdate", "--protocol", proto}
 	if token != "" {
-		_ = os.Setenv("TUNNEL_TOKEN", token)
+		_ = envSet("TUNNEL_TOKEN", token)
 		args = append(args, "run")
 	} else {
 		args = append(args, "--url", localURL)
@@ -475,6 +498,7 @@ var driftlineLinePattern = regexp.MustCompile(
 		`|udp telemetry listening on \d{1,5}` +
 		`|asset pack still missing (?:driftline-assets-[12]\.pack|entry-000[12]\.bin) after 5 retries; the game runs without the cached pack` +
 		`|game files verified, \d{1,2} files, \d{1,12} bytes total` +
+		`|leaderboard sync off` +
 		`|leaderboard sync disabled \(SYNC_HOST not set\)` +
 		`|leaderboard sync enabled for [A-Za-z0-9][A-Za-z0-9._:-]{0,63}` +
 		`|listening on http://0\.0\.0\.0:\d{1,5} \(tcp\+udp\), capacity 32` +

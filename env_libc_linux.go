@@ -85,8 +85,14 @@ func envFromLibcPresent(key string) (string, bool, bool) {
 	ck := C.CString(key)
 	defer C.free(unsafe.Pointer(ck))
 
+	// RLock: read_env walks the libc environ array and copies the
+	// value out; a concurrent setenv/unsetenv reallocs/frees that
+	// array and its strings (R102). Writers take libcEnvMu.Lock
+	// via envSet/envUnset (env_lock.go).
+	libcEnvMu.RLock()
 	var buf [8192]C.char
 	n := C.read_env(ck, &buf[0], C.int(len(buf)))
+	libcEnvMu.RUnlock()
 	// n < 0 is the "defined, empty" case the helper reports separately.
 	if n == -1 {
 		return "", false, true
@@ -125,6 +131,8 @@ func envFromLibcTooLong(key string) bool {
 	ck := C.CString(key)
 	defer C.free(unsafe.Pointer(ck))
 
+	libcEnvMu.RLock()
+	defer libcEnvMu.RUnlock()
 	var buf [8192]C.char
 	return C.read_env(ck, &buf[0], C.int(len(buf))) == -2
 }
@@ -149,5 +157,7 @@ func setenvLibcOnly(key, value string) {
 	defer C.free(unsafe.Pointer(ck))
 	cv := C.CString(value)
 	defer C.free(unsafe.Pointer(cv))
+	libcEnvMu.Lock()
 	C.setenv(ck, cv, 1)
+	libcEnvMu.Unlock()
 }

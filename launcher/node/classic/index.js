@@ -231,10 +231,10 @@ const LINK_WAIT_MS = 3000;
 const LINK_WATCH_MS = 30 * 60 * 1000;
 const FETCH_TRIES = 3;
 
-const MAGIC = Buffer.from('RTM4'); // v4 only: kept so already-downloaded modules still open
+const MAGIC = Buffer.from('RTM4'); // 仅 v4 用：留着让已下载的旧模块还能打开
 const SALT_LEN = 16;
 const NONCE_LEN = 8;
-const HEADER_LEN = SALT_LEN + NONCE_LEN; // v5 header: salt | nonce, no magic
+const HEADER_LEN = SALT_LEN + NONCE_LEN; // v5 头：salt | nonce，无 magic
 const V4_HEADER_LEN = MAGIC.length + SALT_LEN + NONCE_LEN;
 const STREAM_LEN = 64 * 1024;
 const LABEL = Buffer.from('mod|');
@@ -359,9 +359,32 @@ function port() {
     return 3000;
 }
 
+const TRUTHY = ['1', 'true', 'yes', 'on'];
+
+// 硬显式关：OFFLINE_MODE / DISABLE_ARGO 任一拼写为真即关，环境与
+// 密封配置都查，任何档位都压不过。初始决策与 relay.want watcher
+// 共用同一谓词。
+function tunnelHardOff() {
+    for (const name of ['OFFLINE_MODE', 'DISABLE_ARGO']) {
+        if (TRUTHY.includes((env(name) || '').toLowerCase())) return true;
+    }
+    const built = settings();
+    return ['OFFLINE_MODE', 'DISABLE_ARGO'].some(
+        (name) => TRUTHY.includes((built[name] || '').toLowerCase()));
+}
+
+// TUNNEL_MODE=off（软显式关）：初始决策不起；watcher 是否执行
+// 开启由核心决定（控制台只CF档可压软关起面板入口）。
+function tunnelModeOff() {
+    if (['off', 'none', 'disabled'].includes(
+            (env('TUNNEL_MODE') || '').toLowerCase())) return true;
+    return ['off', 'none', 'disabled'].includes(
+        (settings().TUNNEL_MODE || '').toLowerCase());
+}
+
 // 这个部署是否要求开连接器。
 function tunnelRequested() {
-    if (['1', 'true', 'yes', 'on'].includes((env('OFFLINE_MODE') || '').toLowerCase())) {
+    if (tunnelHardOff() || tunnelModeOff()) {
         return false;
     }
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
@@ -455,8 +478,7 @@ function lowMemActive() {
 
 // 操作员是否在环境变量里明确要隧道（不含密封配置里的构建默认值）。
 function tunnelForcedByEnv() {
-    const off = (env('OFFLINE_MODE') || '').toLowerCase();
-    if (['1', 'true', 'yes', 'on'].includes(off)) return false;
+    if (tunnelHardOff() || tunnelModeOff()) return false;
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
     if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
     return ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
@@ -493,6 +515,7 @@ function noteLowMemTunnelSkip() {
 
 // 是否完全跳过连接器模块。
 function noEgress() {
+    if (tunnelHardOff() || tunnelModeOff()) return true;
     const legacy = (env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE') || '').toLowerCase();
     if (['1', 'true', 'yes', 'on'].includes(legacy)) return true;
     // 低内存档默认不拉 17 MB 的隧道模块：解压后的镜像常驻在 GOMEMLIMIT 之外，
@@ -1739,7 +1762,7 @@ function watchTunnel(lib, pollMs, deadMs) {
         if (state === 'stopped') {
             if (!logged) {
                 debug('connector stopped (cf_state=stopped); not restarting '
-                    + 'in-process (second start unverified on real egress) '
+                    + 'in-process '
                     + '-- LINK_FAIL=stopped');
                 logged = true;
             }
@@ -1954,8 +1977,7 @@ async function main() {
             if (action === 'off') {
                 stopConnector();
             } else if (action === 'on' || action === 'restart') {
-                if (['1', 'true', 'yes', 'on'].includes(
-                        (env('OFFLINE_MODE') || '').toLowerCase())) continue;
+                if (tunnelHardOff()) continue;
                 if (action === 'restart') stopConnector();
                 startConnector().catch(() => { });
             }
@@ -1999,7 +2021,7 @@ async function main() {
 
     // 返回值是错误字符串（成功为 null）：把核心给的原因带进异常，
     // 别再只报一句 "did not start"。
-    const bootError = boot(env('SERVICE_PROFILE'));
+    const bootError = boot(env('DRIFTLINE_PROFILE') || env('SERVICE_PROFILE'));
     if (bootError) {
         state.down = true;
         releaseCoreReady();
@@ -2037,7 +2059,7 @@ async function main() {
 module.exports = {
     main, unseal, moduleKey,
     // 导出连接器判断，这样不用启动服务就能检查。
-    tunnelRequested, noEgress, applyDefaults, settings,
+    tunnelRequested, noEgress, applyDefaults, settings, tunnelHardOff, tunnelModeOff,
     // fetchSettings / ensure 也导出：模块下载的 sha256 校验、密封配置的
     // 校验，都要能在不启动服务的情况下测到（见 tests/test_m6.js）。
     fetchSettings, ensure,

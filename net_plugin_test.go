@@ -41,7 +41,25 @@ func TestManifestDigest(t *testing.T) {
 	}
 }
 
+// clearTunnelIntentEnv isolates manager mechanics from tunnel
+// intent leaked into the process env by earlier tests (admin save
+// publishes TUNNEL_ENABLE=0): m.apply now refuses on/restart under
+// a soft explicit off, which is the gate under test in reach_test,
+// not here.
+func clearTunnelIntentEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"TUNNEL_MODE", "TUNNEL_ENABLE", "TUNNEL_SECRET",
+		"PUBLIC_HOST", "ARGO_DOMAIN", "OFFLINE_MODE", "DISABLE_ARGO", "PANEL_MODE"} {
+		t.Setenv(k, "")
+		if prev, had := buildDefaults[k]; had {
+			delete(buildDefaults, k)
+			t.Cleanup(func() { buildDefaults[k] = prev })
+		}
+	}
+}
+
 func TestNetManagerToggle(t *testing.T) {
+	clearTunnelIntentEnv(t)
 	prev, had := os.LookupEnv("LINK_FAIL")
 	t.Cleanup(func() {
 		if had {
@@ -77,6 +95,7 @@ func TestNetManagerToggle(t *testing.T) {
 }
 
 func TestNetManagerLoadFailure(t *testing.T) {
+	clearTunnelIntentEnv(t)
 	prev, had := os.LookupEnv("LINK_FAIL")
 	t.Cleanup(func() {
 		if had {

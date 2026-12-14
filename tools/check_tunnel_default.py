@@ -21,7 +21,8 @@ app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 
 KEYS = ("TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_DOMAIN",
-        "OFFLINE_MODE", "LINK_MODE", "PYKIT_NO_EGRESS")
+        "OFFLINE_MODE", "DISABLE_ARGO", "TUNNEL_MODE", "LINK_MODE",
+        "PYKIT_NO_EGRESS")
 
 fails = []
 
@@ -68,6 +69,10 @@ CASES = [
     # 设成 off 也不能压掉 TUNNEL_ENABLE=1，否则一个老部署升级后隧道会莫名消失。
     ("LINK_MODE=off 被忽略", {"enable": "1"}, {"LINK_MODE": "off"}, True, False),
     ("LINK_MODE=on 被忽略", {}, {"LINK_MODE": "on"}, False, True),
+    # 硬显式关拼写全认：DISABLE_ARGO 与 OFFLINE_MODE 同权。
+    ("env DISABLE_ARGO wins", {"enable": "1"}, {"DISABLE_ARGO": "1"}, False, True),
+    ("env TUNNEL_MODE=off wins", {"enable": "1"}, {"TUNNEL_MODE": "off"}, False, True),
+    ("env TUNNEL_MODE=quick no veto", {"enable": "1"}, {"TUNNEL_MODE": "quick"}, True, False),
 ]
 
 
@@ -101,6 +106,15 @@ def main():
     check("apply_defaults publishes the file value",
           os.environ.get("TUNNEL_SECRET") == "tok-from-file",
           os.environ.get("TUNNEL_SECRET", "<absent>"))
+
+    # watcher on 路径必经 hardOff 门（静态断言，防只堵初始决策）。
+    src = open(os.path.join(ROOT, "launcher", "python", "classic",
+                            "app.py"), encoding="utf-8").read()
+    watcher = src[src.index("def relay_want_watcher"):]
+    check("watcher on gated by _tunnel_hard_off",
+          "_tunnel_hard_off()" in watcher.split("start_connector")[0])
+    check("hard off covers DISABLE_ARGO",
+          '"DISABLE_ARGO"' in src and "_tunnel_mode_off" in src)
 
     clear_env()
     set_file()

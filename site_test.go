@@ -21,7 +21,7 @@ func TestDriftlineFreshStateIsEmptyAndCoherent(t *testing.T) {
 	if status.Game != "driftline" || status.Version != "1.0" ||
 		status.Capacity != driftlineCapacity || len(status.Rooms) != 1 ||
 		status.Rooms[0].Name != "arena-1" ||
-		status.Rooms[0].Capacity != driftlineCapacity ||
+		status.Rooms[0].Capacity != 16 ||
 		status.AssetPack != "driftline-assets-1.0" {
 		t.Fatalf("status = %+v", status)
 	}

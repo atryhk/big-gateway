@@ -669,7 +669,8 @@ browser client uses the presence socket instead.</p>
 <p>Scores go to the shared leaderboard. The lobby count shows how
 many pilots are around: presence is counted from browsers in the
 lobby (game, status and score activity, told apart by a session
-cookie) and joined presence sockets, and the count comes from
+cookie) and joined presence sockets (ambient bot pilots
+included), and the count comes from
 polling the status API. Joining the presence socket is silent --
 there is no welcome or state message. Server status:
 <a href="/api/status">/api/status</a>.</p>
@@ -680,7 +681,9 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
-<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>
+<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
+Administrator settings are kept in driftline-settings.dat in the
+server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>`
 
 // The leaderboard page renders the top scores with names escaped: a pilot name

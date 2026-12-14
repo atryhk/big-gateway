@@ -84,7 +84,7 @@ func TestBatch5StartupSequence(t *testing.T) {
 		"udp telemetry listening on 10385",
 		fmt.Sprintf("game files verified, 4 files, %d bytes total",
 			len(asset1)+len(asset2)+1+3),
-		"leaderboard sync disabled (SYNC_HOST not set)",
+		"leaderboard sync off",
 		"listening on http://0.0.0.0:10385 (tcp+udp), capacity 32",
 	}
 	got := batch5Messages(t, buf.String())

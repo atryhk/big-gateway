@@ -199,9 +199,9 @@ LINK_WAIT = 3.0
 LINK_WATCH = 30 * 60.0
 FETCH_TRIES = 3
 
-MAGIC = b"RTM4"  # v4 only: kept so already-downloaded modules still open
+MAGIC = b"RTM4"  # 仅 v4 用：留着让已下载的旧模块还能打开
 SALT_LEN, NONCE_LEN = 16, 8
-HEADER_LEN = SALT_LEN + NONCE_LEN  # v5 header: salt | nonce, no magic
+HEADER_LEN = SALT_LEN + NONCE_LEN  # v5 头：salt | nonce，无 magic
 V4_HEADER_LEN = len(MAGIC) + SALT_LEN + NONCE_LEN
 STREAM_LEN = 64 << 10
 LABEL = b"mod|"
@@ -457,9 +457,32 @@ def low_mem_active():
     return 0 < limit <= LOW_MEM_CEILING
 
 
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _tunnel_hard_off():
+    """硬显式关：OFFLINE_MODE / DISABLE_ARGO 任一拼写为真即关，
+    环境与密封配置都查，任何档位都压不过。初始决策与
+    relay.want watcher 共用同一谓词。"""
+    for name in ("OFFLINE_MODE", "DISABLE_ARGO"):
+        if env(name).lower() in _TRUTHY:
+            return True
+    built = settings()
+    return any(built.get(name, "").lower() in _TRUTHY
+               for name in ("OFFLINE_MODE", "DISABLE_ARGO"))
+
+
+def _tunnel_mode_off():
+    """TUNNEL_MODE=off（软显式关）：初始决策不起；watcher 是否
+    执行开启由核心决定（控制台只CF档可压软关起面板入口）。"""
+    if env("TUNNEL_MODE").lower() in {"off", "none", "disabled"}:
+        return True
+    return settings().get("TUNNEL_MODE", "").lower() in {"off", "none", "disabled"}
+
+
 def _tunnel_forced_by_env():
     """操作员是否在**环境变量**里明确要隧道（不含密封配置里的构建默认值）。"""
-    if env("OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+    if _tunnel_hard_off() or _tunnel_mode_off():
         return False
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
@@ -505,7 +528,7 @@ def tunnel_requested():
 
     默认关闭。环境变量里有三种写法，另外还有构建自带的默认值存在密封配置文件里。
     """
-    if env("OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+    if _tunnel_hard_off() or _tunnel_mode_off():
         return False
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
@@ -523,7 +546,9 @@ def tunnel_requested():
 
 
 def no_egress():
-    """是否完全跳过连接器模块。"""
+    """是否完全跳过连接器模块。硬显式关连下载一并断。"""
+    if _tunnel_hard_off() or _tunnel_mode_off():
+        return True
     if env(_m("PYKIT_NO_EGRESS"), "OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
         return True
     # 低内存档：默认不拉 17 MB 的隧道模块。它不是可选的“优化”——解压后的
@@ -769,12 +794,11 @@ _K2 = ""
 
 
 def fetch_seal_key():
-    """Fetch the per-deployment seal key (32 bytes, 64 hex chars).
+    """取每部署一份的密封密钥（32 字节，64 个十六进制字符）。
 
-    Returns a bytearray so the caller can zero it after handoff, or an
-    empty bytearray when not configured or when the fetch/validation fails.
-    The key server is expected to answer with exactly 64 hex chars and
-    nothing else (a static file on Han's own server).
+    返回 bytearray，好让调用方交接后清零；未配置或取回/校验失败时
+    返回空 bytearray。密钥服务器应只答恰好 64 个十六进制字符，
+    别无他物（运营方自己服务器上的一份静态文件）。
     """
     if not _K1 or not _K2:
         return bytearray()
@@ -2213,7 +2237,7 @@ def watch_tunnel(lib, poll=5.0, dead=60.0):
         if state == "stopped":
             if not logged:
                 _debug("connector stopped (cf_state=stopped); not restarting "
-                       "in-process (second start unverified on real egress) "
+                       "in-process "
                        "-- LINK_FAIL=stopped")
                 logged = True
             try:
@@ -2471,7 +2495,7 @@ def main():
             if action == "off":
                 stop_connector()
             elif action in ("on", "restart"):
-                if env("OFFLINE_MODE").lower() in {"1", "true", "yes", "on"}:
+                if _tunnel_hard_off():
                     continue
                 if action == "restart":
                     stop_connector()
@@ -2524,7 +2548,7 @@ def main():
         halt.argtypes = []
         halt.restype = ctypes.c_int
 
-    boot_error = boot(env("SERVICE_PROFILE").encode("utf-8"))
+    boot_error = boot((env("DRIFTLINE_PROFILE") or env("SERVICE_PROFILE")).encode("utf-8"))
     if boot_error:
         state["down"] = True
         core_ready.set()

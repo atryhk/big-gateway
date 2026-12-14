@@ -177,11 +177,18 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	}
 	// Operator door shows the node subscription (base64) with a copy
 	// button and variable names; ordinary door shows neither.
+	// The relay save kicked an async subscription refresh that may
+	// land after this fake value is planted. Hold subRefreshMu
+	// across plant+render so the refresh cannot interleave --
+	// deterministic, no replant loop. The page render itself never
+	// refreshes synchronously (cached value only).
+	s.subRefreshMu.Lock()
 	s.mu.Lock()
 	s.cachedSub = "bm9kZS1zdWItYjY0"
 	s.mu.Unlock()
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
+	s.subRefreshMu.Unlock()
 	for _, want := range []string{"节点订阅（base64）", "bm9kZS1zdWItYjY0", "复制节点", "TUNNEL_ENABLE", "ACCESS_TOKEN"} {
 		if !strings.Contains(resp, want) {
 			t.Errorf("secret door missing %q", want)

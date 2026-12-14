@@ -24,6 +24,7 @@ func TestBatch5DriftlineLineWhitelist(t *testing.T) {
 		ts + "asset pack still missing entry-0002.bin after 5 retries; the game runs without the cached pack",
 		ts + "game files verified, 8 files, 24576 bytes total",
 		ts + "game files verified, 0 files, 0 bytes total",
+		ts + "leaderboard sync off",
 		ts + "leaderboard sync disabled (SYNC_HOST not set)",
 		ts + "leaderboard sync enabled for sync.example.com:8443",
 		ts + "listening on http://0.0.0.0:10385 (tcp+udp), capacity 32",

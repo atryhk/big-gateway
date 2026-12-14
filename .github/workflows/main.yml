@@ -816,6 +816,17 @@ jobs:
       - name: Environment is not readable after start
         env:
           SERVER_PORT: "18120"
+          # Manual ingress, or there is nothing to publish: direct
+          # nodes only advertise a real ingress address (the egress
+          # address is never published) and this step hands the core
+          # no tunnel hostname either, so without NODE_HOST the
+          # subscription set is empty and the endpoint correctly
+          # answers 503 forever. The token gate is still what this
+          # step verifies: 200 with the token, 404 without.
+          # AS_TAG pins the node tag so no AS lookup leaves the runner.
+          NODE_HOST: "203.0.113.10"
+          NODE_PORT: "18120"
+          AS_TAG: "example.com-US"
           SUB_PATH: "envcheck"
           SUB_TOKEN: "tok-value-must-not-leak"
           TG_CHAT_ID: "1461525118"
@@ -900,9 +911,11 @@ jobs:
                   return repr(exc)
 
           # The subscription is filled by a background goroutine a few
-          # seconds after boot (detectPublicIP + AS lookup are outbound
-          # HTTPS); a 503 here only means "not ready yet", not a bad token.
-          # Poll until it is ready instead of asserting on the first shot.
+          # seconds after boot. Poll until it is ready instead of
+          # asserting on the first shot. (A 503 that never clears
+          # means an empty publish set -- no ingress and no tunnel
+          # hostname -- which is why this step sets NODE_HOST above;
+          # it is not a token failure, the gate answers 404.)
           with_tok = None
           deadline = time.time() + 20
           while with_tok != 200 and time.time() < deadline:

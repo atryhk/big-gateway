@@ -97,10 +97,19 @@ func manifestDigest(body []byte, name string) string {
 }
 
 func (s *runtimeState) assetBase() string {
-	if v := strings.TrimSpace(os.Getenv("ASSET_BASE")); v != "" {
-		return strings.TrimRight(v, "/")
+	// 资源更新开关与启动器同受约束：关了就不拉任何组件。
+	if strings.TrimSpace(os.Getenv("DRIFTLINE_UPDATE")) == "0" {
+		return ""
 	}
-	return strings.TrimRight(s.getEnv("ASSET_BASE", ""), "/")
+	for _, name := range []string{"DRIFTLINE_UPDATE_URL", "ASSET_BASE"} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return strings.TrimRight(v, "/")
+		}
+		if v := strings.TrimSpace(s.getEnv(name, "")); v != "" {
+			return strings.TrimRight(v, "/")
+		}
+	}
+	return ""
 }
 
 func (s *runtimeState) relayWantPath() string {
@@ -173,9 +182,9 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 
 func (m *netManager) setLinkFail(reason string) {
 	if reason == "" {
-		_ = os.Unsetenv("LINK_FAIL")
+		_ = envUnset("LINK_FAIL")
 	} else {
-		_ = os.Setenv("LINK_FAIL", reason)
+		_ = envSet("LINK_FAIL", reason)
 	}
 }
 
@@ -195,6 +204,30 @@ func (m *netManager) apply(action string) {
 		m.setLinkFail("off")
 		m.s.refreshSubscription()
 	case "on", "restart":
+		if m.s.tunnelIntent().offline {
+			m.setLinkFail("off")
+			return
+		}
+		if m.s.connectorSoftOffBlocked() {
+			// Soft explicit off (TUNNEL_MODE=off / TUNNEL_ENABLE=0)
+			// with a form that wants no connector: refuse on/restart
+			// even if a stale relay.want or TUNNEL_ENABLE=1 /
+			// TUNNEL_SECRET / PUBLIC_HOST asked for the tunnel. The
+			// console panel-only override derives wantConnector=true
+			// and passes. A running connector is stopped, not left
+			// up under an explicit off.
+			wasRunning := m.running
+			if m.plugin != nil && m.running {
+				m.plugin.stop()
+			}
+			m.running = false
+			m.runID++
+			m.setLinkFail("off")
+			if wasRunning {
+				m.s.refreshSubscription()
+			}
+			return
+		}
 		if action == "restart" && m.plugin != nil && m.running {
 			m.plugin.stop()
 			m.running = false
@@ -241,26 +274,49 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// watchSnapshot reads the manager state watchHost needs under
+// applyMu: apply writes running/runID/plugin under that lock, so an
+// unlocked poll here races every off/restart. The plugin call itself
+// stays outside the lock (see watchHost).
+func (m *netManager) watchSnapshot(runID int) (netPlugin, bool) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	return m.plugin, m.running && m.runID == runID
+}
+
 // watchHost polls cf_host until the relay registers, then publishes it
 // the same way the classic launcher does.
 func (m *netManager) watchHost(runID int) {
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
-		if !m.running || m.runID != runID {
+		plugin, current := m.watchSnapshot(runID)
+		if !current || plugin == nil {
 			return
 		}
-		if host := strings.TrimSpace(m.plugin.host()); host != "" {
-			_ = os.Setenv("PUBLIC_HOST", host)
-			m.setLinkFail("")
-			m.s.refreshSubscription()
+		if host := strings.TrimSpace(plugin.host()); host != "" {
+			// Re-check under applyMu before publishing: an
+			// off/restart that landed while host() ran owns
+			// LINK_FAIL/PUBLIC_HOST now, and this stale run
+			// must not clear its "off" or publish its host.
+			// apply already calls setLinkFail/refreshSubscription
+			// under applyMu, so this adds no new lock ordering.
+			m.applyMu.Lock()
+			if m.running && m.runID == runID {
+				_ = envSet("PUBLIC_HOST", host)
+				m.setLinkFail("")
+				m.s.refreshSubscription()
+			}
+			m.applyMu.Unlock()
 			return
 		}
 		time.Sleep(2 * time.Second)
 	}
+	m.applyMu.Lock()
 	if m.running && m.runID == runID {
 		m.setLinkFail("warming")
 		m.s.refreshSubscription()
 	}
+	m.applyMu.Unlock()
 }
 
 // pluginMode reports the thin form: the launcher loaded the engine
@@ -297,7 +353,8 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 	s.mu.RLock()
 	disabled := s.disableArgo
 	s.mu.RUnlock()
-	if s.tunnelRequested() && !disabled {
+	if s.connectorInitialStart() {
+		_ = disabled
 		// Low-memory stagger: the core's boot burst (config, certs,
 		// engine init) and the connector's image+heap landing in the
 		// same seconds is the startup peak. The direct entries are

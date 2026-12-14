@@ -6,6 +6,7 @@
 内容；游戏设置在 /admin 页面修改。
 """
 import ctypes
+import html
 import json
 import os
 import platform
@@ -27,13 +28,42 @@ _scores = {}
 _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
 
 
+def _sanitize_name(raw):
+    """排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。"""
+    cleaned = "".join(ch for ch in raw
+                      if ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f)
+    cleaned = cleaned.strip()[:24].strip()
+    return cleaned or "pilot"
+
+
+_score_hits = {}
+_score_lock = threading.Lock()
+
+
+def _score_allowed(key):
+    """收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。"""
+    now = time.time()
+    with _score_lock:
+        hits = [t for t in _score_hits.get(key, []) if now - t < 60]
+        if len(hits) >= 6:
+            _score_hits[key] = hits
+            return False
+        hits.append(now)
+        _score_hits[key] = hits
+        if len(_score_hits) > 4096:
+            for stale in [k for k, v in _score_hits.items()
+                          if not v or now - v[-1] >= 60]:
+                del _score_hits[stale]
+        return True
+
+
 def _load_scores():
     """排行榜落盘读取：与引擎同一文件同一格式，重启不清零。"""
     try:
         os.chmod(_SCORE_FILE, 0o600)
         with open(_SCORE_FILE, encoding="utf-8") as handle:
             rows = json.load(handle).get("scores", [])
-        return [{"name": str(r["name"]), "score": int(r["score"]),
+        return [{"name": _sanitize_name(str(r["name"])), "score": int(r["score"]),
                  "at": int(r.get("at", 0))} for r in rows]
     except FileNotFoundError:
         # 排行榜文件是状态目录的既定形状：新部署先落空榜，
@@ -94,15 +124,14 @@ def _tick_players():
 
 
 def rooms():
-    # arena-1 容量 32，人数溢出才开 arena-2/3（16）。
-    out = [{"name": "arena-1", "players": min(_players, 32),
-            "capacity": 32}]
-    left = _players - 32
-    for i in (2, 3):
-        if left > 0:
-            out.append({"name": "arena-%d" % i,
-                        "players": min(left, 16), "capacity": 16})
-            left -= 16
+    # 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
+    out, left = [], _players
+    for i, capacity in enumerate((16, 8, 8), 1):
+        n = min(left, capacity)
+        if i == 1 or n > 0:
+            out.append({"name": "arena-%d" % i, "players": n,
+                        "capacity": capacity})
+        left -= n
     return out
 
 
@@ -113,18 +142,68 @@ def status():
             "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
 
 
-PAGE = """<!doctype html><title>Driftline</title>
-<h1>Driftline 竞技场</h1><p>房间开放中，bot 飞行员暖场，真人优先。</p>
-<p id=s>加载中…</p><script>
-fetch('/api/status').then(r=>r.json()).then(d=>{
- document.getElementById('s').textContent=
-  '在线 '+d.players_online+' · 房间 '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' · ')});
-</script>"""
+
+# ---- 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）----
+GAME_CSS = ("body{font-family:system-ui,sans-serif;background:#0b1020;"
+            "color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}"
+            "a{color:#8fd0ff}li{margin:.2rem 0}")
+GAME_JS = ("fetch('/api/status').then(r=>r.json()).then(d=>{"
+           "document.getElementById('s').textContent='Online '"
+           "+d.players_online+' - '+d.rooms.map(r=>r.name+' '"
+           "+r.players+'/'+r.capacity).join(' - ')});"
+           "fetch('/api/leaderboard').then(r=>r.json()).then(d=>{"
+           "document.getElementById('board').innerHTML=d.scores.slice(0,10)"
+           ".map(s=>'<li>'+s.name.replace(/[<>&]/g,'')+' '+s.score+'</li>')"
+           ".join('')});")
+ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' \
+             '{"name":"arena-2","capacity":8},' \
+             '{"name":"arena-3","capacity":8}]}'
+FAVICON = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+           "<rect width='32' height='32' fill='#0b1020'/>"
+           "<path d='M16 4 L26 26 L16 20 L6 26 Z' fill='#8fd0ff'/></svg>")
+NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+             "<title>404 - Driftline</title>"
+             "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head>"
+             "<body><h1>404 - page not found</h1>"
+             "<p>The arena you asked for is not here.</p>"
+             "<p><a href=\"/\">Play</a> - "
+             "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+def _ensure_assets():
+    """资产真落盘：缺失才写，运营方改过的不覆盖。"""
+    try:
+        folder = os.path.join(BASE, "assets")
+        os.makedirs(folder, exist_ok=True)
+        for name, body in (("game.css", GAME_CSS), ("game.js", GAME_JS),
+                           ("arena.json", ARENA_JSON),
+                           ("favicon.svg", FAVICON)):
+            path = os.path.join(folder, name)
+            if not os.path.isfile(path):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(body)
+    except OSError:
+        pass
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Driftline</title><link rel="stylesheet" href="/assets/game.css">
+<link rel="icon" href="/favicon.ico"></head><body>
+<h1>Driftline arena</h1>
+<p>Rooms are open. Ambient bot pilots keep the arena warm; human pilots
+always get priority and bots yield as humans join.</p>
+<p id=s>Loading...</p>
+<h2>Leaderboard</h2><ol id=board></ol>
+<p><a href="/leaderboard">Leaderboard</a> - <a href="/about">About</a> -
+<a href="/admin">Admin</a></p>
+<script src="/assets/game.js"></script></body></html>"""
 
 
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine ships with the server files and runs locally; rooms run from the native engine. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. The lobby count includes ambient bot pilots. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine ships with the server files and runs locally; rooms run from the native engine. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
 
-ADMIN = '<!doctype html><html lang="zh"><head><meta charset="utf-8"> <title>Driftline 服务器后台 · Driftline</title></head><body> <h1>Driftline 服务器后台</h1><p>管理员登录。</p> <form method="post" action="/admin"><label>口令 <input type="password" name="password"></label> <button type="submit">登录</button></form></body></html>'
+ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
+         '<title>Driftline Admin</title></head><body>'
+         '<h1>Driftline Admin</h1>'
+         '<p>Maintenance mode: the game engine is not running, so '
+         'administration is unavailable. 维护模式：引擎未运行，'
+         'Administration is unavailable.</p></body></html>')
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -137,6 +216,42 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def do_POST(self):
+        # 兜底服同样收分：与引擎同一排行榜文件同一格式。
+        if self.path.split("?", 1)[0] != "/api/score":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 4096)
+            data = json.loads(self.rfile.read(length) or b"{}")
+            name = _sanitize_name(str(data["name"]))
+            score = int(data["score"])
+            if not 0 <= score <= 10000000:
+                raise ValueError
+        except Exception:
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not _score_allowed(self.client_address[0]):
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        _scores.append({"name": name, "score": score,
+                        "at": int(time.time())})
+        _scores.sort(key=lambda r: (-r["score"], r["at"]))
+        del _scores[100:]
+        _save_scores()
+        body = b'{"ok":true}'
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
@@ -152,18 +267,30 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/leaderboard":
             self._send(json.dumps({"scores": _scores[:20]}))
         elif self.path == "/leaderboard":
-            rows = "".join("<li>%s %d</li>" % (r["name"], r["score"])
+            rows = "".join("<li>%s %d</li>" % (html.escape(r["name"], quote=True), r["score"])
                            for r in _scores[:20])
             self._send("<!doctype html><title>Driftline leaderboard"
                        "</title><h1>Leaderboard</h1><ol>" + rows +
                        "</ol>", "text/html; charset=utf-8")
+        elif self.path == "/favicon.ico":
+            self._send(FAVICON, "image/svg+xml")
+        elif self.path == "/assets/game.css":
+            self._send(GAME_CSS, "text/css; charset=utf-8")
+        elif self.path == "/assets/game.js":
+            self._send(GAME_JS, "text/javascript; charset=utf-8")
+        elif self.path == "/assets/arena.json":
+            self._send(ARENA_JSON)
         elif self.path == "/admin":
             self._send(ADMIN, "text/html; charset=utf-8")
         elif self.path == "/about":
             self._send(ABOUT, "text/html; charset=utf-8")
         else:
+            data = NOT_FOUND.encode()
             self.send_response(404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            self.wfile.write(data)
 
 
 # ---- 本地引擎：只加载同目录的 driftline-engine.so ----
@@ -205,7 +332,7 @@ def load_engine(path):
     boot.argtypes = [ctypes.c_char_p]
     # 返回值是错误字符串指针，成功为 NULL。
     boot.restype = ctypes.c_char_p
-    boot_error = boot(os.environ.get("SERVICE_PROFILE", "").encode("utf-8"))
+    boot_error = boot((os.environ.get("DRIFTLINE_PROFILE") or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
     if boot_error:
         raise RuntimeError("engine failed to start: %s"
                            % boot_error.decode("utf-8", "replace"))
@@ -224,6 +351,7 @@ def load_engine(path):
 
 
 def main():
+    _ensure_assets()
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
     try:

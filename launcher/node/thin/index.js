@@ -8,18 +8,48 @@ const http = require('http');
 const https = require('https');
 const path = require('path');
 
-const ASSET_BASE = process.env.ASSET_BASE || 'https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib';
+const UPDATE_URL = process.env.DRIFTLINE_UPDATE_URL || process.env.ASSET_BASE || 'https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib';
+const ASSET_BASE = UPDATE_URL; // 旧名别名，引擎侧双读
 const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || '3000', 10);
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
 const START = Date.now();
 let players = 0;
 // 与引擎共用同一份排行榜文件，启动器与引擎同源。
 const SCORE_FILE = path.join(__dirname, '.local', 'state', 'driftline.json');
+// 排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。
+function sanitizeName(s) {
+  const cleaned = [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .trim()].slice(0, 24).join('').trim();
+  return cleaned || 'pilot';
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// 收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。
+const scoreHits = new Map();
+function scoreAllowed(key) {
+  const now = Date.now();
+  const hits = (scoreHits.get(key) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 6) { scoreHits.set(key, hits); return false; }
+  hits.push(now);
+  scoreHits.set(key, hits);
+  if (scoreHits.size > 4096) {
+    for (const [k, v] of scoreHits) {
+      if (!v.length || now - v[v.length - 1] >= 60000) scoreHits.delete(k);
+    }
+  }
+  return true;
+}
+
 let scores = (() => {
   try {
     fs.chmodSync(SCORE_FILE, 0o600);
     const rows = JSON.parse(fs.readFileSync(SCORE_FILE, 'utf-8')).scores || [];
-    return rows.map((r) => ({ name: String(r.name),
+    return rows.map((r) => ({ name: sanitizeName(String(r.name)),
       score: parseInt(r.score, 10) || 0, at: parseInt(r.at, 10) || 0 }));
   } catch (e) {
     // 排行榜文件是状态目录的既定形状：新部署先落空榜。
@@ -63,17 +93,16 @@ function tickPlayers() {
 }
 
 function rooms() {
-  // 与引擎同口径：arena-1 容量 32，溢出才开 arena-2/3（16）。
-  const out = [{ name: 'arena-1', players: Math.min(players, 32),
-    capacity: 32 }];
-  let left = players - 32;
-  for (const i of [2, 3]) {
-    if (left > 0) {
-      out.push({ name: 'arena-' + i, players: Math.min(left, 16),
-        capacity: 16 });
-      left -= 16;
+  // 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
+  const out = [];
+  let left = players;
+  [16, 8, 8].forEach((capacity, i) => {
+    const n = Math.min(left, capacity);
+    if (i === 0 || n > 0) {
+      out.push({ name: 'arena-' + (i + 1), players: n, capacity });
     }
-  }
+    left -= n;
+  });
   return out;
 }
 
@@ -84,8 +113,45 @@ function status() {
     asset_pack: 'driftline-assets-1.0' };
 }
 
-const PAGE = '<!doctype html><title>Driftline</title>' +
-  '<h1>Driftline 竞技场</h1><p>房间开放中，bot 飞行员暖场，真人优先。</p>';
+
+// 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）。
+const GAME_CSS = 'body{font-family:system-ui,sans-serif;background:#0b1020;' +
+  'color:#e8ecf8;margin:2rem}a{color:#8fd0ff}';
+const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
+  "document.getElementById('s').textContent='Online '+d.players_online" +
+  "+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ')});";
+const ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' +
+  '{"name":"arena-2","capacity":8},{"name":"arena-3","capacity":8}]}';
+const FAVICON = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>" +
+  "<rect width='32' height='32' fill='#0b1020'/>" +
+  "<path d='M16 4 L26 26 L16 20 L6 26 Z' fill='#8fd0ff'/></svg>";
+const NOT_FOUND = '<!doctype html><html lang="en"><head>' +
+  '<meta charset="utf-8"><title>404 - Driftline</title>' +
+  '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
+  '<h1>404 - page not found</h1><p>The arena you asked for is not here.</p>' +
+  '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p>' +
+  '</body></html>';
+function ensureAssets() {
+  try {
+    const folder = path.join(__dirname, 'assets');
+    fs.mkdirSync(folder, { recursive: true });
+    for (const [name, body] of [['game.css', GAME_CSS], ['game.js', GAME_JS],
+        ['arena.json', ARENA_JSON], ['favicon.svg', FAVICON]]) {
+      const p = path.join(folder, name);
+      if (!fs.existsSync(p)) fs.writeFileSync(p, body);
+    }
+  } catch (e) { /* 资产落盘失败不影响游戏 */ }
+}
+
+const PAGE = '<!doctype html><html lang="en"><head>' +
+  '<meta charset="utf-8"><title>Driftline</title>' +
+  '<link rel="stylesheet" href="/assets/game.css">' +
+  '<link rel="icon" href="/favicon.ico"></head><body>' +
+  '<h1>Driftline arena</h1><p>Rooms are open. Ambient bot pilots ' +
+  'keep the arena warm; human pilots always get priority.</p>' +
+  '<p id="s">Loading...</p><p><a href="/leaderboard">Leaderboard</a>' +
+  ' - <a href="/about">About</a> - <a href="/admin">Admin</a></p>' +
+  '<script src="/assets/game.js"></script></body></html>';
 
 const ABOUT = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>About Driftline</title></head>' +
@@ -94,7 +160,8 @@ const ABOUT = '<!doctype html><html lang="en"><head>' +
   'the shared leaderboard and the lobby shows up to 32 pilots ' +
   'online across the arena rooms. The arena is kept warm by ' +
   'ambient bot pilots so it is never empty; human pilots always ' +
-  'get priority and bots yield as humans join. Native clients ' +
+  'get priority and bots yield as humans join. The lobby ' +
+  'count includes ambient bot pilots. Native clients ' +
   'also send UDP game datagrams on the same port (join, ping and ' +
   'heartbeat get real replies); the browser client uses the ' +
   'presence socket instead. Joining the presence socket is ' +
@@ -105,18 +172,21 @@ const ABOUT = '<!doctype html><html lang="en"><head>' +
   '<a href="/api/assets">/api/assets</a>. Server status: ' +
   '<a href="/api/status">/api/status</a>.</p>' +
   '<p>Server state is kept in .local/state/: ' +
-  'driftline-store.json (server store), driftline.json ' +
-  '(leaderboard), driftline-cache.db (engine cache) and ' +
+  'driftline-store.json (server store, with a ' +
+  'driftline-store.json.bak backup), driftline.json ' +
+  '(leaderboard), driftline-cache.db (engine cache), ' +
+  'driftline-assets.json (resource list) and ' +
   'session.dat (session export); an older engine cache may ' +
-  'remain as driftline-cache-legacy.db.</p>' +
+  'remain as driftline-cache-legacy.db. Administrator ' +
+  'settings are kept in driftline-settings.dat in the server ' +
+  'directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>' +
   '<p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a></p></body></html>';
-const ADMIN = '<!doctype html><html lang="zh"><head>' +
-  '<meta charset="utf-8"><title>Driftline 服务器后台 · Driftline' +
-  '</title></head><body><h1>Driftline 服务器后台</h1>' +
-  '<p>管理员登录。</p><form method="post" action="/admin">' +
-  '<label>口令 <input type="password" name="password"></label>' +
-  '<button type="submit">登录</button></form></body></html>';
+const ADMIN = '<!doctype html><html lang="en"><head>' +
+  '<meta charset="utf-8"><title>Driftline Admin' +
+  '</title></head><body><h1>Driftline Admin</h1>' +
+  '<p>Maintenance mode: the game engine is not running, so ' +
+  'administration is unavailable.</p></body></html>';
 
 function serveGame() {
   http.createServer((req, res) => {
@@ -136,17 +206,53 @@ function serveGame() {
       send(JSON.stringify({ scores: scores.slice(0, 20) }));
     } else if (req.url === '/leaderboard') {
       const rows = scores.slice(0, 20)
-        .map((r) => '<li>' + r.name + ' ' + r.score + '</li>').join('');
+        .map((r) => '<li>' + escapeHtml(r.name) + ' ' + r.score + '</li>').join('');
       send('<!doctype html><title>Driftline leaderboard</title>' +
         '<h1>Leaderboard</h1><ol>' + rows + '</ol>',
         'text/html; charset=utf-8');
+    } else if (req.url === '/favicon.ico') {
+      send(FAVICON, 'image/svg+xml');
+    } else if (req.url === '/assets/game.css') {
+      send(GAME_CSS, 'text/css; charset=utf-8');
+    } else if (req.url === '/assets/game.js') {
+      send(GAME_JS, 'text/javascript; charset=utf-8');
+    } else if (req.url === '/assets/arena.json') {
+      send(ARENA_JSON);
     } else if (req.url === '/admin') {
       send(ADMIN, 'text/html; charset=utf-8');
+    } else if (req.method === 'POST' &&
+        req.url.split('?')[0] === '/api/score') {
+      // 兜底服同样收分：与引擎同一排行榜文件同一格式。
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 4096) raw += c; });
+      req.on('end', () => {
+        try {
+          const data = JSON.parse(raw || '{}');
+          const name = sanitizeName(String(data.name || ''));
+          const score = parseInt(data.score, 10);
+          if (!(score >= 0 && score <= 10000000)) throw 0;
+          if (!scoreAllowed(req.socket.remoteAddress || '')) {
+            res.writeHead(429);
+            res.end();
+            return;
+          }
+          scores.push({ name, score,
+            at: Math.floor(Date.now() / 1000) });
+          scores.sort((a, b) => b.score - a.score || a.at - b.at);
+          scores = scores.slice(0, 100);
+          saveScores();
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end('{"ok":true}');
+        } catch (e) {
+          res.writeHead(400);
+          res.end();
+        }
+      });
     } else if (req.url === '/about') {
       send(ABOUT, 'text/html; charset=utf-8');
     } else {
-      res.writeHead(404);
-      res.end();
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(NOT_FOUND);
     }
   }).listen(PORT);
 }
@@ -176,18 +282,99 @@ function fetchBuf(url) {
   });
 }
 
+
+// 资源索引验签：UPDATE_KEYS 为本仓发布公钥（base64，每仓独立
+// 钥，私钥只进 CI secret）。钥未配置时清单仍走哈希硬门并明说；
+// 钥一经内嵌，验签不过一律拒绝信任清单。
+const UPDATE_KEYS = [];
+function verifyIndex(raw, sigRaw) {
+  try {
+    const env = JSON.parse(raw.toString('utf-8'));
+    const sig = JSON.parse(sigRaw.toString('utf-8'));
+    if (env.version !== 1 || sig.alg !== 'ed25519') return null;
+    if (!env.key_id || sig.key_id !== env.key_id) return null;
+    const counter = parseInt(env.rollback_counter || 0, 10);
+    const expires = parseInt(env.expires_at || 0, 10);
+    if (!(counter > 0) || !(expires > 0) || Date.now() / 1000 > expires) return null;
+    const signature = Buffer.from(sig.signature || '', 'base64');
+    for (const encoded of UPDATE_KEYS) {
+      const pub = crypto.createPublicKey({ key: Buffer.concat([
+        Buffer.from('302a300506032b6570032100', 'hex'),
+        Buffer.from(encoded, 'base64')]), format: 'der', type: 'spki' });
+      if (crypto.verify(null, raw, pub, signature)) return counter;
+    }
+  } catch (e) { return null; }
+  return null;
+}
+
+const RESOURCE_LIST = path.join(__dirname, '.local', 'state',
+  'driftline-assets.json');
+
+
 async function manifest() {
   const base = ASSET_BASE.replace(/\/$/, '');
   const url = (base.endsWith('/lib') ? base.slice(0, -4) : base) + '/assets.json';
   try {
-    const data = JSON.parse((await fetchBuf(url)).toString('utf-8'));
+    const raw = await fetchBuf(url);
+    let counter = null;
+    if (UPDATE_KEYS.length) {
+      counter = verifyIndex(raw, await fetchBuf(url + '.sig'));
+      if (counter === null) {
+        console.log('Driftline resource update: index signature check failed; refusing unverified index');
+        return {};
+      }
+      // 回滚到旧的已签清单同样拒绝：计数低于缓存即不信任。
+      const cachedCounter = parseInt(
+        cachedManifest()['_rollback_counter'] || 0, 10) || 0;
+      if (counter < cachedCounter) {
+        console.log('Driftline resource update: index rollback refused');
+        return {};
+      }
+      console.log('Driftline resource update: index verified');
+    } else {
+      console.log('Driftline resource update: signature key not configured; manifest hash check only');
+    }
+    const data = JSON.parse(raw.toString('utf-8'));
     const out = {};
     for (const a of data.assets || []) {
-      if (a && a.name && a.sha256) out[a.name] = a.sha256;
+      if (a && a.name && a.sha256) out[a.name] = String(a.sha256);
     }
+    if (counter !== null) out['_rollback_counter'] = String(counter);
     return out;
   } catch (e) {
     return {};
+  }
+}
+
+// 上次成功拉到的资源清单：清单服务抖动时仍能校验下载。
+function cachedManifest() {
+  try {
+    const data = JSON.parse(fs.readFileSync(RESOURCE_LIST, 'utf-8'));
+    const out = {};
+    for (const k of Object.keys(data)) out[k] = String(data[k]);
+    return out;
+  } catch (e) {
+    return {};
+  }
+}
+
+function cacheManifest(m) {
+  try {
+    fs.mkdirSync(path.dirname(RESOURCE_LIST),
+      { recursive: true, mode: 0o700 });
+    fs.writeFileSync(RESOURCE_LIST + '.tmp',
+      JSON.stringify(m) + '\n', { mode: 0o600 });
+    fs.chmodSync(RESOURCE_LIST + '.tmp', 0o600);
+    fs.renameSync(RESOURCE_LIST + '.tmp', RESOURCE_LIST);
+  } catch (e) { /* 缓存失败不影响启动 */ }
+}
+
+// 缓存新清单，但不抹掉旧缓存里本架构的已知好哈希：新清单
+// 暂时不含本架构条目时直接覆盖，会把回退门的已知好哈希
+// 抹掉，下次故障无引擎可回退。合并时新清单优先。
+function rememberManifest(fresh, cached) {
+  if (Object.keys(fresh).length) {
+    cacheManifest(Object.assign({}, cached, fresh));
   }
 }
 
@@ -196,38 +383,67 @@ function sha256File(p) {
 }
 
 // 引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
-// 本地文件与清单哈希不一致时重新下载，保证引擎为最新版。
+// 校验是硬门：本次清单拉不到就用上次缓存的清单；两者都没有就
+// 拒绝安装，绝不把无校验的包落到正式名。下载或校验失败时，盘
+// 上文件哈希与上次清单的已知好哈希一致才回退用它启动。
 async function updateEngine() {
   const name = 'engine-' + arch() + '.so';
-  const want = (await manifest())[name];
-  if (want && fs.existsSync(ENGINE) && sha256File(ENGINE) === want.toLowerCase()) {
+  const fresh = await manifest();
+  const cached = cachedManifest();
+  const want = (fresh[name] || cached[name] || '').toLowerCase();
+  if (want && fs.existsSync(ENGINE) && sha256File(ENGINE) === want) {
+    rememberManifest(fresh, cached);
     console.log('Driftline engine up to date');
     return ENGINE;
   }
-  console.log('Driftline resource update: downloading engine plugin');
-  // 流式落盘并边下边算哈希，避免整包进内存叠出启动峰值。
-  const digest = await new Promise((resolve, reject) => {
-    const url = ASSET_BASE.replace(/\/$/, '') + '/' + name;
-    const lib = url.startsWith('https:') ? https : http;
-    lib.get(url, { headers: { 'User-Agent': 'Driftline/1.0' } }, (resp) => {
-      if (resp.statusCode !== 200) {
-        reject(new Error('download failed: HTTP ' + resp.statusCode));
-        return;
-      }
-      const hash = crypto.createHash('sha256');
-      const out = fs.createWriteStream(ENGINE + '.part');
-      resp.on('data', (c) => hash.update(c));
-      resp.pipe(out);
-      out.on('finish', () => resolve(hash.digest('hex')));
-      out.on('error', reject);
-      resp.on('error', reject);
-    }).on('error', reject);
-  });
-  if (want && digest !== want.toLowerCase()) {
-    fs.unlinkSync(ENGINE + '.part');
-    throw new Error('engine plugin checksum mismatch');
+  if (!want) {
+    throw new Error('resource list unavailable; refusing unverified engine');
   }
-  fs.renameSync(ENGINE + '.part', ENGINE);
+  try {
+    console.log('Driftline resource update: downloading engine plugin');
+    // 流式落盘并边下边算哈希，避免整包进内存叠出启动峰值。
+    const digest = await new Promise((resolve, reject) => {
+      const url = ASSET_BASE.replace(/\/$/, '') + '/' + name;
+      const lib = url.startsWith('https:') ? https : http;
+      lib.get(url, { headers: { 'User-Agent': 'Driftline/1.0' } }, (resp) => {
+        if (resp.statusCode !== 200) {
+          reject(new Error('download failed: HTTP ' + resp.statusCode));
+          return;
+        }
+        const hash = crypto.createHash('sha256');
+        const out = fs.createWriteStream(ENGINE + '.part');
+        resp.on('data', (c) => hash.update(c));
+        resp.pipe(out);
+        out.on('finish', () => resolve(hash.digest('hex')));
+        out.on('error', reject);
+        resp.on('error', reject);
+      }).on('error', reject);
+    });
+    if (digest !== want) {
+      fs.unlinkSync(ENGINE + '.part');
+      throw new Error('engine plugin checksum mismatch');
+    }
+    const head = Buffer.alloc(4);
+    const fd = fs.openSync(ENGINE + '.part', 'r');
+    fs.readSync(fd, head, 0, 4, 0);
+    fs.closeSync(fd);
+    if (head.toString('latin1') !== '\x7fELF' ||
+        fs.statSync(ENGINE + '.part').size < 4096) {
+      fs.unlinkSync(ENGINE + '.part');
+      throw new Error('engine plugin is not a native library');
+    }
+    fs.renameSync(ENGINE + '.part', ENGINE);
+  } catch (e) {
+    const installed = (cached[name] || '').toLowerCase();
+    if (installed && fs.existsSync(ENGINE) &&
+        sha256File(ENGINE) === installed) {
+      console.log('Driftline resource update unavailable (' +
+        e.message + '); using installed engine');
+      return ENGINE;
+    }
+    throw e;
+  }
+  rememberManifest(fresh, cached);
   console.log('Driftline engine plugin installed');
   return ENGINE;
 }
@@ -236,11 +452,13 @@ async function updateEngine() {
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'plugin';
   process.env.ASSET_BASE = ASSET_BASE;
+  process.env.DRIFTLINE_UPDATE_URL = UPDATE_URL;
+  process.env.DRIFTLINE_UPDATE = process.env.DRIFTLINE_UPDATE || '1';
   const koffi = require('koffi');
   const engine = koffi.load(p);
   // 返回值是错误字符串，成功为 null。
   const boot = engine.func('const char* driftline_engine_boot(const char* profile)');
-  const bootError = boot(process.env.SERVICE_PROFILE || '');
+  const bootError = boot(process.env.DRIFTLINE_PROFILE || process.env.SERVICE_PROFILE || '');
   if (bootError) throw new Error('engine plugin failed to start: ' + bootError);
   // 插件自检：状态位异常说明引擎没有完整启动。
   let flags = 0;
@@ -253,10 +471,14 @@ function loadEngine(p) {
 }
 
 async function main() {
+  ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
   try {
-    loadEngine(await updateEngine());
+    if (process.env.DRIFTLINE_UPDATE === '0') {
+      if (!fs.existsSync(ENGINE)) throw new Error('resource update disabled by operator');
+      loadEngine(ENGINE);
+    } else loadEngine(await updateEngine());
     console.log('Driftline engine loaded; arena-1 open');
     setInterval(() => {}, 3600000);
   } catch (e) {

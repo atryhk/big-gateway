@@ -175,14 +175,8 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 		st.sim.bots = nil
 	}
 	bots := 0
-	roomBots := [3]int{}
 	if st.sim != nil {
 		bots = len(st.sim.bots)
-		for _, b := range st.sim.bots {
-			if b.room >= 0 && b.room < 3 {
-				roomBots[b.room]++
-			}
-		}
 	}
 	st.mu.Unlock()
 
@@ -197,27 +191,24 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 	if players > driftlineCapacity {
 		players = driftlineCapacity
 	}
-	rooms := []driftlineRoom{{Name: "arena-1", Players: humans + roomBots[0], Capacity: driftlineCapacity}}
-	for i := 1; i < 3; i++ {
-		if roomBots[i] > 0 {
+	// Room capacities partition the lobby capacity (16+8+8=32),
+	// so the room list and the lobby total can never disagree.
+	// Pilots fill arena-1 first, then the overflow rooms.
+	rooms := make([]driftlineRoom, 0, 3)
+	left := players
+	for i, capacity := range [3]int{16, 8, 8} {
+		n := left
+		if n > capacity {
+			n = capacity
+		}
+		if i == 0 || n > 0 {
 			rooms = append(rooms, driftlineRoom{
 				Name:     "arena-" + strconv.Itoa(i+1),
-				Players:  roomBots[i],
-				Capacity: simRoomCapacity,
+				Players:  n,
+				Capacity: capacity,
 			})
 		}
-	}
-	// Keep the room sum identical to players_online even when the
-	// capacity cap trimmed the total.
-	sum := 0
-	for _, r := range rooms {
-		sum += r.Players
-	}
-	if sum > players {
-		rooms[0].Players -= sum - players
-		if rooms[0].Players < 0 {
-			rooms[0].Players = 0
-		}
+		left -= n
 	}
 	return simSnapshot{players: players, humans: humans, bots: bots, rooms: rooms}
 }

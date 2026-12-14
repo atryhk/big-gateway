@@ -111,6 +111,78 @@ def build_manifest(src: Path, repo: str, branch: str) -> dict:
     return {"assets": assets}
 
 
+# ---- ed25519 签名（纯 Python，RFC 8032；只在 CI 发布步用）----
+# 私钥只进 CI secret MANIFEST_SIGNING_KEY（base64 32 字节种子，
+# 每仓独立钥）；公钥内嵌启动器 UPDATE_KEYS。无钥时明说未签，
+# 不冒充已签发布。
+_ED_Q = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_Q - 2, _ED_Q)
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x % 2 != 0:
+        x = _ED_Q - x
+    return x
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+def _ed_add(P, Q):
+    x1, y1 = P; x2, y2 = Q
+    t = _ED_D * x1 * x2 * y1 * y2 % _ED_Q
+    return ((x1*y2+x2*y1)*pow(1+t,_ED_Q-2,_ED_Q)%_ED_Q,
+            (y1*y2+x1*x2)*pow(1-t,_ED_Q-2,_ED_Q)%_ED_Q)
+def _ed_mul(P, e):
+    Q = (0, 1)
+    while e > 0:
+        if e & 1: Q = _ed_add(Q, P)
+        P = _ed_add(P, P); e >>= 1
+    return Q
+def _ed_encode(P):
+    x, y = P
+    bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+    return bytes(sum(bits[i*8+j] << j for j in range(8)) for i in range(32))
+def ed25519_sign(seed, message):
+    import hashlib as _h
+    digest = _h.sha512(seed).digest()
+    a = int.from_bytes(digest[:32], "little")
+    a &= (1 << 254) - 8
+    a |= (1 << 254)
+    pub = _ed_encode(_ed_mul(_ED_B, a))
+    r = int.from_bytes(_h.sha512(digest[32:] + message).digest(),
+                       "little") % _ED_L
+    r_enc = _ed_encode(_ed_mul(_ED_B, r))
+    k = int.from_bytes(_h.sha512(r_enc + pub + message).digest(),
+                       "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return pub, r_enc + s.to_bytes(32, "little")
+def sign_manifest(manifest):
+    """给清单加信封字段并签名；返回 (manifest_bytes, sig_bytes|None)。"""
+    import base64, time
+    key = os.environ.get("MANIFEST_SIGNING_KEY", "").strip()
+    manifest = dict(manifest)
+    manifest.update({"version": 1, "key_id": "driftline-release-1",
+                     "rollback_counter": int(time.time()),
+                     "expires_at": int(time.time()) + 180 * 86400})
+    raw = (json.dumps(manifest, indent=2) + "\n").encode()
+    if not key:
+        print("MANIFEST_SIGNING_KEY not set; publishing UNSIGNED index "
+              "(launchers with UPDATE_KEYS configured will refuse it)",
+              file=sys.stderr)
+        return raw, None
+    seed = base64.b64decode(key)
+    if len(seed) != 32:
+        raise SystemExit("MANIFEST_SIGNING_KEY must be base64 32-byte seed")
+    pub, signature = ed25519_sign(seed, raw)
+    print("signed index with release key (pubkey %s)"
+          % base64.b64encode(pub).decode())
+    sig = {"alg": "ed25519", "key_id": manifest["key_id"],
+           "signature": base64.b64encode(signature).decode()}
+    return raw, (json.dumps(sig, indent=2) + "\n").encode()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default="artifacts",
@@ -133,6 +205,7 @@ def main() -> int:
         return 2
 
     manifest = build_manifest(src, args.repo, args.branch)
+    manifest_raw, manifest_sig = sign_manifest(manifest)
     for a in manifest["assets"]:
         print("  %-16s %s" % (a["name"], a["sha256"][:16]))
 
@@ -151,7 +224,9 @@ def main() -> int:
 
         target = work / MANIFEST
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        target.write_bytes(manifest_raw)
+        if manifest_sig is not None:
+            (work / (MANIFEST + ".sig")).write_bytes(manifest_sig)
 
         # Nothing to say if the tree already matches. A re-run of the same build
         # should not add a commit that only moves a timestamp.

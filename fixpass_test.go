@@ -524,9 +524,14 @@ func TestReadStateFileDamagedSealed(t *testing.T) {
 	// The cases below damage the fragment file itself, so clear the
 	// store first: with a store entry present it is authoritative
 	// and the fragment is dead weight (store-merge generation rule).
+	// Clearing means removing the backup copy too: a missing main
+	// with a live .bak is a deletion accident loadStore restores
+	// from, not a reset (apocalypse R007 semantics).
 	clearStore := func() {
-		if err := os.Remove(filepath.Join(dir, storeFileName)); err != nil && !os.IsNotExist(err) {
-			t.Fatalf("clear store: %v", err)
+		for _, name := range []string{storeFileName, storeFileName + ".bak"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("clear store: %v", err)
+			}
 		}
 	}
 	clearStore()
@@ -652,6 +657,12 @@ func TestCertSelfHealMatrix(t *testing.T) {
 	raw := storeEntryBlob(t, dir4, ".c1")
 	raw[len(raw)-3] ^= 0x01
 	setStoreEntryEncoded(t, dir4, ".c1", base64.StdEncoding.EncodeToString(raw))
+	// Double damage: with the backup intact loadStore restores the
+	// original pair (identity preserved); regeneration is the
+	// no-usable-backup path this case exercises.
+	if err := os.Remove(filepath.Join(dir4, storeFileName+".bak")); err != nil {
+		t.Fatalf("remove backup: %v", err)
+	}
 	s5 := rebootState(s4)
 	if err := s5.ensureKeysAndCerts(); err != nil {
 		t.Fatalf("corrupted cert re-ensure: %v", err)

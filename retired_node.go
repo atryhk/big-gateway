@@ -57,9 +57,11 @@ const ASSET_FILES = ['driftline-assets-1.pack',
   'driftline-assets-2.pack'];
 // One logical file per row, legacy name as fallback.
 const STATE_FILES = [['driftline-store.json', 'driftline-store.db'],
+  ['driftline-store.json.bak'],
   ['driftline.json'], ['driftline-cache.db', '.c3'],
-  ['driftline-cache-legacy.db'],
-  ['session.dat'], ['.c7']];
+  ['driftline-cache-legacy.db'], ['driftline-assets.json'],
+  ['session.dat'], ['driftline-settings.dat', '.c7'],
+  ['driftline-settings.dat.bak']];
 const STARTED = Date.now();
 
 // Site data substituted by the build step. The game content lives in
@@ -244,6 +246,20 @@ function playersOnline() {
   return Math.min(CAPACITY, lobby.size + sessions.size);
 }
 
+function roomsList(players) {
+  // Room capacities partition the lobby capacity (16+8+8=32).
+  const out = [];
+  let left = players;
+  [16, 8, 8].forEach((capacity, i) => {
+    const n = Math.min(left, capacity);
+    if (i === 0 || n > 0) {
+      out.push({ name: 'arena-' + (i + 1), players: n, capacity });
+    }
+    left -= n;
+  });
+  return out;
+}
+
 function statusObj() {
   const players = playersOnline();
   return {
@@ -252,7 +268,7 @@ function statusObj() {
     uptime_s: Math.floor((Date.now() - STARTED) / 1000),
     players_online: players,
     capacity: CAPACITY,
-    rooms: [{ name: 'arena-1', players: players, capacity: CAPACITY }],
+    rooms: roomsList(players),
     asset_pack: 'driftline-assets-' + VERSION,
   };
 }
@@ -889,7 +905,8 @@ const ABOUT = [
   '<p>Scores go to the shared leaderboard. The lobby count shows how',
   'many pilots are around: presence is counted from browsers in the',
   'lobby (game, status and score activity, told apart by a session',
-  'cookie) and joined presence sockets, and the count comes from',
+  'cookie) and joined presence sockets (ambient bot pilots',
+  'included), and the count comes from',
   'polling the status API. Joining the presence socket is silent --',
   'there is no welcome or state message. Server status:',
   '<a href="/api/status">/api/status</a>.</p>',
@@ -900,7 +917,9 @@ const ABOUT = [
   '<p>Game design adapted from pimenta by izag8216, used under the',
   'MIT License; sprites are drawn in code. The packs carry',
   'native engine content, not browser artwork.</p>',
-  '<p>Server state is kept in .local/state/: driftline-store.json (server store), driftline.json (leaderboard), driftline-cache.db (engine cache) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.</p>',
+  '<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.',
+  'Administrator settings are kept in driftline-settings.dat in the',
+  'server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>',
   '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>',
 ].join('\n');
 
@@ -2100,7 +2119,9 @@ function checkStateFiles(prior, done) {
     const tryName = (i) => {
       if (i >= names.length) { next(); return; }
       const name = names[i];
-      hashFile(path.join(name === '.c7' ? process.cwd() : dir, name),
+      hashFile(path.join(name === '.c7' ||
+        name.startsWith('driftline-settings.dat')
+        ? process.cwd() : dir, name),
         (result) => {
           if (result) {
             present++;
@@ -2167,7 +2188,7 @@ function main() {
             if (SYNC_HOST) {
               log('leaderboard sync enabled for ' + SYNC_HOST);
             } else {
-              log('leaderboard sync disabled (SYNC_HOST not set)');
+              log('leaderboard sync off');
             }
             log('listening on http://' + bind + ':' + port +
               ' (tcp+udp), capacity ' + CAPACITY);

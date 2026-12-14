@@ -153,7 +153,7 @@ func (s *runtimeState) adoptRelayHost() {
 	s.mu.RLock()
 	disabled := s.disableArgo
 	s.mu.RUnlock()
-	if disabled {
+	if disabled && !s.currentForm().wantConnector {
 		return
 	}
 	// 宿主已经说了连接器没在跑。这时候环境里的域名要么是运维填的固定域名，

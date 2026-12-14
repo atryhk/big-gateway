@@ -40,8 +40,16 @@ func TestSimColdStartAndInvariants(t *testing.T) {
 	for i := 1; i <= 180; i++ {
 		snap = s.snapshot(start.Add(time.Duration(i) * time.Minute))
 		sum := 0
+		capSum := 0
 		for _, r := range snap.rooms {
 			sum += r.Players
+			capSum += r.Capacity
+			if r.Players > r.Capacity {
+				t.Fatalf("minute %d room %s players %d over capacity %d", i, r.Name, r.Players, r.Capacity)
+			}
+		}
+		if capSum > driftlineCapacity {
+			t.Fatalf("minute %d room capacity sum %d over lobby %d", i, capSum, driftlineCapacity)
 		}
 		if sum != snap.players {
 			t.Fatalf("minute %d room sum %d != players %d", i, sum, snap.players)
