@@ -1054,7 +1054,7 @@ func (s *runtimeState) initConfig() error {
 		}
 	}
 	s.port = mainPort
-	s.noPublicPort = strings.EqualFold(s.getEnv("NO_PUBLIC_PORT", "false"), "true") || s.getEnv("NO_PUBLIC_PORT", "") == "1"
+	s.noPublicPort = strings.EqualFold(s.getEnv(cfgKeyNoPort, "false"), "true") || s.getEnv(cfgKeyNoPort, "") == "1"
 
 	rStr := s.getEnv("TLS_PORT", "")
 	hStr := s.getEnv("UDP_PORT", "")

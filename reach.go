@@ -129,9 +129,9 @@ const (
 func (r argoRole) String() string {
 	switch r {
 	case rolePanelOnly:
-		return "panel-only"
+		return roleLabelSolo
 	case rolePanelHook:
-		return "panel+hook"
+		return roleLabelCombo
 	case roleNodePanel:
 		return "node+panel"
 	case roleNodeOnly:
@@ -183,12 +183,12 @@ func normNodeSwitch(v string) string {
 }
 
 func reachSettingIllegal(s *runtimeState) bool {
-	for _, k := range []string{"DIRECT_MODE", "PANEL_MODE"} {
+	for _, k := range []string{cfgKeyDirect, cfgKeyPanel} {
 		v := strings.TrimSpace(s.getEnv(k, ""))
 		if v == "" {
 			continue
 		}
-		if k == "DIRECT_MODE" {
+		if k == cfgKeyDirect {
 			if _, ok := normDirectMode(v); !ok {
 				return true
 			}
@@ -485,7 +485,7 @@ func deriveForm(in reachFormInput) reachForm {
 			return false, "direct-mode-relay"
 		}
 		if in.noPublicPort && !in.directModeSet {
-			return false, "no-public-port"
+			return false, cutReasonManualPort
 		}
 		if directMode == "direct" {
 			return true, ""
@@ -1183,9 +1183,9 @@ func (s *runtimeState) currentFormInput() reachFormInput {
 	r.mu.Unlock()
 	in.observeDone = elapsed >= reachObserveWindow &&
 		(due.IsZero() || !now.Before(due))
-	in.directMode, in.directModeSet = normDirectMode(s.getEnv("DIRECT_MODE", ""))
-	in.panelMode, _ = normPanelMode(s.getEnv("PANEL_MODE", ""))
-	in.panelModeConsole = s.envSourceLayer("PANEL_MODE") == "console"
+	in.directMode, in.directModeSet = normDirectMode(s.getEnv(cfgKeyDirect, ""))
+	in.panelMode, _ = normPanelMode(s.getEnv(cfgKeyPanel, ""))
+	in.panelModeConsole = s.envSourceLayer(cfgKeyPanel) == "console"
 	in.nodeTCP = normNodeSwitch(s.getEnv("NODE_TCP", ""))
 	in.nodeUDP = normNodeSwitch(s.getEnv("NODE_UDP", ""))
 	in.nodeWS = normNodeSwitch(s.getEnv("NODE_WS", ""))

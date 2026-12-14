@@ -333,7 +333,7 @@ func (s *runtimeState) configuredRelayValue(key string) string {
 		return strings.TrimSpace(v)
 	}
 	v := strings.TrimSpace(s.getEnv(key, ""))
-	if key == "PUBLIC_HOST" && strings.HasSuffix(strings.ToLower(v), ".trycloudflare.com") {
+	if key == "PUBLIC_HOST" && strings.HasSuffix(strings.ToLower(v), quickTunnelSuffix) {
 		return ""
 	}
 	return v
@@ -718,8 +718,8 @@ func adminFields(scope string) []adminField {
 			{"PUBLIC_HOST", "中继固定域名", "text", nil, "实质：固定隧道域名，与凭据成对；直接填写并保存即切换并自动重连，无需先关中继；清空并保存回到临时域名。", false},
 			{"NODE_HOST", "手动入口 IP/域名", "text", nil, "实质：直连节点公布的入口地址，手动填写优先于自动探测（出入口 IP 不同时填入口）；留空自动探测。保存即生效。", false},
 			{"NODE_PORT", "手动入口端口", "text", nil, "实质：直连节点公布的入口端口，NAT/面板映射端口与监听端口不同时填写；留空用监听端口。保存即生效。", false},
-			{"DIRECT_MODE", "直连档位", "select", []string{"auto", "direct", "relay"}, "实质：auto=按判定，direct=强制直连不自动砍，relay=强制只隧道停直连。保存即生效。", false},
-			{"PANEL_MODE", "面板入口档位", "select", []string{"auto", "direct", "relay", "off"}, "实质：auto=按判定兜底，direct=只直连，relay=只CF面板入口，off=关闭兜底。保存即生效。", false},
+			{cfgKeyDirect, "直连档位", "select", []string{"auto", "direct", "relay"}, "实质：auto=按判定，direct=强制直连不自动砍，relay=强制只隧道停直连。保存即生效。", false},
+			{cfgKeyPanel, "面板入口档位", "select", []string{"auto", "direct", "relay", "off"}, "实质：auto=按判定兜底，direct=只直连，relay=只CF面板入口，off=关闭兜底。保存即生效。", false},
 			{"NODE_TCP", "直连TCP节点", "select", []string{"auto", "on", "off"}, "实质：REALITY 节点开关，on=强制开压判定，off=停用。保存即生效。", false},
 			{"NODE_UDP", "直连UDP节点", "select", []string{"auto", "on", "off"}, "实质：HY2 节点开关，on=强制开压判定，off=停用。保存即生效。", false},
 			{"NODE_WS", "隧道WS节点", "select", []string{"auto", "on", "off"}, "实质：隧道 WS 节点开关，on=请求节点隧道，off=不建不公布（面板可仍走隧道）。保存即生效。", false},
@@ -780,7 +780,7 @@ func (s *runtimeState) adminFieldValue(f adminField) string {
 // assigned at runtime, as opposed to a fixed hostname the operator
 // configured.
 func isTempRelayHost(host string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), ".trycloudflare.com")
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), quickTunnelSuffix)
 }
 
 // tempRelayHost returns the live quick-tunnel hostname, or "" when
@@ -963,15 +963,15 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	// Snapshot reach keys before the save: the form always submits
 	// them, and an unrelated save must not become a manual
 	// applyForm(true) that bypasses auto-switch rate limiting.
-	reachKeys := []string{"DIRECT_MODE", "PANEL_MODE", "NODE_TCP", "NODE_UDP",
+	reachKeys := []string{cfgKeyDirect, cfgKeyPanel, "NODE_TCP", "NODE_UDP",
 		"NODE_WS", "NODE_HOST", "NODE_PORT", "DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE"}
 	reachBefore := make(map[string]string, len(reachKeys))
 	for _, k := range reachKeys {
 		v := s.getEnv(k, "")
 		switch k {
-		case "DIRECT_MODE":
+		case cfgKeyDirect:
 			v, _ = normDirectMode(v)
-		case "PANEL_MODE":
+		case cfgKeyPanel:
 			v, _ = normPanelMode(v)
 		case "NODE_TCP", "NODE_UDP", "NODE_WS":
 			v = normNodeSwitch(v)
@@ -1056,10 +1056,10 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			restart = true
 		}
 		switch f.key {
-		case "DIRECT_MODE":
+		case cfgKeyDirect:
 			v, _ = normDirectMode(v)
 			updates[f.key] = v
-		case "PANEL_MODE":
+		case cfgKeyPanel:
 			v, _ = normPanelMode(v)
 			updates[f.key] = v
 		case "NODE_TCP", "NODE_UDP", "NODE_WS":

@@ -265,7 +265,7 @@ func notifyTime(now time.Time) string {
 // (split out so tests can pin the clock).
 func (s *runtimeState) notifyIdentityAt(now time.Time) string {
 	name, form, host := s.notifyParts()
-	return "🐭 实例: " + name + " · 形态: " + form +
+	return notifyMarkPrefix + name + " · 形态: " + form +
 		" · 主机: " + host + " · 时间: " + notifyTime(now)
 }
 
@@ -274,11 +274,11 @@ func (s *runtimeState) notifyIdentityAt(now time.Time) string {
 // disposition (auto-rotated, nodes/tunnel untouched).
 func (s *runtimeState) honeypotCardAt(now time.Time, rotated bool) string {
 	name, form, host := s.notifyParts()
-	lock := "🔐 已换锁，旧令牌宽限24小时，节点隧道照常，猫抓空啦"
+	lock := alertLockLine
 	if !rotated {
 		lock = "🔐 蜜罐已换新，节点隧道照常（未设订阅令牌，未自动轮换）"
 	}
-	return "🐭💨 猫翻内存，鼠跑啦！\n" +
+	return alertHeadLine +
 		"📍 " + html.EscapeString(name) + " · " + html.EscapeString(form) + "\n" +
 		"🌐 " + html.EscapeString(host) + " · " + notifyTime(now) + "\n" +
 		lock

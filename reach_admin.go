@@ -66,12 +66,12 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 		fmt.Fprintf(&b, ` <span class="warn">手动档位 %s</span>`, html.EscapeString(in.directMode))
 	}
 	if s.noPublicPort && in.directModeSet {
-		b.WriteString(` <span class="muted">NO_PUBLIC_PORT 已被 DIRECT_MODE 覆盖</span>`)
+		b.WriteString(` <span class="muted">` + noPortOverriddenNote + `</span>`)
 	}
 	if reachSettingIllegal(s) {
 		b.WriteString(` <span class="bad">有档位值拼写不合法，已按自动处理（不会因此砍节点）</span>`)
 	}
-	b.WriteString(`<p class="muted">哨兵猫眼：`)
+	b.WriteString(`<p class="muted">` + watchLabel)
 	if tcpV == verdictUnknown && observeElapsed < reachObserveWindow {
 		fmt.Fprintf(&b, "睁眼观察中，还剩约 %d 分钟", int((reachObserveWindow-observeElapsed)/time.Minute)+1)
 	} else {
@@ -144,7 +144,7 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 			// tunnel, so never render a panel entrance URL here.
 			state = "隧道域名 https://" + argoDomain + "（节点专用，面板入口不经隧道）"
 		case tunnelUp && argoDomain != "":
-			state = "鼠洞入口 https://" + argoDomain + s.adminSecretPath()
+			state = tunnelDoorPrefix + argoDomain + s.adminSecretPath()
 		case hardConnectorFailure(linkFail):
 			state = "连接器硬失败（" + linkFail + "），不会自动重试，面板兜底不可用"
 		case linkFail == "off":
@@ -156,7 +156,7 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 		}
 		fmt.Fprintf(&b, `<p class="muted">面板入口（%s）：%s</p>`,
 			html.EscapeString(f.role.String()), html.EscapeString(state))
-		if strings.HasSuffix(argoDomain, ".trycloudflare.com") {
+		if strings.HasSuffix(argoDomain, quickTunnelSuffix) {
 			b.WriteString(`<p class="muted">临时隧道域名重启会变；固定隧道可稳定入口。</p>`)
 		}
 	}
@@ -264,7 +264,7 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 	case f.runWS:
 		wsState = "未公布：引擎入站未确认"
 	}
-	b.WriteString(`<div class="rcard"><h3>鼠洞 · 隧道 WS</h3><p class="muted">` +
+	b.WriteString(`<div class="rcard"><h3>` + tunnelCardTitle + `</h3><p class="muted">` +
 		html.EscapeString(reachWSLabel(s)) + ` · ` + html.EscapeString(wsState) +
 		` · 角色 ` + html.EscapeString(f.role.String()) + `</p>`)
 	b.WriteString(s.reachNodeControls(base, csrf, "ws", in.nodeWS))
@@ -273,7 +273,7 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 		b.WriteString(`<p class="muted">伪装接收面：运行中</p>`)
 	}
 	// Record corner: only finished facts, exact counts.
-	b.WriteString(`<p class="muted">藏得住，跑得快，连得上 · 邻居鼠 100 轮已收官 · AI 法庭 100 局已收官 · 末日鼠 107 有效轮已收官（111 台账行，6 缺陷已修复·本地未推）</p>`)
+	b.WriteString(`<p class="muted">` + recordLine + `</p>`)
 	return b.String()
 }
 
@@ -357,8 +357,8 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 			state = "手动停用"
 		case "direct-mode-relay":
 			state = "手动档位只隧道，已停用"
-		case "no-public-port":
-			state = "由 NO_PUBLIC_PORT 手动停用，可强制开"
+		case cutReasonManualPort:
+			state = noPortCutLabel
 		case "direct-disabled":
 			state = "直连未启用（策略关闭）"
 		case "not-compiled":
@@ -440,11 +440,11 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		resultTitle, resultBody, resultLoc = "检测已开始", "检测进行中，稍后刷新本页看结果。", base+"?saved=queued"
 	case "panel-mode":
 		mode, ok := normPanelMode(value)
-		if !ok || s.envManaged("PANEL_MODE") {
+		if !ok || s.envManaged(cfgKeyPanel) {
 			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
 				"<p class=\"err\">档位不合法或由环境变量接管。</p>"), nil, keep)
 		}
-		if err := save(map[string]string{"PANEL_MODE": mode}); err != nil {
+		if err := save(map[string]string{cfgKeyPanel: mode}); err != nil {
 			return s.adminWrite(bw, req, 500, adminPage("保存失败",
 				"<p class=\"err\">保存失败。</p>"), nil, keep)
 		}
