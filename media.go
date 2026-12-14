@@ -204,6 +204,12 @@ func mediaIPBlocked(ip net.IP) bool {
 	if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
 		return true // 2001:db8::/32 documentation
 	}
+	if ip[0] == 0x20 && ip[1] == 0x02 {
+		return true // 2002::/16 6to4 embeds an IPv4 address
+	}
+	if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00 {
+		return true // 2001::/32 Teredo embeds an IPv4 address
+	}
 	return false
 }
 
@@ -839,7 +845,6 @@ func (s *runtimeState) mediaStatsJSON() []byte {
 	return raw
 }
 
-
 // mediaDivisionCard is the in-console traffic-division card:
 // entry link, honest rerouting gauge from real media bytes, and
 // the plain statement that node bytes are not measured here.
@@ -862,7 +867,8 @@ func (s *runtimeState) mediaDivisionCard() string {
 	}
 	items := len(st.Items)
 	rt.mu.Unlock()
-	entry := s.mediaSignedPath("enter", "library", 30*24*time.Hour)
+	entry := "/media/enter?" +
+		s.mediaSignedPath("entry", "desk", 30*24*time.Hour)
 	var b strings.Builder
 	b.WriteString(`<div class="card"><label>媒体取回台 · 流量分工</label>`)
 	b.WriteString(`<p class="note">库里 ` + strconv.Itoa(items) +

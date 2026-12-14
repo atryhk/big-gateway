@@ -293,9 +293,9 @@ fi
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.
 if [ "$PLAIN_ENGINE" = "1" ]; then
-	ABI_SYMS="driftline_engine_boot driftline_engine_shutdown driftline_engine_diag driftline_engine_status driftline_engine_register_path"
+	ABI_SYMS="driftline_engine_boot driftline_engine_shutdown driftline_engine_diag driftline_engine_status driftline_engine_register_path driftline_engine_abi_version driftline_engine_slot_health"
 else
-	ABI_SYMS="rt0 rt1 rt2 rt3"
+	ABI_SYMS="rt0 rt1 rt2 rt3 rt4"
 fi
 for sym in $ABI_SYMS; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
@@ -304,7 +304,7 @@ for sym in $ABI_SYMS; do
 	fi
 done
 if [ "$PLAIN_ENGINE" = "1" ]; then
-	for sym in rt0 rt1 rt2 rt3; do
+	for sym in rt0 rt1 rt2 rt3 rt4; do
 		if nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 			echo "FATAL: $sym must stay local in the plain engine $OUT" >&2
 			exit 1

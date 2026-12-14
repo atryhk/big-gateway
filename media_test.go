@@ -1,8 +1,10 @@
 package main
 
 import (
+	"html"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ func TestMediaSSRFTable(t *testing.T) {
 		"http://[::ffff:127.0.0.1]/x", "ftp://example.com/x",
 		"https://user:pass@example.com/x", "https://example.com:22/x",
 		"https://example.com:6379/x", "http://0.0.0.0/x", "http://224.0.0.1/x",
+		"http://[2002:7f00:1::]/x", "http://[2001:0:7f00:1::]/x",
 	}
 	for _, raw := range blocked {
 		u, _ := url.Parse(raw)
@@ -68,6 +71,26 @@ func TestMediaDefaultOffAndSign(t *testing.T) {
 	resp = driftRespond(t, s, "GET", "/media", "192.0.2.40:1", nil, "")
 	if !strings.Contains(resp, "Media library") {
 		t.Fatalf("/media while on missing face: %.120q", resp)
+	}
+	// Console entry link must round-trip through the verifier:
+	// same scope/id and a real /media/enter path.
+	card := s.mediaDivisionCard()
+	i := strings.Index(card, "/media/enter?sig=")
+	if i < 0 {
+		t.Fatalf("division card entry link broken: %.160q", card)
+	}
+	// Browsers unescape the hidden input value on copy.
+	link := html.UnescapeString(card[i:])
+	if j := strings.IndexAny(link, "\"< "); j >= 0 {
+		link = link[:j]
+	}
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp2, _ := strconv.ParseInt(u.Query().Get("exp"), 10, 64)
+	if !s.mediaVerify("entry", "desk", u.Query().Get("sig"), exp2) {
+		t.Fatal("division card entry sig does not verify")
 	}
 	resp = driftRespond(t, s, "GET", "/media/desk", "192.0.2.40:1", nil, "")
 	if !strings.Contains(resp, "404") {

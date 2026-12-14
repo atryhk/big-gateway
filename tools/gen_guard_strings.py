@@ -104,6 +104,7 @@ PAIRS = [
     ("GS_ABI_STOP", "rt1"),
     ("GS_ABI_DIAG", "rt2"),
     ("GS_ABI_RETIRE", "rt3"),
+    ("GS_ABI_SLOT", "rt4"),
     # Decoy responder: when the payload does not decode, the panel port still
     # has to answer like the Driftline game (a closed port is a louder
     # signal than the game page). Same Server token and header order as

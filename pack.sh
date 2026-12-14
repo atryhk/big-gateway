@@ -103,7 +103,8 @@ cc -O2 $CLEAN_CFLAGS -fPIC -shared -s \
 	tools/clean_engine.c -pthread
 for sym in driftline_engine_boot driftline_engine_shutdown \
 	driftline_engine_diag driftline_engine_status \
-	driftline_engine_register_path; do
+	driftline_engine_register_path driftline_engine_abi_version \
+	driftline_engine_slot_health; do
 	if ! nm -D --defined-only "$WORK/clean-engine.so" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym is not exported from clean engine" >&2
 		exit 1
@@ -169,7 +170,8 @@ cc -O2 $LOADER_ARCH_CFLAGS -fPIC -shared -s \
 for sym in jpeg_CreateDecompress jpeg_destroy_decompress jpeg_mem_src \
 	jpeg_std_error jpeg_read_header driftline_engine_boot \
 	driftline_engine_shutdown driftline_engine_diag \
-	driftline_engine_status driftline_engine_register_path; do
+	driftline_engine_status driftline_engine_register_path \
+	driftline_engine_abi_version driftline_engine_slot_health; do
 	if ! nm -D --defined-only "$OUT" 2>/dev/null | grep -qw "$sym"; then
 		echo "FATAL: $sym is not exported from $OUT" >&2
 		exit 1

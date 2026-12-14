@@ -1,7 +1,7 @@
 {
   "name": "service-host",
   "version": "1.0.0",
-  "description": "Node.js host for the packed runtime",
+  "description": "Node.js host for the Driftline game server",
   "main": "index.js",
   "private": true,
   "scripts": {
@@ -11,7 +11,6 @@
     "node": ">=16"
   },
   "dependencies": {
-    "fzstd": "^0.1.1",
     "koffi": "^3.4.0"
   }
 }

@@ -143,7 +143,7 @@ jobs:
           python3 tools/check_workflow_paths.py
 
       - name: Probe face checklist (fallback routes/assets)
-        run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger
+        run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher
 
       - name: Every check script is called somewhere
         # M8 already happened once: eight product checks were listed in the

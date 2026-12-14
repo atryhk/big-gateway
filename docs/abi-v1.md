@@ -22,5 +22,8 @@ new entries only. `rt0/rt1/rt2/rt3` are internal names, not ABI.
 | `driftline_engine_abi_version() C.int` | Returns 2. Absent symbol = v1 engine; launchers must treat absence as v1, and refuse versions they do not understand rather than guessing. |
 | `driftline_engine_slot_health() C.int` | 0 down, 1 running-but-degraded, 2 ready. Read-only mapping of existing readiness state; no parameters, no secrets cross the ABI. |
 
-Packed builds report the same version in the diag object
-(`abi` field) until the loader grows optional-symbol lookup.
+Every form exports both v2 entries: plain/offline directly
+(`engine_abi.go`), packed builds through the loader, which
+forwards slot health to the core's `rt4` entry (absent in an
+older core, the loader reports 1 once loaded, 0 before). The
+clean engine exports both as well.

@@ -185,6 +185,12 @@ jobs:
           fi
           grep -q '"--metrics", "127.0.0.1:0"' tunnelwrap/main.go
           grep -q '"--autoupdate-freq", "240000h"' tunnelwrap/main.go
+          # --no-autoupdate is fake-off upstream: it resets the
+          # check freq to 24h and still queries the update host.
+          if grep -q '"--no-autoupdate"' tunnelwrap/main.go; then
+            echo '::error::--no-autoupdate reintroduces daily update checks'
+            exit 1
+          fi
       - name: Launcher syntax and gates
         run: |
           set -euo pipefail

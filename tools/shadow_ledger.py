@@ -53,12 +53,15 @@ def arena_parts():
         j = rest.find("</script>", i)
         js = rest[i + 8:j]
         rest = rest[:i] + "@@GAME_JS@@" + rest[j + 9:]
+    ver = hashlib.sha256(("\n".join(styles) + js).encode(
+        "utf-8")).hexdigest()[:8]
     shell = rest.replace(
         "</head>",
-        '<link rel="stylesheet" href="/assets/arena.css"></head>', 1)
+        '<link rel="stylesheet" href="/assets/arena.css?v=%s">'
+        '</head>' % ver, 1)
     shell = shell.replace(
         "@@GAME_JS@@",
-        '<script src="/assets/arena.js"></script>', 1)
+        '<script src="/assets/arena.js?v=%s"></script>' % ver, 1)
     return shell, "\n".join(styles), js
 
 

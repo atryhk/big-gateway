@@ -464,48 +464,40 @@ async function updateEngine() {
           return;
         }
         const hash = crypto.createHash('sha256');
-        if (engineFd >= 0) {
-          resp.on('data', (c) => {
-            hash.update(c); fs.writeSync(engineFd, c);
-          });
-          resp.on('end', () => resolve(hash.digest('hex')));
-        } else {
-          const out = fs.createWriteStream(ENGINE + '.part');
-          resp.on('data', (c) => hash.update(c));
-          resp.pipe(out);
-          out.on('finish', () => resolve(hash.digest('hex')));
-          out.on('error', reject);
-        }
+        // tee .part 校验后落盘 (assets账/重启复用); 加载走 memfd。
+        const partFd = fs.openSync(ENGINE + '.part', 'w');
+        resp.on('data', (c) => {
+          hash.update(c); fs.writeSync(partFd, c);
+          if (engineFd >= 0) fs.writeSync(engineFd, c);
+        });
+        resp.on('end', () => {
+          fs.closeSync(partFd); resolve(hash.digest('hex'));
+        });
         resp.on('error', reject);
       }).on('error', reject);
     });
     const rejectPkg = (msg) => {
       if (engineFd >= 0) { fs.closeSync(engineFd); engineFd = -1; }
-      else fs.unlinkSync(ENGINE + '.part');
+      try { fs.unlinkSync(ENGINE + '.part'); } catch (e) {}
       throw new Error(msg);
     };
     if (digest !== want) rejectPkg('engine plugin checksum mismatch');
     const head = Buffer.alloc(4);
-    let size;
-    if (engineFd >= 0) {
-      fs.readSync(engineFd, head, 0, 4, 0);
-      size = fs.fstatSync(engineFd).size;
-    } else {
-      const fd = fs.openSync(ENGINE + '.part', 'r');
-      fs.readSync(fd, head, 0, 4, 0);
-      fs.closeSync(fd);
-      size = fs.statSync(ENGINE + '.part').size;
-    }
-    if (head.toString('latin1') !== '\x7fELF' || size < 4096) {
+    const fd = fs.openSync(ENGINE + '.part', 'r');
+    fs.readSync(fd, head, 0, 4, 0); fs.closeSync(fd);
+    if (head.toString('latin1') !== '\x7fELF' ||
+        fs.statSync(ENGINE + '.part').size < 4096) {
       rejectPkg('engine plugin is not a native library');
     }
+    fs.renameSync(ENGINE + '.part', ENGINE);
     if (engineFd >= 0) {
       rememberManifest(fresh, cached);
       console.log('Driftline engine plugin installed');
       return '/proc/self/fd/' + engineFd;
     }
-    fs.renameSync(ENGINE + '.part', ENGINE);
   } catch (e) {
+    if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (err) {} engineFd = -1; }
+    try { fs.unlinkSync(ENGINE + '.part'); } catch (err) {}
     const installed = (cached[name] || '').toLowerCase();
     if (installed && fs.existsSync(ENGINE) &&
         sha256File(ENGINE) === installed) {
@@ -549,7 +541,7 @@ async function main() {
   console.log('ambient bot pilots keep rooms warm; humans first');
   tickPlayers();
   // 先绑端口服务游戏面，后台下载引擎（关监听后引擎自绑）。
-  let srv = serveGame();
+  let srv = serveGame(), srvClosed = false;
   let delay = 15000, fails = 0;
   for (;;) {
     try {
@@ -560,6 +552,7 @@ async function main() {
         }
       } else enginePath = await updateEngine();
       await new Promise((r) => srv.close(r));
+      srvClosed = true;
       loadEngine(enginePath);
       console.log('Driftline engine loaded; arena-1 open');
       setInterval(() => {}, 3600000);
@@ -576,7 +569,8 @@ async function main() {
       console.log('Driftline resource update: ' + e.message +
         ' (attempt ' + fails + '); serving game only, retry in ' +
         Math.round(wait / 1000) + 's');
-      srv = serveGame();
+      // 只有已 close 才重建监听, 防重绑 EADDRINUSE 自杀。
+      if (srvClosed) { srv = serveGame(); srvClosed = false; }
       delay = Math.min(delay * 2, 900000);
       await new Promise((r) => setTimeout(r, wait));
     }

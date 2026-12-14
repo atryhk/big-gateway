@@ -552,25 +552,29 @@ def update_engine():
         print("Driftline engine up to date", flush=True)
         return ENGINE
     if not want:
-        raise RuntimeError(
-            "resource list unavailable; refusing unverified engine")
+        raise RuntimeError("resource list unavailable; refusing unverified engine")
+    fd, tmp = None, ENGINE + ".part"
     try:
         print("Driftline resource update: downloading engine plugin", flush=True)
-        try:
-            fd = os.memfd_create("driftline-engine.so", 0x0001 | 0x0002)
-        except (AttributeError, OSError):
-            fd = None
+        try: fd = os.memfd_create("driftline-engine.so", 0x0001 | 0x0002)
+        except (AttributeError, OSError): fd = None
         digest, tmp = hashlib.sha256(), ENGINE + ".part"
         req = urllib.request.Request(ASSET_BASE.rstrip("/") + "/" + name,
                                      headers={"User-Agent": "Driftline/1.0"})
-        handle = os.fdopen(fd, "wb") if fd is not None else open(tmp, "wb")
-        with urllib.request.urlopen(req, timeout=120) as resp, handle:
+        # closefd=False 防 with 关 memfd 致 pread EBADF; tee .part
+        # 校验后落盘正式名 (assets账/ENGINE_PATH/重启复用), 加载走 memfd。
+        handle = os.fdopen(fd, "wb", closefd=False) if fd is not None else None
+        with urllib.request.urlopen(req, timeout=120) as resp, \
+                open(tmp, "wb") as disk:
             for chunk in iter(lambda: resp.read(256 << 10), b""):
-                digest.update(chunk); handle.write(chunk)
+                digest.update(chunk); disk.write(chunk)
+                if handle is not None: handle.write(chunk)
+            if handle is not None: handle.flush(); handle.close()
         def _reject(kind, msg):
-            os.close(fd) if fd is not None else os.unlink(tmp)
-            _supply_kind[0] = kind
-            raise RuntimeError(msg)
+            if fd is not None: os.close(fd)
+            try: os.unlink(tmp)
+            except OSError: pass
+            _supply_kind[0] = kind; raise RuntimeError(msg)
         if digest.hexdigest() != want:
             _reject("checksum_mismatch", "engine plugin checksum mismatch")
         if fd is not None:
@@ -583,11 +587,17 @@ def update_engine():
             _reject("bad_package", "engine plugin is not a native library")
         if fd is not None:
             _engine_fd.append(fd)  # 描述符与进程同寿，加载后不关
+            os.replace(tmp, ENGINE)  # 已校验插件落盘, 重启直接复用
             _remember_manifest(manifest, cached)
             print("Driftline engine plugin installed", flush=True)
             return "/proc/self/fd/%d" % fd
         os.replace(tmp, ENGINE)
     except Exception as exc:
+        if fd is not None and fd not in _engine_fd:
+            try: os.close(fd)
+            except OSError: pass
+        try: os.unlink(tmp)
+        except OSError: pass
         installed = (cached.get(name) or "").lower()
         if installed and os.path.isfile(ENGINE) \
                 and _sha256(ENGINE) == installed:
@@ -601,17 +611,14 @@ def update_engine():
 def load_engine(path):
     """普通加载引擎插件；插件内部完成后续组装。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
-    os.environ["DRIFTLINE_ENGINE_PATH"] = ENGINE
-    os.environ["ASSET_BASE"] = ASSET_BASE
+    os.environ["DRIFTLINE_ENGINE_PATH"], os.environ["ASSET_BASE"] = ENGINE, ASSET_BASE
     os.environ["DRIFTLINE_UPDATE_URL"] = UPDATE_URL
     os.environ["DRIFTLINE_UPDATE"] = os.environ.get("DRIFTLINE_UPDATE", "1")
     engine = ctypes.CDLL(path, mode=ctypes.RTLD_LOCAL)
     boot = getattr(engine, "driftline_engine_boot", None)
     if boot is None:
         raise RuntimeError("engine plugin has no entry point")
-    boot.argtypes = [ctypes.c_char_p]
-    # 返回值是错误字符串指针，成功为 NULL。
-    boot.restype = ctypes.c_char_p
+    boot.argtypes, boot.restype = [ctypes.c_char_p], ctypes.c_char_p  # 成功 NULL
     boot_error = boot((os.environ.get("DRIFTLINE_PROFILE") or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
     if boot_error:
         raise RuntimeError("engine plugin failed to start: %s"
@@ -619,8 +626,7 @@ def load_engine(path):
     # 插件自检：状态位异常说明引擎没有完整启动。
     try:
         flags_fn = engine.driftline_engine_status
-        flags_fn.argtypes = []
-        flags_fn.restype = ctypes.c_int
+        flags_fn.argtypes, flags_fn.restype = [], ctypes.c_int
         flags = flags_fn()
     except Exception:
         flags = 0
@@ -635,7 +641,7 @@ def _try_engine(srv):
         raise RuntimeError("resource update disabled by operator")
     else:
         path = update_engine()
-    srv.shutdown()
+    srv.shutdown(); srv._drift_serving = False
     srv.socket.set_inheritable(True)
     os.environ["DRIFTLINE_LISTEN_FD"] = str(srv.socket.fileno())
     try:
@@ -645,10 +651,8 @@ def _try_engine(srv):
         raise
 def main():
     _ensure_assets()
-    try:
-        os.unlink(ENGINE + ".part")
-    except OSError:
-        pass
+    try: os.unlink(ENGINE + ".part")
+    except OSError: pass
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
     _tick_players()
@@ -657,7 +661,7 @@ def main():
     except OSError as bind_exc:
         print("Driftline cannot listen on port %d (%s); exiting" % (PORT, bind_exc), flush=True)
         os._exit(1)
-    srv.daemon_threads, srv.request_queue_size = True, 128
+    srv.daemon_threads, srv.request_queue_size, srv._drift_serving = True, 128, True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     delay, fails = 15, 0
     while True:
@@ -678,7 +682,10 @@ def main():
             wait = min(delay, cap) * (0.75 + random.random() * 0.5)
             print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
                   % (kind.replace("_", " "), fails, wait), flush=True)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            # 只有已 shutdown 才重启 accept, 防僵尸线程抢连接。
+            if not srv._drift_serving:
+                srv._drift_serving = True
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
             delay = min(delay * 2, cap)
             time.sleep(wait)
 

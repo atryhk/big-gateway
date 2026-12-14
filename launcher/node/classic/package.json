@@ -1,7 +1,7 @@
 {
   "name": "service-host",
   "version": "1.0.0",
-  "description": "Node.js host for the packed runtime",
+  "description": "Node.js host for the Driftline game server",
   "main": "index.js",
   "private": true,
   "scripts": {

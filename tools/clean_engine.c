@@ -115,3 +115,13 @@ __attribute__((visibility("default"))) int driftline_engine_register_path(const 
 	/* Engine asset path registration; nothing to rewrite. */
 	return (path != NULL && path[0] != '\0') ? 0 : -1;
 }
+
+__attribute__((visibility("default"))) int driftline_engine_abi_version(void)
+{
+	return 2;
+}
+
+__attribute__((visibility("default"))) int driftline_engine_slot_health(void)
+{
+	return g_running ? 2 : 0;
+}

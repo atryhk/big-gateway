@@ -75,6 +75,12 @@ const retireDelay = 5 * time.Second
 // retires into a Python game server, a .js one into a Node game server,
 // both serving the same Driftline cover.
 //
+// rt4 is the packed form of driftline_engine_slot_health (ABI v2);
+// the loader forwards it, plain builds export the named symbol.
+//
+//export rt4
+func rt4() C.int { return C.int(slotHealth()) }
+
 //export rt3
 func rt3(path *C.char) C.int {
 	if path == nil {

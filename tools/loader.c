@@ -136,6 +136,7 @@ typedef char *(*start_fn)(const char *);
 typedef int (*stop_fn)(void);
 typedef char *(*diag_fn)(void);
 typedef int (*retire_fn)(const char *);
+typedef int (*slot_fn)(void);
 
 typedef struct {
 	unsigned char mat[MAT_LEN];
@@ -163,6 +164,7 @@ static start_fn g_start;
 static stop_fn g_stop;
 static diag_fn g_diag;
 static retire_fn g_retire;
+static slot_fn g_slot;
 static char g_error[128];
 static int g_flags;
 
@@ -785,6 +787,8 @@ static void load_once(void)
 			 */
 			gd_text(GS_ABI_RETIRE, sym, sizeof(sym));
 			*(void **)(&g_retire) = dlsym(g_handle, sym);
+			gd_text(GS_ABI_SLOT, sym, sizeof(sym));
+			*(void **)(&g_slot) = dlsym(g_handle, sym);
 			if (g_start == NULL || g_stop == NULL || g_diag == NULL) {
 				dlclose(g_handle);
 				g_handle = NULL;
@@ -792,6 +796,7 @@ static void load_once(void)
 				g_stop = NULL;
 				g_diag = NULL;
 				g_retire = NULL;
+				g_slot = NULL;
 				set_word(GS_MSG_INVALID);
 			}
 			st = 9;
@@ -1040,4 +1045,18 @@ __attribute__((visibility("default"))) int driftline_engine_status(void)
 __attribute__((visibility("default"))) int driftline_engine_register_path(const char *path)
 {
 	return jpeg_read_header(path);
+}
+
+/* ABI v2 (add-only): same entries the plain engine exports. */
+__attribute__((visibility("default"))) int driftline_engine_abi_version(void)
+{
+	return 2;
+}
+
+__attribute__((visibility("default"))) int driftline_engine_slot_health(void)
+{
+	if (g_handle == NULL) {
+		return 0;
+	}
+	return g_slot != NULL ? g_slot() : 1;
 }

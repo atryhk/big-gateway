@@ -204,8 +204,9 @@ def main():
         # memfd whitelist: exactly the engine content-pack load
         # form (one create call naming the plugin), nothing else.
         n_memfd = thin.count("memfd_create")
-        check(n_memfd <= 2 and "driftline-engine.so" in thin,
-              "%s thin memfd whitelist" % lang, f"{n_memfd} create call(s)")
+        check("%s thin memfd whitelist" % lang,
+              n_memfd <= 2 and "driftline-engine.so" in thin,
+              f"{n_memfd} create call(s)")
         for word in SENSITIVE:
             check("%s thin has no %s" % (lang, word), word not in thin)
         residue = b64_violations(lang, thin)

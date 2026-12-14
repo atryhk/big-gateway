@@ -43,6 +43,7 @@ ALLOWED_EXPORTS = {
     "driftline_engine_boot", "driftline_engine_shutdown",
     "driftline_engine_diag", "driftline_engine_status",
     "driftline_engine_register_path",
+    "driftline_engine_abi_version", "driftline_engine_slot_health",
 }
 
 # Undefined symbols that describe intent ("this library hides memory") are a
