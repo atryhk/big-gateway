@@ -137,7 +137,7 @@ func TestAdminLoginOverHTTP(t *testing.T) {
 				secret, cookie)
 			resp2 := adminReadResp(t, br)
 			if !strings.Contains(statusLine(resp2), " 200 ") ||
-				!strings.Contains(resp2, "Driftline 服务器后台") {
+				!strings.Contains(resp2, consoleTitle) {
 				t.Errorf("%s: follow GET = %q, want settings page", tc.name, statusLine(resp2))
 			}
 		}

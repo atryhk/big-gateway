@@ -491,6 +491,7 @@ class Conn:
 
 
 REASONS = {
+    304: "Not Modified",
     200: "OK", 201: "Created", 400: "Bad Request", 404: "Not Found",
     405: "Method Not Allowed", 408: "Request Timeout",
     413: "Payload Too Large", 414: "URI Too Long",
@@ -509,13 +510,15 @@ def send_response(conn, status, body, content_type, head_only=False,
         "Date: " + email.utils.formatdate(time.time(), usegmt=True),
         "Content-Type: " + content_type,
         "Content-Length: %d" % len(body),
-        "Cache-Control: no-cache",
+        ("Cache-Control: " + dict(extra or []).get(
+            "Cache-Control", "no-cache")),
         "X-Content-Type-Options: nosniff",
     ]
     if not keep_alive:
         lines.append("Connection: close")
     for name, value in (extra or []):
-        lines.append("%s: %s" % (name, value))
+        if name != "Cache-Control":
+            lines.append("%s: %s" % (name, value))
     conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin1"))
     if body and not head_only:
         conn.sendall(body)
@@ -1358,7 +1361,7 @@ def route_request(conn, request, service):
             extra = [("Set-Cookie",
                       "%s=%s; Path=/; HttpOnly; SameSite=Lax"
                       % (COOKIE_NAME, cookie_value))]
-        send_html(conn, 200, PAGE, head_only=head_only, keep_alive=alive,
+        send_html(conn, 200, PAGE_SHELL, head_only=head_only, keep_alive=alive,
                   extra=extra)
         status = 200
     elif path == "/leaderboard":
@@ -1394,6 +1397,22 @@ def route_request(conn, request, service):
     elif path == "/api/assets":
         send_json(conn, 200, asset_manifest(),
                   head_only=head_only, keep_alive=alive)
+        status = 200
+    elif path in ("/assets/arena.css", "/assets/arena.js",
+                  "/assets/game.css", "/assets/game.js"):
+        body = {"/assets/arena.css": ARENA_CSS,
+                "/assets/arena.js": ARENA_JS,
+                "/assets/game.css": GAME_CSS,
+                "/assets/game.js": GAME_JS}[path]
+        kind = ("text/css; charset=utf-8" if path.endswith(".css")
+                else "text/javascript; charset=utf-8")
+        extra = [("Cache-Control", "public, max-age=86400")]
+        send_response(conn, 200, body, kind, head_only=head_only,
+                      keep_alive=alive, extra=extra)
+        status = 200
+    elif path == "/assets/arena.json":
+        send_response(conn, 200, ARENA_JSON, "application/json",
+                      head_only=head_only, keep_alive=alive)
         status = 200
     elif path == "/favicon.ico":
         send_response(conn, 200, FAVICON, "image/x-icon",
@@ -1899,7 +1918,7 @@ def main():
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Driftline - Endless Hybrid Space Combat</title>
-<meta name="description" content="Driftline: a free endless arena sci-fi shooter in your browser, with escalating waves, rooms of up to 32 pilots and a shared leaderboard.">
+<meta name="description" content="Driftline: a small private endless arena shooter in your browser, with escalating waves and a local leaderboard.">
 <meta name="theme-color" content="#0e1420">
 <link rel="icon" href="/favicon.ico">
 <style>:root{--bg:#0e1420;--panel:#16233a;--line:#2b4066;--fg:#e8eef7;--mut:#9db2cc;--acc:#8fd0ff;--btn:#1d4e89}
@@ -1989,7 +2008,7 @@ margin-top:3px}@media(max-width:520px){.upgrade-panel{padding:13px}.upgrade-choi
 <p>Endless arena sci-fi shooter. Survive escalating drone waves, install combat upgrades, and destroy a capital ship every fifth wave.</p>
 <p class="muted small">Move with arrows, WASD, mouse or touch drag. Guns fire on their own; B or Space drops a bomb, Q uses your ship skill, F transforms into a trio, P pauses.
 The Style button switches between Pixel and Vector looks.
-Scores go to the shared leaderboard.</p>
+Scores go to the local leaderboard.</p>
 <p class="muted small"><span id="online"></span> <span id="assets"></span></p></header>
 <main><div class="game-shell">
 <canvas id="game" width="480" height="640" role="img" aria-label="Driftline game area. Fly with arrow keys, WASD, mouse or touch."></canvas>
@@ -2485,6 +2504,44 @@ var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.ho
 try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){
 }}catch{}</script></body></html>"""
 
+def _split_page(page):
+    styles = []
+    rest = page
+    while True:
+        i = rest.find("<style>")
+        if i < 0:
+            break
+        j = rest.find("</style>", i)
+        if j < 0:
+            break
+        styles.append(rest[i + 7:j])
+        rest = rest[:i] + rest[j + 8:]
+    css = "\n".join(styles)
+    js = ""
+    i = rest.find("<script>")
+    if i >= 0:
+        j = rest.find("</script>", i)
+        if j >= 0:
+            js = rest[i + 8:j]
+            rest = rest[:i] + "@@GAME_JS@@" + rest[j + 9:]
+    ver = hashlib.sha256((css + js).encode("utf-8")).hexdigest()[:8]
+    rest = rest.replace(
+        "</head>",
+        '<link rel="stylesheet" href="/assets/arena.css?v=' + ver +
+        '"></head>', 1)
+    rest = rest.replace(
+        "@@GAME_JS@@",
+        '<script src="/assets/arena.js?v=' + ver + '"></script>', 1)
+    return rest, css, js
+
+
+PAGE_SHELL, ARENA_CSS, ARENA_JS = _split_page(PAGE)
+GAME_CSS = "body{font-family:system-ui,sans-serif;background:#0b1020;color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}a{color:#8fd0ff}li{margin:.2rem 0}"
+GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ')});fetch('/api/leaderboard').then(r=>r.json()).then(d=>{document.getElementById('board').textContent=d.scores.slice(0,10).map(s=>s.name+' '+s.score).join(' - ')});"
+ARENA_JSON = ('{"rooms":[{"name":"arena-1","capacity":16},'
+              '{"name":"arena-2","capacity":8},'
+              '{"name":"arena-3","capacity":8}]}')
+
 ABOUT = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>About Driftline</title><link rel="icon" href="/favicon.ico"><style>body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;max-width:760px;margin:0 auto;padding:20px;line-height:1.5}a{color:#8fd0ff}</style></head><body><h1>About Driftline</h1>
@@ -2494,14 +2551,14 @@ interceptors and gunships, grab spread-shot, engine-boost, shield, bomb, extra-l
 power-ups, and take on the capital ship every fifth wave, which changes form as it takes damage. The game
 runs in your browser with an endless progression loop: after each cleared wave,
 pilots select one combat upgrade; elite enemies begin appearing in later waves,
-and the capital ship keeps returning. Scores go to the shared leaderboard and the
-lobby shows up to 32 pilots online across the arena rooms. The
-arena is kept warm by ambient bot pilots so it is never empty;
+and the capital ship keeps returning. Scores go to the local leaderboard and the
+lobby shows who is around on this small private server. Ambient
+bot pilots may keep the arena warm when it is quiet;
 human pilots always get priority and bots yield as humans join.
-Native clients also send UDP game datagrams on the same port
+Game clients can also send UDP game datagrams on the same port
 (join, ping and heartbeat get real replies); the
 browser client uses the presence socket instead.</p>
-<p>Scores go to the shared leaderboard. The lobby count shows how
+<p>Scores go to the local leaderboard. The lobby count shows how
 many pilots are around: presence is counted from browsers in the
 lobby (game, status and score activity, told apart by a session
 cookie) and joined presence sockets (ambient bot pilots

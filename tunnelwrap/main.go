@@ -354,7 +354,7 @@ func start(localURL string) int {
 	// argv carries the mode and the origin, never the token: /proc/<pid>/cmdline
 	// is world-readable, /proc/<pid>/environ is not. The token reaches the
 	// client through TUNNEL_TOKEN (the fixed branch).
-	args := []string{"cf", "tunnel", "--no-autoupdate", "--protocol", proto}
+	args := []string{"cf", "tunnel", "--metrics", "127.0.0.1:0", "--autoupdate-freq", "240000h", "--no-prechecks", "--protocol", proto}
 	if token != "" {
 		_ = envSet("TUNNEL_TOKEN", token)
 		args = append(args, "run")

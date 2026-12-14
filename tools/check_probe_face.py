@@ -7,7 +7,7 @@
 import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ROUTES = ["/assets/game.css", "/assets/game.js", "/assets/arena.json",
-          "/favicon.ico", "/leaderboard", "/admin", "/about",
+          "/favicon.ico", "/robots.txt", "/leaderboard", "/admin", "/about",
           "/api/status", "/api/rooms", "/api/leaderboard"]
 fails = []
 for form in ("thin", "offline"):
@@ -26,6 +26,12 @@ for form in ("thin", "offline"):
                  "english admin")]:
             if needle not in text:
                 fails.append(f"{rel}: missing {label}")
+        if "maintenance" in text.lower():
+            fails.append(f"{rel}: admin face claims maintenance")
+        if "image/svg+xml" in text:
+            fails.append(f"{rel}: favicon is SVG, engine serves ICO")
+        if "shared leaderboard" in text or "never empty" in text:
+            fails.append(f"{rel}: inflated cover claim")
         if "服务器后台" in text or "后台暂不可用" in text:
             fails.append(f"{rel}: admin not english-default")
         if form == "thin":

@@ -26,7 +26,10 @@ func TestSubTokenRotationGrace(t *testing.T) {
 }
 
 func TestHoneypotNeverAccepted(t *testing.T) {
-	s := &runtimeState{}
+	// baseDir in a temp dir: the honeypot hit rotates credentials
+	// and persists settings; without it the sealed file lands in
+	// the repo root and breaks the next full run.
+	s := &runtimeState{baseDir: t.TempDir()}
 	t.Setenv("ACCESS_TOKEN", "real-token")
 	t.Setenv("HONEYPOT_TOKEN", "decoy-token")
 	if s.subTokenAccepted("decoy-token") {

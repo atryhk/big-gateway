@@ -1,95 +1,35 @@
 package main
 
-// Direct-reachability judgement and single-connector multiplexing.
+// Manual node form + single-connector multiplexing.
 //
-// Three layers, kept apart on purpose (design-state-machine.md):
-// evidence (manual > real external connection, TCP/UDP separate >
-// panel allocation > self-probe; egress IP is never evidence),
-// verdict (unknown/proven/no-entry per protocol, hysteresis here),
-// form (desired inbounds + publish flags + connector role).
-// Execution reuses the existing single-slot engine rebuild and the
-// relay.want signal file; the connector itself never learns roles.
-//
-// Thresholds are single-source constants below (pressure-thresholds
-// + design-rulings); tests reference them instead of copying numbers.
+// User ruling (2026-12-15): no automatic reachability judgement.
+// The program cannot reliably discover whether the public ingress
+// works (self-dialling its own IP:port may only prove NAT hairpin),
+// so there is no sentinel, no verdict, no auto-cut: all three
+// nodes run and publish by default, and the operator turns off
+// per node what does not work (persisted NODE_TCP/NODE_UDP/
+// NODE_WS switches). The panel entrance follows the tunnel
+// switch: tunnel on = panel reachable through the same connector,
+// tunnel off = direct only. Explicit tunnel off / OFFLINE still
+// wins over everything. Publish address is the best candidate:
+// manual NODE_HOST > panel allocation > egress candidate.
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	reachObserveWindow     = 10 * time.Minute // initial unknown observation
-	reachObserveWeakWindow = 20 * time.Minute // weak allocation: longer
-	reachFallbackJitter    = 5 * time.Minute  // fallback starts 10-15m, not on the dot
-	reachSelfFailMin       = 3
-	reachSelfFailSpan      = 5 * time.Minute
-	reachSelfFailWeakMin   = 5
-	reachSelfFailWeakSpan  = 10 * time.Minute
-	reachProvenSilence     = 24 * time.Hour
-	reachProvenFailSpan    = time.Hour
-	reachUDPWeakWindow     = 10 * time.Minute
-	reachUDPWeakGap        = time.Second
-	reachUDPReplyWindow    = 60 * time.Second
-	reachPersistTTL        = 7 * 24 * time.Hour
-	reachWeakTTL           = 24 * time.Hour
-	reachRecheckThrottle   = 30 * time.Second
-	reachSwitchMinGap      = 10 * time.Minute
-	reachSwitchPerHour     = 1 // three limits in parallel (fix-round ruling)
-	reachSwitchPerDay      = 2
-	reachProbeTCPTimeout   = 3 * time.Second
-	reachProbeUDPTimeout   = 2 * time.Second
-	reachEvidenceLogMax    = 32
-	reachObserveCarryMax   = 24 * time.Hour // cross-restart observation cap
-	reachSnoozeWindow      = 7 * 24 * time.Hour
-	reachRecoveryCooling   = 24 * time.Hour // after confirm, no auto re-cut
-)
-
-// Connector restart backoff (design-rulings §1.4), jittered ±20% at use.
+// Connector restart backoff, jittered ±20% at use.
 var reachConnectorBackoff = []time.Duration{
 	time.Minute, 2 * time.Minute, 5 * time.Minute,
 	15 * time.Minute, 30 * time.Minute, time.Hour,
-}
-
-type reachVerdict int
-
-const (
-	verdictUnknown reachVerdict = iota
-	verdictProven
-	verdictNoEntry
-)
-
-func (v reachVerdict) String() string {
-	switch v {
-	case verdictProven:
-		return "proven"
-	case verdictNoEntry:
-		return "no-entry"
-	}
-	return "unknown"
-}
-
-func parseVerdict(s string) reachVerdict {
-	switch s {
-	case "proven":
-		return verdictProven
-	case "no-entry":
-		return verdictNoEntry
-	}
-	return verdictUnknown
 }
 
 type allocClass int
@@ -123,8 +63,21 @@ const (
 	rolePanelOnly
 	rolePanelHook
 	roleNodePanel
-	roleNodeOnly
 )
+
+// labelCN is the operator-facing role wording (门内大白话);
+// String() stays the short diag code.
+func (r argoRole) labelCN() string {
+	switch r {
+	case rolePanelOnly:
+		return "面板专用隧道"
+	case rolePanelHook:
+		return "面板+接收面隧道"
+	case roleNodePanel:
+		return "节点+面板隧道"
+	}
+	return "隧道关"
+}
 
 func (r argoRole) String() string {
 	switch r {
@@ -134,43 +87,11 @@ func (r argoRole) String() string {
 		return roleLabelCombo
 	case roleNodePanel:
 		return "node+panel"
-	case roleNodeOnly:
-		return "node-only"
 	}
 	return "off"
 }
 
 // --- settings parsing (illegal values never cut, never start) ---
-
-func normDirectMode(v string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "":
-		return "auto", false
-	case "auto":
-		return "auto", true
-	case "direct", "force-direct":
-		return "direct", true
-	case "relay", "force-argo":
-		return "relay", true
-	}
-	return "auto", false // illegal: auto + console warning, never relay
-}
-
-func normPanelMode(v string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "":
-		return "auto", false
-	case "auto":
-		return "auto", true
-	case "direct":
-		return "direct", true
-	case "relay", "cf":
-		return "relay", true
-	case "off":
-		return "off", true
-	}
-	return "auto", false
-}
 
 func normNodeSwitch(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
@@ -182,34 +103,6 @@ func normNodeSwitch(v string) string {
 	return "auto"
 }
 
-func reachSettingIllegal(s *runtimeState) bool {
-	for _, k := range []string{cfgKeyDirect, cfgKeyPanel} {
-		v := strings.TrimSpace(s.getEnv(k, ""))
-		if v == "" {
-			continue
-		}
-		if k == cfgKeyDirect {
-			if _, ok := normDirectMode(v); !ok {
-				return true
-			}
-		} else if _, ok := normPanelMode(v); !ok {
-			return true
-		}
-	}
-	for _, k := range []string{"NODE_TCP", "NODE_UDP", "NODE_WS"} {
-		switch strings.ToLower(strings.TrimSpace(s.getEnv(k, ""))) {
-		case "", "auto", "on", "off":
-		default:
-			return true
-		}
-	}
-	return false
-}
-
-// envSourceLayer reports where a value visibly comes from:
-// "env" (real environment/libc), "console" (sealed settings),
-// "default" (compiled defaults), "" (unset). Explicit-off
-// detection (design-rulings §3.2) must not count build defaults.
 func (s *runtimeState) envSourceLayer(key string) string {
 	names := []string{key}
 	names = append(names, envAliases[key]...)
@@ -237,24 +130,21 @@ func (s *runtimeState) envSourceLayer(key string) string {
 		return "console"
 	}
 	for _, n := range names {
-		if strings.TrimSpace(buildDefaults[n]) != "" {
+		if raw, _ := buildDefaultValue(n); strings.TrimSpace(raw) != "" {
 			return "default"
 		}
 	}
 	return ""
 }
 
-// tunnelIntent is three facts, not one boolean (S-01):
-// requested (node tunnel wanted), explicitOff (hard off, layer 1),
-// offline (OFFLINE_MODE/DISABLE_ARGO: also freezes direct cutting
-// and forbids any outbound probe).
+// tunnelIntent is three facts, not one boolean:
+// requested (tunnel wanted), explicitOff, offline
+// (OFFLINE_MODE/DISABLE_ARGO: no connector, no outbound probe).
 type tunnelIntent struct {
 	requested   bool
 	explicitOff bool
 	offline     bool
 	// softOff: TUNNEL_ENABLE=0 / TUNNEL_MODE=off from env/console.
-	// A freshly console-saved PANEL_MODE=relay may override this
-	// for panel-only only (design-review V-6); offline never yields.
 	softOff bool
 }
 
@@ -358,9 +248,14 @@ func (s *runtimeState) allocInfo() (allocClass, string) {
 	return classifyAlloc(values, relay)
 }
 
-// ingressCandidate is the only address direct nodes may publish:
-// manual NODE_HOST > public/hostname allocation > cached serverIP
-// (which is now only ever fed from ingress, never from egress).
+// ingressCandidate is the address direct nodes publish, best
+// candidate first: manual NODE_HOST > public/hostname allocation
+// > egress IP as candidate > cached detected address. Default-three
+// ruling (2026-12-15): nodes publish by default and the operator
+// turns off what does not work, so an egress-only deployment
+// publishes the egress address as the candidate instead of
+// withholding direct nodes; the console/TG wording says it is a
+// candidate that may not be the ingress address.
 // OFFLINE/private-manual exception: a typed private address, or a
 // private allocation while offline, is publishable for LAN use
 // (design-review M-13); non-offline private allocation is not.
@@ -372,6 +267,17 @@ func (s *runtimeState) ingressCandidate() string {
 	if class == allocPublic || class == allocHostname {
 		return cand
 	}
+	r := s.reach()
+	r.mu.Lock()
+	egress := r.egress
+	r.mu.Unlock()
+	if egress != "" && normalizeManualNodeHost(egress) != "" {
+		return egress
+	}
+	// Cached detected address last: it is a memo of an earlier
+	// candidate, so a fresher egress/alloc/manual value must win
+	// over it instead of the stale copy pinning the publish
+	// address forever.
 	s.mu.RLock()
 	cached := strings.TrimSpace(s.serverIP)
 	s.mu.RUnlock()
@@ -388,9 +294,10 @@ func (s *runtimeState) ingressCandidate() string {
 	return ""
 }
 
-// egressIP is diagnostics only: exclusion set, console prefill for
-// one-click confirm. Never published, never evidence. Offline:
-// no query at all (DR-10).
+// egressIP feeds the exclusion set, the console one-click confirm
+// and, since the default-three ruling, the publish candidate when
+// nothing better exists. Never evidence. Offline: no query at
+// all (DR-10).
 func (s *runtimeState) egressIP() string {
 	if s.tunnelIntent().offline {
 		return ""
@@ -424,28 +331,18 @@ func (s *runtimeState) egressIP() string {
 	return ""
 }
 
-// --- form derivation (pure) ---
+// --- form derivation (pure, manual switches only) ---
 
 type reachFormInput struct {
-	tcpVerdict, udpVerdict reachVerdict
-	frozenTCP, frozenUDP   bool // recoveryPending freeze (auto-cut side)
-	directMode             string
-	directModeSet          bool
-	panelMode              string
-	panelModeConsole       bool // saved from console (V-6 override)
-	nodeTCP, nodeUDP       string
-	nodeWS                 string
-	noPublicPort           bool
-	intent                 tunnelIntent
-	ingress                string
-	certOK                 bool
-	observeDone            bool // observation window (+jitter) elapsed
-	decayedUnknown         bool // proven decayed: never auto-fallback
-	directCap              bool // heying DIRECT_ENABLE / variant cap
-	hy2Cap                 bool
-	webhook                bool
-	lowMemBelowFloor       bool
-	offlineForm            bool // offline launcher form: no connector exists
+	nodeTCP, nodeUDP string
+	nodeWS           string
+	intent           tunnelIntent
+	ingress          string
+	certOK           bool
+	directCap        bool // heying DIRECT_ENABLE / variant cap
+	hy2Cap           bool
+	webhook          bool
+	offlineForm      bool // offline launcher form: no connector exists
 }
 
 type reachForm struct {
@@ -457,18 +354,13 @@ type reachForm struct {
 	comboNote                  string
 }
 
+// deriveForm: auto/on both run (auto is the default-on spelling
+// kept for persisted values); only an explicit off, or a
+// compiled-out capability, stops a node. Tunnel on puts the panel
+// on the same connector; tunnel off means direct panel only.
 func deriveForm(in reachFormInput) reachForm {
 	var f reachForm
-	directMode := in.directMode
-	if directMode == "" {
-		directMode = "auto"
-	}
-	panelMode := in.panelMode
-	if panelMode == "" {
-		panelMode = "auto"
-	}
-	// Direct nodes.
-	cut := func(proto string, verdict reachVerdict, frozen bool, node string) (run bool, reason string) {
+	cut := func(proto, node string) (bool, string) {
 		if !in.directCap {
 			return false, "direct-disabled"
 		}
@@ -478,203 +370,37 @@ func deriveForm(in reachFormInput) reachForm {
 		if node == "off" {
 			return false, "manual-off"
 		}
-		if node == "on" {
-			return true, ""
-		}
-		if directMode == "relay" {
-			return false, "direct-mode-relay"
-		}
-		if in.noPublicPort && !in.directModeSet {
-			return false, cutReasonManualPort
-		}
-		if directMode == "direct" {
-			return true, ""
-		}
-		if in.intent.offline {
-			return true, "" // frozen: judgement displays, never cuts
-		}
-		if frozen {
-			return false, "recovery-pending"
-		}
-		if verdict == verdictNoEntry {
-			return false, "no-entry"
-		}
 		return true, ""
 	}
-	f.runTCP, f.cutTCPReason = cut("tcp", in.tcpVerdict, in.frozenTCP, in.nodeTCP)
-	f.runUDP, f.cutUDPReason = cut("udp", in.udpVerdict, in.frozenUDP, in.nodeUDP)
-	if in.intent.explicitOff && !in.intent.offline {
-		// Explicit tunnel off + no direct: direct inbounds keep
-		// running as sensors; publish only what truly runs with a
-		// real ingress address (commander ruling). Verdict cut
-		// still applies above via auto path.
-	}
+	f.runTCP, f.cutTCPReason = cut("tcp", in.nodeTCP)
+	f.runUDP, f.cutUDPReason = cut("udp", in.nodeUDP)
 	f.pubTCP = f.runTCP && in.ingress != ""
 	f.pubUDP = f.runUDP && in.ingress != "" && in.certOK
 
-	// Connector role.
-	nodeWanted := in.intent.requested || in.nodeWS == "on"
-	panelWanted := false
-	switch panelMode {
-	case "relay":
-		panelWanted = true
-	case "auto":
-		if in.tcpVerdict == verdictNoEntry {
-			panelWanted = true
-		} else if in.tcpVerdict == verdictUnknown && in.observeDone && !in.decayedUnknown {
-			panelWanted = true
-		}
-	case "direct", "off":
-		panelWanted = false
-	}
-	// DIRECT_MODE=relay with nothing else: panel door immediately,
-	// or there is no door at all (rulings table 2.2).
-	if directMode == "relay" && panelMode == "auto" {
-		panelWanted = true
-	}
-	if in.lowMemBelowFloor && panelMode == "auto" &&
-		in.tcpVerdict != verdictNoEntry {
-		// <96MB: unknown does not start the fallback (M-14);
-		// no-entry / explicit relay still try once per boot.
-		panelWanted = false
-		f.comboNote = "low-mem-floor"
-	}
-	hardOff := in.intent.offline
-	softOverride := false
-	if in.intent.explicitOff && !hardOff && panelMode == "relay" && in.panelModeConsole {
-		// Fresh console intent overrides a stale TUNNEL_ENABLE=0
-		// for panel-only only; node tunnel stays off (V-6).
-		softOverride = true
-		nodeWanted = false
-		panelWanted = true
-	}
+	tunnelWanted := in.intent.requested || in.nodeWS == "on"
 	switch {
-	case hardOff || (in.intent.explicitOff && !softOverride) || in.offlineForm:
+	case in.intent.offline || in.intent.explicitOff || in.offlineForm:
 		f.role = roleOff
-		f.wantConnector = false
-		if in.offlineForm && (panelWanted || nodeWanted) {
+		if in.offlineForm && tunnelWanted {
 			f.comboNote = "offline-form"
 		}
-	case nodeWanted && in.nodeWS != "off" && panelWanted:
+	case tunnelWanted && in.nodeWS != "off":
 		f.role = roleNodePanel
 		f.wantConnector = true
-	case nodeWanted && in.nodeWS != "off":
-		f.role = roleNodeOnly
-		f.wantConnector = true
-	case panelWanted && in.webhook:
+	case tunnelWanted && in.webhook:
 		f.role = rolePanelHook
 		f.wantConnector = true
-	case panelWanted:
+	case tunnelWanted:
 		f.role = rolePanelOnly
 		f.wantConnector = true
 	default:
 		f.role = roleOff
 	}
-	f.runWS = (f.role == roleNodePanel || f.role == roleNodeOnly) && in.nodeWS != "off"
+	f.runWS = f.role == roleNodePanel && in.nodeWS != "off"
 	f.pubWS = f.runWS
 	return f
 }
 
-// --- verdict transitions (pure) ---
-
-type verdictEvidence struct {
-	allocClass     allocClass
-	portAllocated  bool
-	manualHost     bool
-	manualPort     bool
-	observeElapsed time.Duration
-	zeroExternal   bool
-	selfFailCount  int
-	selfFailSpan   time.Duration
-	noCandidate    bool // nothing to probe: self-fail item counts met
-	realStand      bool // independent TLS port: never auto no-entry (TCP)
-	cooling        bool // post-recovery 24h no auto re-cut
-}
-
-func strongAlloc(ev verdictEvidence) bool {
-	// A manually typed port is an address claim, not evidence of a
-	// panel allocation: it must not make judgement impossible.
-	return (ev.allocClass == allocPublic || ev.allocClass == allocHostname) &&
-		ev.portAllocated
-}
-
-func weakAlloc(ev verdictEvidence) bool {
-	if strongAlloc(ev) {
-		return false
-	}
-	return ev.allocClass == allocPublic || ev.allocClass == allocHostname ||
-		ev.portAllocated || ev.manualPort
-}
-
-// canJudgeNoEntryTCP: all conditions (rulings §1.3). Strong
-// allocation never auto-judges dead.
-func canJudgeNoEntryTCP(ev verdictEvidence) (bool, string) {
-	if ev.manualHost || ev.cooling || ev.realStand {
-		return false, ""
-	}
-	if strongAlloc(ev) {
-		return false, ""
-	}
-	if !ev.zeroExternal {
-		return false, ""
-	}
-	window := reachObserveWindow
-	failMin, failSpan := reachSelfFailMin, reachSelfFailSpan
-	if weakAlloc(ev) {
-		window = reachObserveWeakWindow
-		failMin, failSpan = reachSelfFailWeakMin, reachSelfFailWeakSpan
-	}
-	if ev.observeElapsed < window {
-		return false, ""
-	}
-	if !ev.noCandidate && (ev.selfFailCount < failMin || ev.selfFailSpan < failSpan) {
-		return false, ""
-	}
-	switch {
-	case ev.allocClass == allocPrivateOnly:
-		return true, "private-only"
-	case weakAlloc(ev):
-		return true, "weak-alloc-self-fail"
-	default:
-		return true, "no-alloc"
-	}
-}
-
-// UDP follows only on overall no-entry (asymmetry, M-08).
-func canJudgeNoEntryUDP(ev verdictEvidence, tcpVerdict reachVerdict, udpWeakFresh bool) bool {
-	if udpWeakFresh || ev.manualHost || ev.cooling {
-		return false
-	}
-	if tcpVerdict != verdictNoEntry {
-		return false
-	}
-	ok, _ := canJudgeNoEntryTCP(ev)
-	return ok
-}
-
-func provenDecayed(silence time.Duration, failCount int, failSpan time.Duration) bool {
-	return silence >= reachProvenSilence && failCount >= reachSelfFailMin &&
-		failSpan >= reachProvenFailSpan
-}
-
-// udpWeakGate: two qualified packets in window, gap>=1s, or a
-// follow-up after our reply within 60s.
-func udpWeakGate(first, second, repliedAt time.Time) bool {
-	if first.IsZero() || second.IsZero() {
-		return false
-	}
-	if !repliedAt.IsZero() && second.After(repliedAt) &&
-		second.Sub(repliedAt) <= reachUDPReplyWindow {
-		return true
-	}
-	return second.Sub(first) >= reachUDPWeakGap &&
-		second.Sub(first) <= reachUDPWeakWindow
-}
-
-// isExternalSource: qualified external source (exclusion set).
-// isNonPublicIP adds CGNAT 100.64/10 to the usual private set:
-// Go's IsPrivate does not cover it, but a CGNAT address is never
-// a public ingress or a qualified external source.
 func isNonPublicIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate() {
@@ -686,18 +412,11 @@ func isNonPublicIP(ip net.IP) bool {
 	return false
 }
 
-func isExternalSource(ipStr string, self map[string]bool) bool {
-	ip := net.ParseIP(strings.Trim(ipStr, "[]"))
-	if ip == nil {
-		return false
+func remoteIP(remote string) string {
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		return h
 	}
-	if isNonPublicIP(ip) {
-		return false
-	}
-	if self[ip.String()] {
-		return false
-	}
-	return true
+	return clientKeyAddr(remote)
 }
 
 func backoffFor(attempt int) time.Duration {
@@ -723,83 +442,28 @@ func hardConnectorFailure(reason string) bool {
 type reachState struct {
 	mu sync.Mutex
 
-	tcpVerdict, udpVerdict reachVerdict
-	frozenTCP, frozenUDP   bool
-	pendingTCP, pendingUDP bool
-	pendingSince           time.Time
-	snoozeTCP, snoozeUDP   time.Time
-	everProvenTCP          bool
-	decayedUnknown         bool
-	reasonTCP, reasonUDP   string
-	evidenceKind           string
-	lastCheck              time.Time
-	lastTCPExternal        time.Time
-	lastUDPExternal        time.Time
-	udpWeakAt              time.Time
-	udpWeakFirst           time.Time
-	udpRepliedAt           time.Time
-	udpWeakCount           int
-	selfFailTCP            int
-	selfFailTCPFirst       time.Time
-	selfFailUDP            int
-	selfFailUDPFirst       time.Time
-	selfOKTCP, selfOKUDP   bool
-	selfRTTms              int64
-	egress                 string
-	egressAt               time.Time
-	observeCarry           time.Duration // accumulated unknown time, persisted
-	observeLastTick        time.Time     // last carry accounting instant
-	observePersisted       time.Duration // carry value last written to disk
-	judgedAt               time.Time     // no-entry judgement time (TTL anchor)
-	bootMono               time.Time
-	listenAt               time.Time
-	fallbackDue            time.Time // observe end + jitter, set once
-	coolingUntil           time.Time
-	lastSwitch             time.Time
-	switchTimes            []time.Time
-	switchDeferredUntil    time.Time
-	fallbackLatched        bool // sentinel-started panel fallback: never auto-tear
-	wantOffWritten         bool
-	form                   reachForm
-	formInit               bool
-	formGen                uint64
-	sentinelStarted        bool // we started the connector for panel
-	connectorStarts        int
-	connectorAttempt       int
-	connectorNextTry       time.Time
-	connectorStableSince   time.Time
-	lowMemTried            bool
-	lastRecheck            time.Time
-	evidenceLog            []string
-	udpSensor              net.PacketConn
-	udpSensorErr           string
-	udpWeakKind            string // "game" | "datagram"
-	lastDatagramNote       time.Time
-	probeRunning           bool
-	lastRenderProbe        time.Time
-	lastProbeAt            time.Time
-	engineBuilt            bool
-	engineForm             reachForm // form of last successful engine build
-	liveTCP, liveUDP       bool      // actual inbounds in the running engine
-	liveWS                 bool
-	engineErr              string
-	rebuildPending         bool
-	selfSetCache           map[string]bool
-	selfSetAt              time.Time
-	probeNonce             string
-	probeUntil             time.Time
-	manualResolved         map[string]bool // cached manual hostname IPs
-	manualResolvedAt       time.Time
-	wake                   chan struct{}
-	// test seams (P0): fake clock, probe dialers, connector driver
-	nowFn         func() time.Time
-	probeTCPFn    func(host string, port int) (time.Duration, error)
-	probeUDPFn    func(host string, port int) (time.Duration, error)
-	connectorFn   func(on bool)
-	egressFn      func() string
-	engineBuildFn func() error // test seam: replaces startEmbeddedEngine
-	forceLowMem   bool         // test seam: pretend cgroup below floor
-	// test seams: claim-retry cadence/bound (0 = production 2s/30)
+	egress   string // publish candidate when nothing better exists
+	egressAt time.Time
+
+	form                     reachForm
+	formInit                 bool
+	formGen                  uint64
+	started                  bool // we started the connector via relay.want
+	wantOffWritten           bool
+	connectorAttempt         int
+	connectorNextTry         time.Time
+	connectorStableSince     time.Time
+	engineBuilt              bool
+	engineForm               reachForm // form of last successful engine build
+	liveTCP, liveUDP, liveWS bool
+	engineErr                string
+	rebuildPending           bool
+
+	// test seams
+	nowFn              func() time.Time
+	connectorFn        func(on bool)
+	egressFn           func() string
+	engineBuildFn      func() error
 	rebuildRetryDelay  time.Duration
 	rebuildMaxAttempts int
 }
@@ -809,19 +473,10 @@ var reachInitMu sync.Mutex
 // reach lazy-inits under its own mutex: callers may already hold
 // s.mu (diagMap does), so s.mu here would self-deadlock.
 func (s *runtimeState) reach() *reachState {
-	// No unlocked fast-path read: a refresh goroutine racing the
-	// first reach() call on another goroutine read/wrote reachSt
-	// concurrently (race-detector caught, flake family).
 	reachInitMu.Lock()
 	defer reachInitMu.Unlock()
 	if s.reachSt == nil {
-		now := time.Now()
-		s.reachSt = &reachState{
-			bootMono:        now,
-			observeLastTick: now,
-			wake:            make(chan struct{}, 1),
-			selfRTTms:       -1,
-		}
+		s.reachSt = &reachState{}
 	}
 	return s.reachSt
 }
@@ -833,365 +488,14 @@ func (r *reachState) now() time.Time {
 	return time.Now()
 }
 
-func (s *runtimeState) reachWake() {
-	r := s.reach()
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (r *reachState) logEvidence(kind string) {
-	r.evidenceKind = kind
-	r.evidenceLog = append(r.evidenceLog,
-		fmt.Sprintf("%s %s", r.now().UTC().Format(time.RFC3339), kind))
-	if len(r.evidenceLog) > reachEvidenceLogMax {
-		r.evidenceLog = r.evidenceLog[len(r.evidenceLog)-reachEvidenceLogMax:]
-	}
-}
-
-// selfAddrSet: addresses that are us (hairpin exclusion). Cached
-// for a minute: this sits on the per-connection/per-datagram path
-// and rebuilding it (env reads, interface walk) every packet is
-// exactly the 128MB hot-path cost the audit flagged. Inputs change
-// rarely (manual host, allocation, egress); a minute of staleness
-// only ever risks treating our own address as external briefly,
-// and noteExternal still requires a qualified public source.
-func (s *runtimeState) selfAddrSet() map[string]bool {
-	r0 := s.reach()
-	now := r0.now()
-	r0.mu.Lock()
-	if r0.selfSetCache != nil && now.Sub(r0.selfSetAt) < time.Minute {
-		cached := r0.selfSetCache
-		r0.mu.Unlock()
-		return cached
-	}
-	r0.mu.Unlock()
-	set := map[string]bool{}
-	add := func(v string) {
-		if ip := net.ParseIP(strings.Trim(strings.TrimSpace(v), "[]")); ip != nil {
-			set[ip.String()] = true
-		}
-	}
-	add(s.manualNodeHost())
-	if _, cand := s.allocInfo(); cand != "" {
-		add(cand)
-	}
-	s.mu.RLock()
-	add(s.serverIP)
-	s.mu.RUnlock()
-	r := s.reach()
-	r.mu.Lock()
-	add(r.egress)
-	for ip := range r.manualResolved {
-		set[ip] = true
-	}
-	r.mu.Unlock()
-	for _, a := range localAddrs() {
-		add(a)
-	}
-	if h := hostIP(); h != "" {
-		add(h)
-	}
-	r0.mu.Lock()
-	r0.selfSetCache = set
-	r0.selfSetAt = now
-	r0.mu.Unlock()
-	return set
-}
-
-func remoteIP(remote string) string {
-	if h, _, err := net.SplitHostPort(remote); err == nil {
-		return h
-	}
-	return clientKeyAddr(remote)
-}
-
-// noteExternalTCP: first bytes received from a qualified external
-// source = proven (rulings §1.1). Tunnel origin is loopback and
-// never counts.
-func (s *runtimeState) noteExternalTCP(remote string) {
-	ip := remoteIP(remote)
-	if !isExternalSource(ip, s.selfAddrSet()) {
-		return
-	}
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
-	was := r.tcpVerdict
-	r.tcpVerdict = verdictProven
-	r.everProvenTCP = true
-	r.decayedUnknown = false
-	r.lastTCPExternal = now
-	r.selfFailTCP = 0
-	r.logEvidence("tcp-external")
-	if r.frozenTCP && now.After(r.snoozeTCP) && !r.pendingTCP {
-		// Recovery: prompt only, form stays frozen until confirm.
-		// Also re-prompts once after an active snooze expires and
-		// fresh evidence arrives.
-		r.pendingTCP = true
-		r.pendingSince = now
-	}
-	r.mu.Unlock()
-	if was != verdictProven {
-		s.persistReach()
-		s.reachWake()
-	}
-}
-
-// noteUDPDatagram: qualified game packet = weak evidence; double
-// packet / reply-follow-up = proven. Non-game datagrams (overlay
-// observe) only ever count weak.
-func (s *runtimeState) noteUDPDatagram(addr net.Addr, game bool, replied bool) {
-	if addr == nil {
-		return
-	}
-	ip := remoteIP(addr.String())
-	if !isExternalSource(ip, s.selfAddrSet()) {
-		return
-	}
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
-	was := r.udpVerdict
-	if !game {
-		// Sensor/overlay datagrams: rate-limit bookkeeping and
-		// never renew weak evidence indefinitely -- an arbitrary
-		// datagram stream must not block UDP judgement forever.
-		if now.Sub(r.lastDatagramNote) < time.Second {
-			r.mu.Unlock()
-			return
-		}
-		r.lastDatagramNote = now
-		if !r.udpWeakAt.IsZero() && now.Sub(r.udpWeakAt) <= reachWeakTTL {
-			r.mu.Unlock()
-			return
-		}
-	}
-	if game {
-		if r.udpWeakFirst.IsZero() || now.Sub(r.udpWeakFirst) > reachUDPWeakWindow {
-			r.udpWeakFirst = now
-			r.udpWeakCount = 1
-		} else {
-			r.udpWeakCount++
-		}
-		r.udpWeakAt = now
-		r.udpWeakKind = "game"
-		if udpWeakGate(r.udpWeakFirst, now, r.udpRepliedAt) && r.udpWeakCount >= 2 {
-			r.udpVerdict = verdictProven
-			r.lastUDPExternal = now
-			r.selfFailUDP = 0
-			r.logEvidence("udp-game-double")
-			if r.frozenUDP && now.After(r.snoozeUDP) && !r.pendingUDP {
-				r.pendingUDP = true
-				r.pendingSince = now
-			}
-		} else {
-			r.logEvidence("udp-game-weak")
-		}
-		if replied {
-			r.udpRepliedAt = now
-		}
-	} else {
-		// Overlay observe: weak only (renewal capped above).
-		r.udpWeakAt = now
-		r.udpWeakKind = "datagram"
-		r.logEvidence("udp-datagram-weak")
-	}
-	changed := r.udpVerdict != was
-	r.mu.Unlock()
-	if changed {
-		s.persistReach()
-		s.reachWake()
-	}
-}
-
-func (s *runtimeState) noteUDPObserveAddr(addr net.Addr) {
-	s.noteUDPDatagram(addr, false, false)
-}
-
-// --- persistence (.c6, sealed, fingerprint-guarded) ---
-
-type reachPersist struct {
-	Version      int       `json:"v"`
-	TCP          string    `json:"tcp"`
-	UDP          string    `json:"udp"`
-	FrozenTCP    bool      `json:"ftcp,omitempty"`
-	FrozenUDP    bool      `json:"fudp,omitempty"`
-	PendingTCP   bool      `json:"ptcp,omitempty"`
-	PendingUDP   bool      `json:"pudp,omitempty"`
-	PendingSince time.Time `json:"psince,omitempty"`
-	SnoozeTCP    time.Time `json:"stcp,omitempty"`
-	SnoozeUDP    time.Time `json:"sudp,omitempty"`
-	EvidenceAt   time.Time `json:"eat,omitempty"`
-	JudgedAt     time.Time `json:"jat,omitempty"`
-	SavedAt      time.Time `json:"sat,omitempty"`
-	WeakAt       time.Time `json:"wat,omitempty"`
-	ObserveCarry int64     `json:"carry,omitempty"` // seconds
-	Fingerprint  string    `json:"fp"`
-}
-
-func (s *runtimeState) reachFingerprint() string {
-	class, cand := s.allocInfo()
-	raw := fmt.Sprintf("%s|%v|%s|%s|%d", class, s.portAllocated,
-		cand, s.manualNodeHost(), s.port)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:8])
-}
-
-func (s *runtimeState) persistReach() {
-	if s.runtimeDir == "" {
-		return
-	}
-	r := s.reach()
-	r.mu.Lock()
-	p := reachPersist{
-		Version: 1, TCP: r.tcpVerdict.String(), UDP: r.udpVerdict.String(),
-		FrozenTCP: r.frozenTCP, FrozenUDP: r.frozenUDP,
-		PendingTCP: r.pendingTCP, PendingUDP: r.pendingUDP,
-		PendingSince: r.pendingSince, SnoozeTCP: r.snoozeTCP, SnoozeUDP: r.snoozeUDP,
-		EvidenceAt: r.lastTCPExternal, WeakAt: r.udpWeakAt,
-		JudgedAt: r.judgedAt, SavedAt: r.now(),
-		ObserveCarry: int64(r.observeCarry / time.Second),
-	}
-	r.observePersisted = r.observeCarry
-	r.mu.Unlock()
-	p.Fingerprint = s.reachFingerprint()
-	raw, err := json.Marshal(p)
-	if err != nil {
-		return
-	}
-	_ = writeSealedState(s.statePath("reach.dat"), raw)
-}
-
-func (s *runtimeState) loadReach() {
-	raw, ok := readStateFile(s.statePath("reach.dat"))
-	if !ok {
-		return
-	}
-	var p reachPersist
-	if json.Unmarshal(raw, &p) != nil || p.Version != 1 {
-		return // corrupt: fail-open unknown
-	}
-	now := time.Now()
-	for _, ts := range []time.Time{p.EvidenceAt, p.JudgedAt, p.SavedAt, p.PendingSince} {
-		if ts.After(now.Add(5 * time.Minute)) {
-			return // clock nonsense: fail-open
-		}
-	}
-	if p.Fingerprint != s.reachFingerprint() {
-		return // allocation changed: verdicts+frozen void together (V-3)
-	}
-	// TTL anchor: the latest of evidence/judgement/save times. A
-	// no-entry verdict with no timestamp at all (legacy zero
-	// EvidenceAt) must not live forever: it is void.
-	anchor := p.EvidenceAt
-	if p.JudgedAt.After(anchor) {
-		anchor = p.JudgedAt
-	}
-	if anchor.IsZero() {
-		anchor = p.PendingSince
-	}
-	verdictFresh := !anchor.IsZero() && now.Sub(anchor) <= reachPersistTTL &&
-		(p.TCP != "" || p.UDP != "")
-	r := s.reach()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.observeLastTick = now
-	if verdictFresh {
-		r.tcpVerdict = parseVerdict(p.TCP)
-		r.udpVerdict = parseVerdict(p.UDP)
-		r.lastTCPExternal = p.EvidenceAt
-		r.judgedAt = p.JudgedAt
-		if r.tcpVerdict == verdictProven {
-			r.everProvenTCP = true
-		}
-		// Frozen lives and dies with its verdict.
-		r.frozenTCP, r.frozenUDP = p.FrozenTCP, p.FrozenUDP
-		if !p.PendingSince.IsZero() && now.Sub(p.PendingSince) <= reachPersistTTL {
-			r.pendingTCP, r.pendingUDP = p.PendingTCP, p.PendingUDP
-			r.pendingSince = p.PendingSince
-		}
-	}
-	r.snoozeTCP, r.snoozeUDP = p.SnoozeTCP, p.SnoozeUDP
-	if !p.WeakAt.IsZero() && now.Sub(p.WeakAt) <= reachWeakTTL {
-		r.udpWeakAt = p.WeakAt
-		r.udpWeakKind = "datagram"
-	}
-	if p.ObserveCarry > 0 {
-		carry := time.Duration(p.ObserveCarry) * time.Second
-		if carry > reachObserveCarryMax {
-			carry = reachObserveCarryMax
-		}
-		r.observeCarry = carry
-		r.observePersisted = carry
-	}
-}
-
-// --- form application ---
-
-// observeElapsedLocked advances unknown-time accounting by the
-// real increment since the last tick and returns the accumulated
-// total. Carry only ever grows by true elapsed unknown time --
-// the old elapsed=now-listen+carry; carry=elapsed doubled every
-// round and judged deployments dead at ~4 real minutes.
-// Caller holds r.mu.
-func (r *reachState) observeElapsedLocked(now time.Time) time.Duration {
-	if r.observeLastTick.IsZero() {
-		r.observeLastTick = now
-		return r.observeCarry
-	}
-	if r.tcpVerdict == verdictUnknown && !r.decayedUnknown {
-		if delta := now.Sub(r.observeLastTick); delta > 0 {
-			r.observeCarry += delta
-			if r.observeCarry > reachObserveCarryMax {
-				r.observeCarry = reachObserveCarryMax
-			}
-		}
-	}
-	r.observeLastTick = now
-	return r.observeCarry
-}
-
-// observeElapsedPeek is the read-only twin for rendering/form
-// derivation: same total, no mutation. Caller holds r.mu.
-func (r *reachState) observeElapsedPeek(now time.Time) time.Duration {
-	total := r.observeCarry
-	if r.tcpVerdict == verdictUnknown && !r.decayedUnknown &&
-		!r.observeLastTick.IsZero() {
-		if delta := now.Sub(r.observeLastTick); delta > 0 {
-			total += delta
-		}
-	}
-	if total > reachObserveCarryMax {
-		total = reachObserveCarryMax
-	}
-	return total
-}
-
 func (s *runtimeState) currentFormInput() reachFormInput {
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
 	in := reachFormInput{
-		tcpVerdict: r.tcpVerdict, udpVerdict: r.udpVerdict,
-		frozenTCP: r.frozenTCP, frozenUDP: r.frozenUDP,
-		decayedUnknown: r.decayedUnknown,
+		nodeTCP: normNodeSwitch(s.getEnv("NODE_TCP", "")),
+		nodeUDP: normNodeSwitch(s.getEnv("NODE_UDP", "")),
+		nodeWS:  normNodeSwitch(s.getEnv("NODE_WS", "")),
+		intent:  s.tunnelIntent(),
+		ingress: s.ingressCandidate(),
 	}
-	elapsed := r.observeElapsedPeek(now)
-	due := r.fallbackDue
-	r.mu.Unlock()
-	in.observeDone = elapsed >= reachObserveWindow &&
-		(due.IsZero() || !now.Before(due))
-	in.directMode, in.directModeSet = normDirectMode(s.getEnv(cfgKeyDirect, ""))
-	in.panelMode, _ = normPanelMode(s.getEnv(cfgKeyPanel, ""))
-	in.panelModeConsole = s.envSourceLayer(cfgKeyPanel) == "console"
-	in.nodeTCP = normNodeSwitch(s.getEnv("NODE_TCP", ""))
-	in.nodeUDP = normNodeSwitch(s.getEnv("NODE_UDP", ""))
-	in.nodeWS = normNodeSwitch(s.getEnv("NODE_WS", ""))
-	in.noPublicPort = s.noPublicPort
-	in.intent = s.tunnelIntent()
-	in.ingress = s.ingressCandidate()
 	s.mu.RLock()
 	in.certOK = s.certPin != ""
 	s.mu.RUnlock()
@@ -1199,14 +503,6 @@ func (s *runtimeState) currentFormInput() reachFormInput {
 	in.hy2Cap = reachHy2Cap(s)
 	in.webhook = reachWebhookActive(s)
 	in.offlineForm = s.offlineMode()
-	if limit := cgroupMemoryLimit(); limit > 0 && limit < lowMemFloor {
-		in.lowMemBelowFloor = true
-	}
-	r.mu.Lock()
-	if r.forceLowMem {
-		in.lowMemBelowFloor = true
-	}
-	r.mu.Unlock()
 	return in
 }
 
@@ -1218,7 +514,7 @@ func (s *runtimeState) currentForm() reachForm {
 		r.mu.Unlock()
 		// Publish flags follow ingress/cert facts live, in both
 		// directions: boot may derive before they exist, and an
-		// ingress that later disappears must stop being published
+		// address that later disappears must stop being published
 		// (never an empty-address node).
 		s.mu.RLock()
 		certOK := s.certPin != ""
@@ -1241,22 +537,8 @@ func (s *runtimeState) currentForm() reachForm {
 	return f
 }
 
-// connectorSoftOffBlocked is the thin-form soft-off gate shared by
-// the connector manager's initial decision and netManager.apply.
-// TUNNEL_MODE=off (or TUNNEL_ENABLE=0) is a soft explicit off that
-// tunnelRequested() deliberately does not recognise -- disableArgo
-// seeding and the WS publish gate hang off tunnelRequested(), so
-// folding TUNNEL_MODE into it would move more than this gate. The
-// form is derived fresh (never the cached currentForm, which may
-// predate the explicit off): under a soft off deriveForm wants no
-// connector except the one sanctioned override, a freshly
-// console-saved PANEL_MODE=relay, which yields panel-only
-// (wantConnector=true, runWS=false) and must still start. So:
-// explicitOff && !wantConnector blocks, console panel-only passes,
-// and TUNNEL_MODE=off coexisting with TUNNEL_ENABLE=1 /
-// TUNNEL_SECRET / PUBLIC_HOST (including enable_argo build
-// defaults) can no longer start the connector at boot or via a
-// relay.want on/restart. Hard off (offline) is gated separately.
+// connectorSoftOffBlocked: explicit tunnel off blocks connector
+// start in every form (thin manager gate).
 func (s *runtimeState) connectorSoftOffBlocked() bool {
 	in := s.currentFormInput()
 	if !in.intent.explicitOff || in.intent.offline {
@@ -1266,147 +548,53 @@ func (s *runtimeState) connectorSoftOffBlocked() bool {
 }
 
 // connectorInitialStart is the thin connector manager's boot
-// decision, extracted so the TUNNEL_MODE=off matrix is testable
-// without running the manager loop.
+// decision, extracted so the TUNNEL_MODE=off matrix is testable.
 func (s *runtimeState) connectorInitialStart() bool {
 	return (s.tunnelRequested() || s.currentForm().wantConnector) &&
 		!s.tunnelIntent().offline && !s.connectorSoftOffBlocked()
 }
 
-// applyForm recomputes the form and drives engine/connector/
-// subscription. Manual=true bypasses auto-switch rate limiting.
+// applyForm recomputes the manual form and drives
+// engine/connector/subscription. No judgement, no rate limiting:
+// the operator's switch is the only input.
 func (s *runtimeState) applyForm(manual bool) reachForm {
 	in := s.currentFormInput()
 	f := deriveForm(in)
 	r := s.reach()
-	now := r.now()
 	r.mu.Lock()
 	prev := r.form
 	hadPrev := r.formInit
-	// I-03 latch: a sentinel-started panel fallback is never torn
-	// down automatically (e.g. TCP turns proven): the panel CF
-	// link the operator may be holding must not silently die.
-	// Explicit off / panel-mode direct|off / offline still stop it.
-	if hadPrev && r.fallbackLatched && !f.wantConnector &&
-		!in.intent.explicitOff && !in.offlineForm &&
-		in.panelMode == "auto" && prev.wantConnector {
-		f.role = prev.role
-		if f.role == roleNodePanel || f.role == roleNodeOnly {
-			f.role = rolePanelOnly
-			if in.webhook {
-				f.role = rolePanelHook
-			}
-		}
-		f.wantConnector = true
-		f.runWS = false
-		f.pubWS = false
-		f.comboNote = "fallback-latched"
-	}
 	changed := !hadPrev || prev != f
-	if changed && hadPrev && !manual {
-		// Auto-switch rate limit, three limits in parallel:
-		// gap >=10m, rolling 1h <=1, rolling 24h <=2. Deferred,
-		// never silently dropped: console shows the wait.
-		recentHour, recentDay := 0, 0
-		for _, t := range r.switchTimes {
-			if now.Sub(t) < time.Hour {
-				recentHour++
-			}
-			if now.Sub(t) < 24*time.Hour {
-				recentDay++
-			}
-		}
-		until := time.Time{}
-		if !r.lastSwitch.IsZero() && now.Sub(r.lastSwitch) < reachSwitchMinGap {
-			until = r.lastSwitch.Add(reachSwitchMinGap)
-		}
-		if recentHour >= reachSwitchPerHour {
-			// earliest switch inside the hour frees the slot
-			for _, t := range r.switchTimes {
-				if now.Sub(t) < time.Hour {
-					if u := t.Add(time.Hour); until.IsZero() || u.After(until) {
-						until = u
-					}
-					break
-				}
-			}
-		}
-		if recentDay >= reachSwitchPerDay {
-			for _, t := range r.switchTimes {
-				if now.Sub(t) < 24*time.Hour {
-					if u := t.Add(24 * time.Hour); u.After(until) {
-						until = u
-					}
-					break
-				}
-			}
-		}
-		if !until.IsZero() && now.Before(until) {
-			r.switchDeferredUntil = until
-			r.mu.Unlock()
-			return prev
-		}
-	}
 	if changed {
 		r.form = f
 		r.formInit = true
 		r.formGen++
-		r.switchDeferredUntil = time.Time{}
-		if hadPrev && !manual {
-			r.lastSwitch = now
-			r.switchTimes = append(r.switchTimes, now)
-			// prune beyond a day
-			kept := r.switchTimes[:0]
-			for _, t := range r.switchTimes {
-				if now.Sub(t) < 24*time.Hour {
-					kept = append(kept, t)
-				}
-			}
-			r.switchTimes = kept
-		}
 	}
 	gen := r.formGen
 	r.mu.Unlock()
+	s.watchUDPHeartbeat()
 	if !changed {
-		// Sensor takeover retry: a cut-UDP rebuild that was queued
-		// behind the claim made the first sensor bind fail (engine
-		// still held the port); an unchanged form must still retry
-		// the bind, or UDP recovery observation stays absent until
-		// the form happens to change again.
-		s.syncUDPSensor(f)
+		s.syncUDPHeartbeat()
 		return f
 	}
-	s.driveConnector(f, in)
-	// HY2 recovery order: the UDP sensor must release hy2Port
-	// BEFORE the engine rebuild tries to bind it, or the engine
-	// silently degrades to no-HY2 and a dead node gets published.
-	// Cutting is the mirror: sensor takes the port only after the
-	// engine has released it.
+	// HY2 taking the UDP port back: release the standalone
+	// heartbeat socket before the engine rebuild binds it.
 	if f.runUDP {
-		s.syncUDPSensor(f)
+		s.stopUDPHeartbeat()
 	}
+	s.driveConnector(f, in)
 	if !hadPrev || prev.runTCP != f.runTCP || prev.runUDP != f.runUDP || prev.runWS != f.runWS {
 		s.rebuildEngineDesired(prev, gen, in)
 	}
-	s.syncUDPSensor(f)
 	go s.refreshSubscription()
+	s.syncUDPHeartbeat()
 	return f
-}
-
-// softOverridePanel: the single sanctioned override of a soft
-// explicit off -- fresh console PANEL_MODE=relay, panel role only.
-// Node tunnel stays off; hard off (offline) never yields.
-func softOverridePanel(f reachForm, in reachFormInput) bool {
-	return in.intent.explicitOff && !in.intent.offline &&
-		in.panelMode == "relay" && in.panelModeConsole &&
-		(f.role == rolePanelOnly || f.role == rolePanelHook)
 }
 
 func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 	r := s.reach()
-	now := r.now()
 	r.mu.Lock()
-	started := r.sentinelStarted
+	started := r.started
 	hook := r.connectorFn
 	r.mu.Unlock()
 	drive := func(on bool) {
@@ -1423,16 +611,14 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 			s.writeRelayWant("off")
 		}
 	}
-	if in.intent.offline {
-		// Double insurance for classic launchers (old launcher +
-		// new engine): core writes relay.want off under hardOff
-		// and refuses toggle-on (applyRelayToggle).
+	if in.intent.offline || in.intent.explicitOff {
+		// Explicit off wins: write want-off once (double insurance
+		// against an old classic launcher) and mark core state.
 		r.mu.Lock()
 		already := r.wantOffWritten
 		r.wantOffWritten = true
-		wasStarted := r.sentinelStarted
-		r.sentinelStarted = false
-		r.fallbackLatched = false
+		wasStarted := r.started
+		r.started = false
 		r.mu.Unlock()
 		if !already || wasStarted {
 			drive(false)
@@ -1443,55 +629,21 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 		s.mu.Unlock()
 		return
 	}
-	if f.wantConnector && in.intent.explicitOff && !in.intent.offline &&
-		!softOverridePanel(f, in) {
-		// Soft explicit off (TUNNEL_ENABLE=0 / TUNNEL_MODE=off) is
-		// recognised by the core in every repo, not only by the
-		// classic launcher: a stale form or an auto-fallback must
-		// never start the connector. The one exception is a fresh
-		// console PANEL_MODE=relay overriding the stale soft off
-		// for panel-only (softOverridePanel). Write want-off so an
-		// old launcher watcher is stopped too.
-		r.mu.Lock()
-		already := r.wantOffWritten
-		r.wantOffWritten = true
-		wasStarted := r.sentinelStarted
-		r.sentinelStarted = false
-		r.fallbackLatched = false
-		r.mu.Unlock()
-		if !already || wasStarted {
-			drive(false)
-		}
-		s.mu.Lock()
-		s.disableArgo = true
-		s.tunnelUp = false
-		s.mu.Unlock()
-		return
-	}
+	r.mu.Lock()
+	r.wantOffWritten = false
+	r.mu.Unlock()
 	if f.wantConnector {
 		if in.intent.requested {
-			// User-requested tunnel is already owned by the
+			// User-requested tunnel is owned by the
 			// launcher/thin manager; don't rewrite relay.want.
 			return
 		}
-		if in.lowMemBelowFloor {
-			r.mu.Lock()
-			if r.lowMemTried && !started {
-				r.mu.Unlock()
-				return
-			}
-			r.lowMemTried = true
-			r.mu.Unlock()
-		}
+		// NODE_WS=on asked for the tunnel: start it ourselves.
 		r.mu.Lock()
-		already := r.sentinelStarted
+		already := r.started
 		if !already {
-			r.sentinelStarted = true
-			r.connectorStarts++
-			r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
-		}
-		if f.role == rolePanelOnly || f.role == rolePanelHook {
-			r.fallbackLatched = true
+			r.started = true
+			r.connectorNextTry = r.now().Add(backoffFor(r.connectorAttempt))
 		}
 		r.mu.Unlock()
 		if !already {
@@ -1501,30 +653,12 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 	}
 	if started {
 		r.mu.Lock()
-		r.sentinelStarted = false
-		r.fallbackLatched = false
+		r.started = false
 		r.mu.Unlock()
 		drive(false)
-		if in.intent.explicitOff {
-			s.mu.Lock()
-			s.disableArgo = true
-			s.tunnelUp = false
-			s.mu.Unlock()
-		}
 	}
 }
 
-// rebuildEngineDesired: single claim slot, generation-checked,
-// rollback to the form the engine last built successfully.
-// Claim-busy retries coalesce into one bounded goroutine. The
-// queued retry deliberately does NOT capture prevForm/in as truth:
-// by the time the claim frees, the operator may have flipped an
-// explicit off or a new desired form, so rebuildClaimed re-reads
-// the current form/input and the generation at build time (the
-// passed prevForm/in are only the never-built fallback). Retry
-// exhaustion is explicit: engineErr=rebuild-exhausted, desired
-// rolled back to the engine's actual form, sensor/connector
-// re-driven from fresh input -- never a silent desired!=engine.
 func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in reachFormInput) {
 	r := s.reach()
 	r.mu.Lock()
@@ -1582,7 +716,7 @@ func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in r
 
 // rebuildExhausted: claim never freed within the bound. Say so
 // (engineErr + banner), roll desired back to what the engine
-// actually runs when there is one, and re-drive sensor/connector
+// actually runs when there is one, and re-drive connector
 // from fresh input so no stale intent is written. The next
 // applyForm re-derives from settings and retries the switch.
 func (s *runtimeState) rebuildExhausted(prevForm reachForm) {
@@ -1599,7 +733,6 @@ func (s *runtimeState) rebuildExhausted(prevForm reachForm) {
 	r.mu.Unlock()
 	debugf("engine rebuild retry exhausted; desired rolled back, engine unchanged")
 	if built {
-		s.syncUDPSensor(engineForm)
 		s.driveConnector(engineForm, s.currentFormInput())
 	}
 	go s.refreshSubscription()
@@ -1633,11 +766,6 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		}
 		r.mu.Unlock()
 		s.syncArgoInboundLive()
-		if desired.runUDP {
-			// Release the sensor before the engine binds HY2,
-			// including on the queued-retry path.
-			s.syncUDPSensor(desired)
-		}
 		build := buildFn
 		if build == nil {
 			build = s.startEmbeddedEngine
@@ -1647,11 +775,6 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		superseded := r.formGen != genAtBuild
 		r.mu.Unlock()
 		if err == nil {
-			// Sensor takeover after a cut: the queued rebuild held
-			// the port while applyForm first tried to bind, so the
-			// success path must (re)sync the sensor to the form the
-			// engine now runs.
-			s.syncUDPSensor(s.currentForm())
 			r.mu.Lock()
 			switch r.engineErr {
 			case "rebuild-failed", "rollback-failed", "engine-failed", "rebuild-exhausted":
@@ -1681,7 +804,6 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		r.formInit = true
 		r.formGen++
 		r.mu.Unlock()
-		s.syncUDPSensor(rollback)
 		s.driveConnector(rollback, s.currentFormInput())
 		if err2 := build(); err2 != nil {
 			debugf("engine rollback rebuild failed: %v", err2)
@@ -1690,7 +812,6 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 			r.liveTCP, r.liveUDP, r.liveWS = false, false, false
 			r.mu.Unlock()
 		} else {
-			s.syncUDPSensor(rollback)
 			// After the rollback build (which clears the code on
 			// success): the switch failure stays visible.
 			r.mu.Lock()
@@ -1783,428 +904,8 @@ func (s *runtimeState) syncArgoInboundLive() {
 	_ = changed
 }
 
-// --- UDP sensor (HY2 cut: independent listener takes the port) ---
+// --- connector watchdog ---
 
-func (s *runtimeState) syncUDPSensor(f reachForm) {
-	r := s.reach()
-	want := !f.runUDP && reachDirectCap(s) && reachHy2Cap(s) && s.hy2Port > 0
-	r.mu.Lock()
-	have := r.udpSensor != nil
-	if !want {
-		// Sensor not needed (HY2 runs or no cap): a stale bind
-		// error from an earlier cut must not keep warning.
-		r.udpSensorErr = ""
-		conn := r.udpSensor
-		r.udpSensor = nil
-		r.mu.Unlock()
-		if conn != nil {
-			_ = conn.Close()
-		}
-		return
-	}
-	if have {
-		r.udpSensorErr = ""
-		r.mu.Unlock()
-		return
-	}
-	r.mu.Unlock()
-	conn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", s.hy2Port))
-	if err != nil {
-		r.mu.Lock()
-		r.udpSensorErr = "bind-failed"
-		r.mu.Unlock()
-		debugf("udp sensor bind failed: %v", err)
-		return
-	}
-	r.mu.Lock()
-	if r.udpSensor != nil || (r.formInit && r.form.runUDP) {
-		// Another sync won, or the form flipped back to running
-		// HY2 while we bound: never hold the engine's port.
-		r.mu.Unlock()
-		_ = conn.Close()
-		return
-	}
-	r.udpSensor = conn
-	r.udpSensorErr = ""
-	r.mu.Unlock()
-	go s.udpSensorLoop(conn)
-}
-
-func (s *runtimeState) udpSensorLoop(conn net.PacketConn) {
-	buf := make([]byte, 2048)
-	for {
-		n, addr, err := conn.ReadFrom(buf)
-		if err != nil {
-			return
-		}
-		pkt := append([]byte(nil), buf[:n]...)
-		if _, _, _, ok := classifyUDPGamePacket(pkt); ok {
-			reply := s.handleUDPGamePacket(pkt, addr)
-			if len(reply) > 0 {
-				_, _ = conn.WriteTo(reply, addr)
-			}
-		} else {
-			s.noteUDPDatagram(addr, false, false)
-		}
-	}
-}
-
-// --- self-probe (weakest evidence, strictly limited) ---
-
-func (s *runtimeState) selfProbeTCP(host string, port int) (time.Duration, error) {
-	r := s.reach()
-	if r.probeTCPFn != nil {
-		return r.probeTCPFn(host, port)
-	}
-	nonce := make([]byte, 8)
-	_, _ = rand.Read(nonce)
-	token := hex.EncodeToString(nonce)
-	r.mu.Lock()
-	r.probeNonce = token
-	r.probeUntil = time.Now().Add(10 * time.Second)
-	r.mu.Unlock()
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), reachProbeTCPTimeout)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(reachProbeTCPTimeout))
-	// Ordinary game-page request; nonce rides a normal header so
-	// the response shape is unchanged.
-	_, err = fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nIf-None-Match: \"%s\"\r\nConnection: close\r\n\r\n", host, token)
-	if err != nil {
-		return 0, err
-	}
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if n == 0 {
-		if err != nil {
-			return 0, err
-		}
-		return 0, fmt.Errorf("empty reply")
-	}
-	return time.Since(start), nil
-}
-
-func (s *runtimeState) selfProbeUDP(host string, port int) (time.Duration, error) {
-	r := s.reach()
-	if r.probeUDPFn != nil {
-		return r.probeUDPFn(host, port)
-	}
-	if !s.udpGameEnabled() {
-		return 0, errProbeUnavailable
-	}
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(host, strconv.Itoa(port)), reachProbeUDPTimeout)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	nonce := make([]byte, 8)
-	_, _ = rand.Read(nonce)
-	pkt := buildUDPGameRequest(udpGamePing, 1, nonce, udpGameMinRequest)
-	start := time.Now()
-	_ = conn.SetDeadline(time.Now().Add(reachProbeUDPTimeout))
-	if _, err := conn.Write(pkt); err != nil {
-		return 0, err
-	}
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
-	if err != nil || n < udpGameReplyLen {
-		if err == nil {
-			err = fmt.Errorf("short reply")
-		}
-		return 0, err
-	}
-	return time.Since(start), nil
-}
-
-var errProbeUnavailable = fmt.Errorf("probe unavailable")
-
-// shouldSelfProbe is the steady-state probe gate (D7): evaluation
-// is cheap and frequent, knocking on our own public address is
-// not. Manual recheck always probes; recovery-pending never does;
-// no-entry probes every ~6h (recovery is sensor-driven); proven /
-// steady unknown only when an hour passed with zero external
-// evidence. The first 2h of unknown (observation + fallback
-// window) probes every round, as judgement needs the failures.
-func (s *runtimeState) shouldSelfProbe(manual bool, now time.Time) bool {
-	if manual {
-		return true
-	}
-	r := s.reach()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.pendingTCP || r.pendingUDP {
-		return false
-	}
-	bootAge := now.Sub(r.bootMono)
-	switch r.tcpVerdict {
-	case verdictNoEntry:
-		return r.lastProbeAt.IsZero() || now.Sub(r.lastProbeAt) >= 6*time.Hour
-	case verdictProven:
-		if !r.lastTCPExternal.IsZero() && now.Sub(r.lastTCPExternal) < time.Hour {
-			return false
-		}
-		return r.lastProbeAt.IsZero() || now.Sub(r.lastProbeAt) >= 55*time.Minute
-	default: // unknown
-		if bootAge < 2*time.Hour && !r.decayedUnknown {
-			return true
-		}
-		if !r.lastTCPExternal.IsZero() && now.Sub(r.lastTCPExternal) < time.Hour {
-			return false
-		}
-		return r.lastProbeAt.IsZero() || now.Sub(r.lastProbeAt) >= 55*time.Minute
-	}
-}
-
-// maybeProbeFromRender: console rendering may nudge one diagnostic
-// round at most once a minute (egress prefill), never per refresh.
-func (s *runtimeState) maybeProbeFromRender() {
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
-	if now.Sub(r.lastRenderProbe) < time.Minute && !r.lastRenderProbe.IsZero() {
-		r.mu.Unlock()
-		return
-	}
-	r.lastRenderProbe = now
-	r.mu.Unlock()
-	s.startProbeRound(false)
-}
-
-// probeRound: one sentinel evaluation. Returns false when a
-// round is already running (single-flight) so callers can say so
-// honestly instead of reporting a swallowed recheck as applied.
-// Never probes offline, never probes egress.
-func (s *runtimeState) probeRound(manual bool) bool {
-	if !s.claimProbeRound() {
-		return false
-	}
-	defer s.releaseProbeRound()
-	s.probeRoundBody(manual)
-	return true
-}
-
-// startProbeRound claims the single-flight slot synchronously and
-// runs the round in the background; false means already running.
-func (s *runtimeState) startProbeRound(manual bool) bool {
-	if !s.claimProbeRound() {
-		return false
-	}
-	go func() {
-		defer s.releaseProbeRound()
-		s.probeRoundBody(manual)
-	}()
-	return true
-}
-
-func (s *runtimeState) claimProbeRound() bool {
-	r := s.reach()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.probeRunning {
-		return false
-	}
-	r.probeRunning = true
-	return true
-}
-
-func (s *runtimeState) releaseProbeRound() {
-	r := s.reach()
-	r.mu.Lock()
-	r.probeRunning = false
-	r.mu.Unlock()
-}
-
-func (s *runtimeState) probeRoundBody(manual bool) {
-	r := s.reach()
-	intent := s.tunnelIntent()
-	now := r.now()
-	r.mu.Lock()
-	r.lastCheck = now
-	if r.fallbackDue.IsZero() {
-		// 10-15 minute randomised fallback start (M-21), measured
-		// in accumulated unknown time so restarts keep the window.
-		jitter := time.Duration(now.UnixNano() % int64(reachFallbackJitter))
-		remain := reachObserveWindow + jitter - r.observeElapsedPeek(now)
-		r.fallbackDue = now.Add(remain)
-	}
-	r.mu.Unlock()
-
-	class, cand := s.allocInfo()
-	manualHost := s.manualNodeHost()
-	probeHost := manualHost
-	if probeHost == "" && (class == allocPublic || class == allocHostname) {
-		probeHost = cand
-	}
-	// Resolve manual hostname for exclusion set (sentinel only,
-	// never on the connection path; M-05).
-	if manualHost != "" && net.ParseIP(manualHost) == nil && !intent.offline {
-		if ips, err := net.LookupIP(manualHost); err == nil {
-			r.mu.Lock()
-			r.manualResolved = map[string]bool{}
-			for _, ip := range ips {
-				r.manualResolved[ip.String()] = true
-			}
-			r.manualResolvedAt = now
-			r.mu.Unlock()
-		}
-	}
-	// Egress diagnostic, low frequency, never offline.
-	if !intent.offline {
-		r.mu.Lock()
-		stale := r.egress == "" || now.Sub(r.egressAt) > time.Hour
-		r.mu.Unlock()
-		if stale {
-			eg := ""
-			if r.egressFn != nil {
-				eg = r.egressFn()
-			} else if probeHost == "" || manual {
-				eg = s.egressIP()
-			}
-			r.mu.Lock()
-			if eg != "" {
-				r.egress = eg
-			}
-			r.egressAt = now // throttle even on failure
-			r.mu.Unlock()
-		}
-	}
-
-	if !intent.offline && probeHost != "" && s.shouldSelfProbe(manual, now) {
-		r.mu.Lock()
-		r.lastProbeAt = now
-		r.mu.Unlock()
-		advTCP, advUDP := s.realityPort, s.hy2Port
-		if mp := s.manualNodePort(); mp > 0 {
-			if s.realityPort == s.port {
-				advTCP = mp
-			}
-			if s.hy2Port == s.port {
-				advUDP = mp
-			}
-		}
-		if rtt, err := s.selfProbeTCP(probeHost, advTCP); err == nil {
-			r.mu.Lock()
-			r.selfOKTCP = true
-			r.selfFailTCP = 0
-			r.selfRTTms = rtt.Milliseconds()
-			r.mu.Unlock()
-		} else {
-			r.mu.Lock()
-			if r.selfFailTCP == 0 {
-				r.selfFailTCPFirst = now
-			}
-			r.selfFailTCP++
-			r.mu.Unlock()
-		}
-		if rtt, err := s.selfProbeUDP(probeHost, advUDP); err == nil {
-			r.mu.Lock()
-			r.selfOKUDP = true
-			r.selfFailUDP = 0
-			if r.selfRTTms < 0 {
-				r.selfRTTms = rtt.Milliseconds()
-			}
-			r.mu.Unlock()
-		} else if err != errProbeUnavailable {
-			r.mu.Lock()
-			if r.selfFailUDP == 0 {
-				r.selfFailUDPFirst = now
-			}
-			r.selfFailUDP++
-			r.mu.Unlock()
-		}
-	}
-	s.evaluateVerdicts(class, probeHost == "")
-	s.applyForm(manual)
-	s.connectorWatchdog()
-}
-
-func (s *runtimeState) evaluateVerdicts(class allocClass, noCandidate bool) {
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
-	elapsed := r.observeElapsedLocked(now)
-	ev := verdictEvidence{
-		allocClass: class, portAllocated: s.portAllocated,
-		// A typed-but-invalid NODE_HOST is still manual intent:
-		// never read a format error as "no entrance, judge dead".
-		manualHost:     strings.TrimSpace(s.getEnv("NODE_HOST", "")) != "",
-		manualPort:     s.manualNodePort() > 0,
-		observeElapsed: elapsed, noCandidate: noCandidate,
-		realStand: s.realStand, cooling: now.Before(r.coolingUntil),
-	}
-	changed := false
-	// TCP
-	if r.tcpVerdict == verdictUnknown {
-		ev.zeroExternal = r.lastTCPExternal.IsZero()
-		ev.selfFailCount = r.selfFailTCP
-		if r.selfFailTCP > 0 {
-			ev.selfFailSpan = now.Sub(r.selfFailTCPFirst)
-		}
-		if ok, reason := canJudgeNoEntryTCP(ev); ok {
-			r.tcpVerdict = verdictNoEntry
-			r.judgedAt = now
-			r.frozenTCP = true
-			r.reasonTCP = reason
-			r.logEvidence("tcp-no-entry")
-			changed = true
-		}
-	} else if r.tcpVerdict == verdictProven {
-		silence := now.Sub(r.lastTCPExternal)
-		span := time.Duration(0)
-		if r.selfFailTCP > 0 {
-			span = now.Sub(r.selfFailTCPFirst)
-		}
-		if provenDecayed(silence, r.selfFailTCP, span) {
-			r.tcpVerdict = verdictUnknown
-			r.decayedUnknown = true
-			r.logEvidence("tcp-decayed")
-			changed = true
-		}
-	}
-	// UDP (asymmetric follow)
-	if r.udpVerdict == verdictUnknown {
-		ev.zeroExternal = r.lastUDPExternal.IsZero()
-		ev.selfFailCount = r.selfFailUDP
-		ev.selfFailSpan = 0
-		if r.selfFailUDP > 0 {
-			ev.selfFailSpan = now.Sub(r.selfFailUDPFirst)
-		}
-		ev.realStand = false
-		weakFresh := !r.udpWeakAt.IsZero() && now.Sub(r.udpWeakAt) <= reachWeakTTL
-		if canJudgeNoEntryUDP(ev, r.tcpVerdict, weakFresh) {
-			r.udpVerdict = verdictNoEntry
-			if r.judgedAt.IsZero() {
-				r.judgedAt = now
-			}
-			r.frozenUDP = true
-			r.reasonUDP = "no-entry"
-			r.logEvidence("udp-no-entry")
-			changed = true
-		}
-	}
-	// Pending expiry
-	if (r.pendingTCP || r.pendingUDP) && !r.pendingSince.IsZero() &&
-		now.Sub(r.pendingSince) > reachPersistTTL {
-		r.pendingTCP, r.pendingUDP = false, false
-		changed = true
-	}
-	carryDirty := r.observeCarry-r.observePersisted >= time.Minute
-	r.mu.Unlock()
-	if changed || carryDirty {
-		// Throttled carry persistence: frequent restarts keep the
-		// accumulated observation without writing every round.
-		s.persistReach()
-	}
-}
-
-// connectorWatchdog: re-assert relay.want on with fresh generation
-// after connector death, backoff-capped; hard failures never retry.
-// Backoff clears only after >=10m stable up (a connector that
-// registers then dies a minute later must keep climbing the
-// ladder, not restart at 1m forever).
 func (s *runtimeState) connectorWatchdog() {
 	f := s.currentForm()
 	if !f.wantConnector {
@@ -2234,20 +935,10 @@ func (s *runtimeState) connectorWatchdog() {
 	if hardConnectorFailure(reason) || reason == "off" {
 		return
 	}
-	if in.intent.explicitOff && !softOverridePanel(f, in) {
-		return // explicit off (hard or soft): watchdog never re-asserts on
+	if in.intent.explicitOff {
+		return // explicit off: watchdog never re-asserts on
 	}
 	r.mu.Lock()
-	if in.lowMemBelowFloor && r.lowMemTried {
-		// <96MB: at most one sentinel connector attempt per boot,
-		// including after the started connector dies -- the
-		// watchdog must not bypass the promise by retrying.
-		r.mu.Unlock()
-		return
-	}
-	if in.lowMemBelowFloor {
-		r.lowMemTried = true // this watchdog attempt is the one try
-	}
 	if now.Before(r.connectorNextTry) {
 		r.mu.Unlock()
 		return
@@ -2269,103 +960,53 @@ func (s *runtimeState) connectorWatchdog() {
 	}
 }
 
-// sentinel: single goroutine, jittered schedule (rulings §6.1).
-func (s *runtimeState) directSentinel(stopCh <-chan struct{}) {
-	r := s.reach()
-	// First probe 20-40s after listen, off the startup peak.
-	first := 20*time.Second + time.Duration(time.Now().UnixNano()%int64(20*time.Second))
-	timer := time.NewTimer(first)
-	defer timer.Stop()
+// connectorLoop: the only periodic reach work left -- connector
+// watchdog plus an hourly egress-candidate refresh when no better
+// publish address exists. No probing of our own ingress, ever.
+func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-stopCh:
 			return
-		case <-r.wake:
-			// Debounce event evaluations.
-			select {
-			case <-stopCh:
-				return
-			case <-time.After(2 * time.Second):
-			}
-			s.probeRound(false)
-		case <-timer.C:
-			s.probeRound(false)
+		case <-ticker.C:
 		}
-		timer.Reset(s.sentinelInterval())
+		s.connectorWatchdog()
+		if s.tunnelIntent().offline {
+			continue
+		}
+		r := s.reach()
+		r.mu.Lock()
+		stale := r.egress == "" || r.now().Sub(r.egressAt) > time.Hour
+		r.mu.Unlock()
+		if stale && s.manualNodeHost() == "" {
+			if class, _ := s.allocInfo(); class != allocPublic && class != allocHostname {
+				eg := ""
+				if r.egressFn != nil {
+					eg = r.egressFn()
+				} else {
+					eg = s.egressIP()
+				}
+				r.mu.Lock()
+				if eg != "" {
+					r.egress = eg
+				}
+				r.egressAt = r.now()
+				r.mu.Unlock()
+				if eg != "" {
+					go s.refreshSubscription()
+				}
+			}
+		}
 	}
 }
 
-func (s *runtimeState) sentinelInterval() time.Duration {
-	r := s.reach()
-	now := r.now()
-	r.mu.Lock()
-	elapsed := now.Sub(r.bootMono)
-	verdict := r.tcpVerdict
-	r.mu.Unlock()
-	jitter := func(base, spread time.Duration) time.Duration {
-		if spread <= 0 {
-			return base
-		}
-		return base - spread + time.Duration(now.UnixNano()%int64(2*spread))
-	}
-	// Independent backoff wake: a 1m/2m retry must not wait for
-	// the hourly steady-state evaluation.
-	r.mu.Lock()
-	nextTry := r.connectorNextTry
-	want := r.form.wantConnector
-	r.mu.Unlock()
-	if want && !nextTry.IsZero() {
-		if remain := nextTry.Sub(now); remain > 0 && remain < time.Hour {
-			if remain < 5*time.Second {
-				return 5 * time.Second
-			}
-			return remain
-		}
-	}
-	switch {
-	case elapsed < 2*time.Minute:
-		return 30 * time.Second
-	case elapsed < reachObserveWeakWindow:
-		return time.Minute
-	case verdict == verdictUnknown && elapsed < 2*time.Hour:
-		return jitter(15*time.Minute, 3*time.Minute)
-	default:
-		return jitter(time.Hour, 10*time.Minute)
-	}
-}
-
-// initReach: load persisted verdicts, derive initial form.
-// Called from initConfig once runtimeDir exists.
+// initReach derives the initial manual form.
 func (s *runtimeState) initReach() {
-	s.loadReach()
-	r := s.reach()
-	r.mu.Lock()
-	// Persisted no-entry: fallback immediately (observeDone via
-	// verdict), direct stays cut/frozen.
-	r.mu.Unlock()
 	_ = s.currentForm()
 }
 
-// confirmRecovery: user one-click switch back (per protocol).
-func (s *runtimeState) confirmRecovery(proto string) {
-	r := s.reach()
-	r.mu.Lock()
-	if proto == "tcp" || proto == "both" {
-		r.frozenTCP = false
-		r.pendingTCP = false
-	}
-	if proto == "udp" || proto == "both" {
-		r.frozenUDP = false
-		r.pendingUDP = false
-	}
-	r.coolingUntil = r.now().Add(reachRecoveryCooling)
-	r.mu.Unlock()
-	s.persistReach()
-	s.applyForm(true)
-}
-
-// tunnelOrigin: loopback source + (CF header OR Host=argoDomain).
-// Panel-only additionally fails closed structurally (see gate).
 func (s *runtimeState) tunnelOrigin(req *requestHead) bool {
 	if req == nil {
 		return false
@@ -2426,11 +1067,6 @@ func (s *runtimeState) tunnelGateAllowed(req *requestHead) bool {
 			return true
 		}
 		return false
-	case roleNodeOnly:
-		if !s.tunnelOrigin(req) {
-			return true
-		}
-		return !isSecret
 	case roleNodePanel:
 		if !s.tunnelOrigin(req) {
 			return true
@@ -2460,51 +1096,116 @@ func (s *runtimeState) adminLockKey(req *requestHead, scope string) string {
 	return key + "|" + scope
 }
 
-// reachDiag: verdict/role/reason codes only, no IPs or hostnames.
+// reachDiag: form codes only, no IPs or hostnames.
 func (s *runtimeState) reachDiag() map[string]interface{} {
-	r := s.reach()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	f := s.currentForm()
 	return map[string]interface{}{
-		"tcp": r.tcpVerdict.String(), "udp": r.udpVerdict.String(),
-		"role": r.form.role.String(), "reason": r.reasonTCP,
-		"evidence": r.evidenceKind,
+		"role": f.role.String(),
+		"tcp":  f.runTCP, "udp": f.runUDP, "ws": f.runWS,
 	}
 }
 
-func reachEscape(v string) string { return html.EscapeString(v) }
+type telegramEntrySet struct {
+	directEntry, directPanel, directSub string
+	tunnelEntry, tunnelPanel, tunnelSub string
+}
 
-var _ = filepath.Join
+// tunnelLiveNow is the connector fact TG/panel entrances gate on:
+// confirmed up, not disabled, no hard link failure. A residual
+// domain with a dead connector is not an entrance.
+func (s *runtimeState) tunnelLiveNow() bool {
+	s.mu.RLock()
+	up, disabled, domain := s.tunnelUp, s.disableArgo, s.argoDomain
+	s.mu.RUnlock()
+	return up && !disabled && domain != "" && !hardLinkFailure(s.linkFailure())
+}
 
-// reachNotifyNote: plain-ops TG line for empty/panel-only states.
-// No verdict/cat vocabulary beyond what TG already carries.
+// telegramEntries builds both entrances for the operator card,
+// gated on the same publishable facts as the console copy row:
+//   - address is ingressCandidate() only (manual > allocation >
+//     best candidate), never a stale cached serverIP first;
+//   - subscription entrances exist only where a subscription
+//     endpoint is actually served (heying account mode has none)
+//     and the corresponding nodes are publishable (engine
+//     actuals, not desired form);
+//   - tunnel entrances exist only while the connector is live;
+//     panel-only still gets its panel entrance, never a tunnel
+//     subscription.
+func (s *runtimeState) telegramEntries() telegramEntrySet {
+	var e telegramEntrySet
+	s.mu.RLock()
+	port := s.port
+	subPath := strings.TrimLeft(s.subPath, "/")
+	domain := s.argoDomain
+	s.mu.RUnlock()
+	host := s.ingressCandidate()
+	if mp := s.manualNodePort(); mp > 0 {
+		port = mp
+	}
+	tokenQ := ""
+	if token := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); token != "" {
+		tokenQ = "?token=" + url.QueryEscape(token)
+	}
+	secretPath := s.adminSecretPath()
+	pubTCP, pubUDP, pubWS := s.reachPublishable()
+	if host != "" && port >= 1 && port <= 65535 {
+		h := strings.Trim(host, "[]")
+		if strings.Contains(h, ":") {
+			h = "[" + h + "]"
+		}
+		e.directEntry = h + ":" + strconv.Itoa(port)
+		base := "http://" + e.directEntry
+		if secretPath != "" {
+			e.directPanel = base + secretPath
+		}
+		if reachSubEndpoint(s) && (pubTCP || pubUDP) {
+			e.directSub = base
+			if subPath != "" {
+				e.directSub += "/" + subPath
+			}
+			e.directSub += tokenQ
+		}
+	}
+	f := s.currentForm()
+	if f.role != roleOff && s.tunnelLiveNow() {
+		e.tunnelEntry = domain
+		base := "https://" + domain
+		if secretPath != "" {
+			e.tunnelPanel = base + secretPath
+		}
+		if reachSubEndpoint(s) && pubWS {
+			e.tunnelSub = base
+			if subPath != "" {
+				e.tunnelSub += "/" + subPath
+			}
+			e.tunnelSub += tokenQ
+		}
+	}
+	return e
+}
+
+// reachNotifyNote: plain-ops TG line for panel-only / candidate
+// states, consistent with the entrances the card actually lists.
 func (s *runtimeState) reachNotifyNote(subscription string) string {
 	f := s.currentForm()
 	if (f.role == rolePanelOnly || f.role == rolePanelHook) && !f.pubWS {
 		s.mu.RLock()
 		domain := s.argoDomain
 		s.mu.RUnlock()
-		if domain != "" {
-			// D6 ruling: TG carries no address at all -- neither
-			// the secret-door path nor the tunnel domain (the
-			// domain root is not the panel, and inventing a
-			// direct address would be a fake). The entrance
-			// path lives inside the gate only.
-			return "面板入口隧道已通（入口路径见门内设置，TG 不带地址）；隧道节点未开启，需要时去控制台节点卡开启。"
+		if domain != "" && s.tunnelLiveNow() {
+			return "面板专用隧道已通（面板入口见上方隧道入口）；隧道节点未开启，需要时去控制台节点行开启。"
 		}
-		return "面板入口隧道启动中；隧道节点未开启，需要时去控制台节点卡开启。"
+		return "面板专用隧道启动中，通了会带面板入口；隧道节点未开启，需要时去控制台节点行开启。"
 	}
-	if s.ingressCandidate() == "" {
-		r := s.reach()
-		r.mu.Lock()
-		egress := r.egress
-		r.mu.Unlock()
-		if egress != "" {
-			return "当前只有出口地址，直连节点未公布（TG 不带地址）；请开控制台一键确认填 NODE_HOST 后再刷新订阅。"
-		}
-		if subscription == "" {
-			return "当前无可公布节点：无入网地址且隧道未开启，详情见控制台。"
-		}
+	if s.ingressCandidate() == "" && subscription == "" {
+		return "当前无可公布节点：暂无可用地址且隧道未开启，详情见控制台。"
+	}
+	r := s.reach()
+	r.mu.Lock()
+	egress := r.egress
+	r.mu.Unlock()
+	if egress != "" && s.manualNodeHost() == "" && s.ingressCandidate() == egress {
+		return "直连公布地址暂用出口地址作候选，入出地址不同时可能不通；不通的节点可逐个关。"
 	}
 	return ""
 }

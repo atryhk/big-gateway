@@ -11,6 +11,9 @@ import (
 // 2s test, but waits the real 180s once so the default value itself is
 // observed, not assumed.
 func TestHardenSubFileExpires180(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real 180s TTL wait; skipped in -short mode")
+	}
 	dir := t.TempDir()
 	s := &runtimeState{}
 	s.subFilePath = filepath.Join(dir, ".tmp", "session.tmp")

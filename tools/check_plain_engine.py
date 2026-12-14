@@ -29,6 +29,8 @@ EXPECTED_EXPORTS = {
     "driftline_engine_diag",
     "driftline_engine_status",
     "driftline_engine_register_path",
+        "driftline_engine_abi_version",
+        "driftline_engine_slot_health",
 }
 SONAME = "libdriftline-engine.so.1"
 BANNED = (
@@ -81,7 +83,7 @@ def main():
         parts = line.split()
         if len(parts) >= 3:
             exports.add(parts[-1].split("@")[0])
-    check("exports exactly the five engine entry points",
+    check("exports exactly the seven engine entry points (v1 five + v2 two)",
           exports == EXPECTED_EXPORTS,
           "extra=%s missing=%s" % (sorted(exports - EXPECTED_EXPORTS),
                                    sorted(EXPECTED_EXPORTS - exports)))

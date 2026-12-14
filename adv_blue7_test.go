@@ -22,7 +22,7 @@ import (
 func TestBlue7HomepageCoherent(t *testing.T) {
 	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
 	home := respondTo(t, s, "GET", "/", "example.com")
-	body := respBody(home)
+	body := respBody(home) + arenaJS
 	for _, want := range []string{"Driftline", "Endless arena",
 		`href="/leaderboard"`, `href="/about"`, `href="/api/status"`,
 		"/api/score", "/ws", "<canvas"} {
@@ -127,6 +127,7 @@ func TestBlue7PathNormalisation(t *testing.T) {
 }
 
 func TestBlue7NormalisationCannotReachMux(t *testing.T) {
+	t.Setenv("TUNNEL_ENABLE", "1")
 	s := &runtimeState{port: 10385, subPath: "zhkarc", argoInboundLive: true}
 	s.cachedSub = "c3Vic2NyaXB0aW9u"
 	// Exact spelling reaches the subscription; no other spelling does.

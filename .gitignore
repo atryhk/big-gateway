@@ -56,6 +56,7 @@ thumbs/
 # local CI mirror tree, store backup/quarantine (sealed identity), seal
 # products and signing keys: never commit. No blanket *.bin/*.h (see above).
 .ci-tmp/
+driftline-settings.dat*
 driftline-store.json*
 driftline-store.db*
 *.bad-*

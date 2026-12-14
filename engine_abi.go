@@ -43,3 +43,16 @@ func driftline_engine_register_path(path *C.char) C.int {
 	}
 	return 0
 }
+
+// ABI v2 additions (add-only; v1 signatures never change).
+//
+//export driftline_engine_abi_version
+func driftline_engine_abi_version() C.int { return 2 }
+
+// driftline_engine_slot_health: 0 down, 1 degraded (running but
+// no node ready), 2 ready.
+//
+//export driftline_engine_slot_health
+func driftline_engine_slot_health() C.int {
+	return C.int(slotHealth())
+}

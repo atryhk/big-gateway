@@ -1,9 +1,11 @@
 package main
 
-// Secret-door-only reachability console: status banner, node
-// cards, panel mode, recheck, recovery confirm, one-click egress
-// confirm. Cat/mouse elements live here and nowhere else: inline
-// SVG/CSS, zero external resources, truthful record corner.
+// Secret-door console status + node rows. No reachability
+// judgement UI (user ruling 2026-12-15): nodes are manual
+// switches, the panel entrance follows the tunnel switch, and
+// this card only reports facts -- tunnel/panel entrance, publish
+// address candidate, explicit-off and engine errors. Cat/mouse
+// elements live here and nowhere else.
 
 import (
 	"bufio"
@@ -11,7 +13,6 @@ import (
 	"html"
 	"net/url"
 	"strings"
-	"time"
 )
 
 const reachBadgeSVG = `<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true" style="vertical-align:middle">` +
@@ -19,232 +20,98 @@ const reachBadgeSVG = `<svg width="34" height="34" viewBox="0 0 34 34" aria-hidd
 	`<circle cx="12" cy="13" r="3.2" fill="#7fb2ff"/><circle cx="22" cy="13" r="3.2" fill="#7fb2ff"/>` +
 	`<path d="M11 21 Q17 26 23 21" fill="none" stroke="#ffd479" stroke-width="2" stroke-linecap="round"/></svg>`
 
-func verdictLabel(v reachVerdict) string {
-	switch v {
-	case verdictProven:
-		return "直连已证实"
-	case verdictNoEntry:
-		return "无直连入口"
-	}
-	return "待证实"
+// reachStatusHTML keeps the combined nodes+status rendering for
+// callers/tests; the console page uses the split parts.
+func (s *runtimeState) reachStatusHTML(base, csrf string) string {
+	_, nodes, status := s.reachConsoleParts(base, csrf)
+	return nodes + status
 }
 
-func (s *runtimeState) reachStatusHTML(base, csrf string) string {
-	r := s.reach()
+// nodeBlockedReason says why pressing 启动 cannot start this node
+// right now ("" = it can). A start button that writes "on" into a
+// form derivation that will always cut the node is a fake button:
+// the row disables it, the detail explains, and the action
+// endpoint rejects a forged start with the same reason.
+func (s *runtimeState) nodeBlockedReason(proto string) string {
+	in := s.currentFormInput()
+	switch proto {
+	case "tcp", "udp":
+		if !in.directCap {
+			return "直连未启用（策略关闭/本形态不含），先在设置里开启直连再启动"
+		}
+		if proto == "udp" && !in.hy2Cap {
+			return "本形态未包含 UDP 直连，启动不了"
+		}
+	case "ws":
+		switch {
+		case in.intent.offline:
+			return "隧道被 OFFLINE/DISABLE_ARGO 硬关闭，任何开关压不过；改面板变量并重启后才能启动"
+		case in.intent.explicitOff:
+			return "隧道已显式关闭（TUNNEL_ENABLE=0 或 TUNNEL_MODE=off），先开中继接入/改隧道模式再启动"
+		case in.offlineForm:
+			return "本形态无隧道组件，启动不了"
+		}
+	}
+	return ""
+}
+
+// nodeBadge is the big-word state, from engine/connector actuals,
+// never from desired form alone: a node whose inbound never bound
+// must not wear 运行中 while only the small print admits it.
+func nodeBadge(run, actualLive, published bool) (string, bool) {
+	switch {
+	case !run:
+		return "已停止", false
+	case actualLive && published:
+		return "运行中 · 已公布", true
+	case actualLive:
+		return "运行中 · 未公布", true
+	default:
+		return "未运行 · 未公布", false
+	}
+}
+
+// reachConsoleParts returns (header badges, node rows card,
+// status detail card) for the reskinned secret console.
+func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, string) {
 	f := s.currentForm()
 	in := s.currentFormInput()
-	r.mu.Lock()
-	tcpV, udpV := r.tcpVerdict, r.udpVerdict
-	pendingTCP, pendingUDP := r.pendingTCP, r.pendingUDP
-	lastCheck, lastTCP := r.lastCheck, r.lastTCPExternal
-	evidence, egress := r.evidenceKind, r.egress
-	rtt := r.selfRTTms
-	weakAt := r.udpWeakAt
-	weakKind := r.udpWeakKind
-	sensorErr := r.udpSensorErr
-	frozenTCP, frozenUDP := r.frozenTCP, r.frozenUDP
-	observeElapsed := r.observeElapsedPeek(r.now())
-	deferredUntil := r.switchDeferredUntil
-	latched := r.fallbackLatched
-	r.mu.Unlock()
 	engineBuilt, liveTCP, liveUDP, liveWS, engineErr := s.engineActual()
 	linkFail := s.linkFailure()
 	s.mu.RLock()
 	argoDomain, tunnelUp := s.argoDomain, s.tunnelUp
 	certOK := s.certPin != ""
+	inboundLive := s.argoInboundLive
 	s.mu.RUnlock()
+	r := s.reach()
+	r.mu.Lock()
+	egress := r.egress
+	r.mu.Unlock()
 
-	var b strings.Builder
-	b.WriteString(`<style>.rcard{border:1px solid #2b3a52;border-radius:10px;padding:10px 12px;margin:10px 0;background:#121c2c}` +
-		`.rcard h3{margin:2px 0 6px;font-size:16px}.rrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}` +
-		`.rrow select{width:auto}.rrow button{margin-top:0;padding:6px 14px}.muted{color:#9fb3c8;font-size:13px}` +
-		`.warn{color:#ffd479}.bad{color:#ff9c9c}.good{color:#9fe8b1}</style>`)
-	b.WriteString(`<div class="rcard">` + reachBadgeSVG +
-		` <strong>` + html.EscapeString(reachBannerTitle(s)) + `</strong> `)
-	fmt.Fprintf(&b, "TCP %s · UDP %s", verdictLabel(tcpV), verdictLabel(udpV))
-	if in.directMode != "auto" {
-		fmt.Fprintf(&b, ` <span class="warn">手动档位 %s</span>`, html.EscapeString(in.directMode))
-	}
-	if s.noPublicPort && in.directModeSet {
-		b.WriteString(` <span class="muted">` + noPortOverriddenNote + `</span>`)
-	}
-	if reachSettingIllegal(s) {
-		b.WriteString(` <span class="bad">有档位值拼写不合法，已按自动处理（不会因此砍节点）</span>`)
-	}
-	b.WriteString(`<p class="muted">` + watchLabel)
-	if tcpV == verdictUnknown && observeElapsed < reachObserveWindow {
-		fmt.Fprintf(&b, "睁眼观察中，还剩约 %d 分钟", int((reachObserveWindow-observeElapsed)/time.Minute)+1)
-	} else {
-		b.WriteString("低频巡逻")
-	}
-	if !deferredUntil.IsZero() && time.Now().Before(deferredUntil) {
-		fmt.Fprintf(&b, ` <span class="warn">自动切换迟滞等待中，预计 %s 后评估，手动切换可立即生效</span>`,
-			deferredUntil.Format("15:04"))
-	}
-	if latched && f.wantConnector {
-		b.WriteString(` <span class="muted">面板兜底已起，本进程不自动拆（显式关/只直连档可关）</span>`)
-	}
-	if s.hy2Obfs {
-		b.WriteString(` <span class="warn">UDP 游戏包证据观测关闭（混淆开，包形不可辨），只剩传感器数据报弱证据，UDP 靠整体跟随/手动重检</span>`)
-	} else if !s.udpGameEnabled() {
-		// Reply off is not observation off: handleUDPGamePacket
-		// records game evidence before the reply gate, and the
-		// cut-HY2 sensor path still feeds it. Say exactly that.
-		b.WriteString(` <span class="muted">UDP 游戏回复关闭，游戏包证据观测仍开启（传感器接管时照常记录）</span>`)
-	}
-	if raw := s.getEnv("NODE_HOST", ""); raw != "" && s.manualNodeHost() == "" {
-		b.WriteString(` <span class="bad">NODE_HOST 格式不合法，已忽略公布但不会因此判死直连，请修正</span>`)
-	}
-	if evidence != "" {
-		fmt.Fprintf(&b, " · 最近证据：%s", html.EscapeString(evidenceLabel(evidence)))
-	}
-	if !lastCheck.IsZero() {
-		fmt.Fprintf(&b, " · 最后检测 %s", lastCheck.Format("15:04:05"))
-	}
-	if !lastTCP.IsZero() {
-		fmt.Fprintf(&b, " · 最近外来连接 %s", lastTCP.Format("15:04"))
-	}
-	if !weakAt.IsZero() && udpV != verdictProven {
-		if weakKind == "game" {
-			b.WriteString(" · UDP 待证实（收到游戏包，弱证据）")
-		} else {
-			b.WriteString(" · UDP 待证实（有数据报到达，弱证据）")
-		}
-	}
-	b.WriteString(`</p>`)
-	// Entrances
-	ingress := s.ingressCandidate()
-	if ingress != "" {
-		fmt.Fprintf(&b, `<p class="muted">直连入口 %s:%d</p>`, html.EscapeString(ingress), s.port)
-	} else if egress != "" {
-		// Only egress known: inbound runs, subscription does not
-		// publish it; one-click confirm turns it into manual.
-		pubPort := s.port
-		if mp := s.manualNodePort(); mp > 0 {
-			pubPort = mp
-		}
-		fmt.Fprintf(&b, `<p class="warn">只有出口 IP %s（非入网地址），直连入站照跑但订阅未公布。`+
-			`确认它就是入网地址后一键转手动入口（公布端口 %d，映射不同先改 NODE_PORT）。</p>`,
-			html.EscapeString(egress), pubPort)
-		if s.envManaged("NODE_HOST") {
-			b.WriteString(`<p class="warn">NODE_HOST 由环境变量接管，控制台改不动，请在面板变量里填写。</p>`)
-		} else {
-			b.WriteString(reachActionForm(base, csrf, "confirm-egress", "", "一键确认转手动入口"))
-		}
-	} else {
-		b.WriteString(`<p class="muted">暂无可公布的入网地址（填手动入口 NODE_HOST 可公布）</p>`)
-		// Throttled async egress diagnostic for the confirm prefill.
-		s.maybeProbeFromRender()
-	}
-	if f.role != roleOff {
-		state := "连接器启动中"
-		switch {
-		case tunnelUp && argoDomain != "" && f.role == roleNodeOnly:
-			// Node-only: the gate refuses the secret door over the
-			// tunnel, so never render a panel entrance URL here.
-			state = "隧道域名 https://" + argoDomain + "（节点专用，面板入口不经隧道）"
-		case tunnelUp && argoDomain != "":
-			state = tunnelDoorPrefix + argoDomain + s.adminSecretPath()
-		case hardConnectorFailure(linkFail):
-			state = "连接器硬失败（" + linkFail + "），不会自动重试，面板兜底不可用"
-		case linkFail == "off":
-			state = "连接器已关闭"
-		case linkFail != "" && linkFail != "warming":
-			state = "连接器未通（" + linkFail + "），退避重试中"
-		case argoDomain == "":
-			state = "连接器启动中，等域名注册"
-		}
-		fmt.Fprintf(&b, `<p class="muted">面板入口（%s）：%s</p>`,
-			html.EscapeString(f.role.String()), html.EscapeString(state))
-		if strings.HasSuffix(argoDomain, quickTunnelSuffix) {
-			b.WriteString(`<p class="muted">临时隧道域名重启会变；固定隧道可稳定入口。</p>`)
-		}
-	}
-	if in.intent.offline {
-		b.WriteString(`<p class="warn">隧道硬显式关闭（OFFLINE/DISABLE_ARGO），面板兜底不启用，任何档位都压不过；订阅只公布真正在跑的节点。</p>`)
-	} else if in.intent.explicitOff && in.panelMode == "relay" && in.panelModeConsole && f.wantConnector {
-		b.WriteString(`<p class="warn">隧道软关已被控制台「只CF」档覆盖：只起面板入口，节点隧道仍关。</p>`)
-	} else if in.intent.explicitOff {
-		b.WriteString(`<p class="warn">隧道已显式关闭，面板兜底不启用；订阅只公布真正在跑的节点。</p>`)
-	}
-	if engineErr != "" {
-		fmt.Fprintf(&b, `<p class="bad">引擎实际状态异常：%s，卡片与订阅已按实际入站标注。</p>`,
-			html.EscapeString(engineErrLabel(engineErr)))
-	}
-	if f.comboNote == "offline-form" {
-		b.WriteString(`<p class="warn">本形态无隧道组件，面板兜底不可用。</p>`)
-	}
-	if f.comboNote == "low-mem-floor" {
-		b.WriteString(`<p class="warn">内存档低于 96MB，未证实阶段不起面板兜底（无入口/显式只CF 时仍尝试）。</p>`)
-	}
-	if sensorErr != "" {
-		b.WriteString(`<p class="warn">UDP 恢复观测不可用（传感器绑定失败），靠手动重新检测。</p>`)
-	}
-	provenFrozenTCP := frozenTCP && tcpV == verdictProven
-	provenFrozenUDP := frozenUDP && udpV == verdictProven
-	if pendingTCP || pendingUDP || provenFrozenTCP || provenFrozenUDP {
-		if pendingTCP || pendingUDP {
-			b.WriteString(`<p class="good">直连已恢复可达（形态未自动切换）。</p>`)
-		} else {
-			b.WriteString(`<p class="good">直连已证实，未切回（提示已过期，出口仍在）。</p>`)
-		}
-		proto := "both"
-		wantTCP, wantUDP := pendingTCP || provenFrozenTCP, pendingUDP || provenFrozenUDP
-		if wantTCP && !wantUDP {
-			proto = "tcp"
-		} else if wantUDP && !wantTCP {
-			proto = "udp"
-		}
-		b.WriteString(reachActionForm(base, csrf, "confirm-recovery", proto, "一键切回直连"))
-		if pendingTCP || pendingUDP {
-			b.WriteString(reachActionForm(base, csrf, "snooze-recovery", proto, "暂缓提示"))
-		}
-	}
-	// Panel mode + recheck
-	b.WriteString(`<div class="rrow"><form method="post" action="` + base + `/reach">` +
-		`<input type="hidden" name="csrf" value="` + csrf + `">` +
-		`<input type="hidden" name="action" value="panel-mode">` +
-		`<label>面板入口档位 <select name="value">`)
-	for _, opt := range []struct{ v, label string }{
-		{"auto", "自动"}, {"direct", "只直连"}, {"relay", "只CF"}, {"off", "关闭兜底"},
-	} {
-		sel := ""
-		if in.panelMode == opt.v {
-			sel = " selected"
-		}
-		b.WriteString(`<option value="` + opt.v + `"` + sel + `>` + opt.label + `</option>`)
-	}
-	b.WriteString(`</select></label> <button type="submit">应用档位</button></form>`)
-	b.WriteString(reachActionForm(base, csrf, "recheck", "", "重新检测"))
-	b.WriteString(`</div></div>`)
-
-	// Node cards
+	// --- node rows ---
+	pubTCP, pubUDP, pubWS := s.reachPublishable()
+	var nb strings.Builder
 	showTCP, showUDP, cardNote := reachCardPlan(s)
+	nb.WriteString(`<div class="card nodes">`)
 	if cardNote != "" {
-		b.WriteString(`<p class="muted">` + html.EscapeString(cardNote) + `</p>`)
+		nb.WriteString(`<p class="muted">` + html.EscapeString(cardNote) + `</p>`)
 	}
 	if showTCP {
-		b.WriteString(s.reachNodeCard(base, csrf, "tcp", "大门 · 直连 TCP", "REALITY",
-			f.runTCP, f.pubTCP, f.cutTCPReason, in.nodeTCP, tcpV, rtt,
-			engineBuilt, liveTCP))
+		nb.WriteString(s.reachNodeCard(base, csrf, "tcp", "大门 · REALITY", "直连 TCP",
+			f.runTCP, pubTCP, f.cutTCPReason, in.nodeTCP, engineBuilt, liveTCP))
 	}
 	if showUDP {
 		reason := f.cutUDPReason
 		if f.runUDP && !certOK {
 			reason = "no-cert"
 		}
-		b.WriteString(s.reachNodeCard(base, csrf, "udp", "小径 · 直连 UDP", "HY2",
-			f.runUDP, f.pubUDP, reason, in.nodeUDP, udpV, -1,
-			engineBuilt, liveUDP))
+		nb.WriteString(s.reachNodeCard(base, csrf, "udp", "小径 · Hysteria2", "直连 UDP",
+			f.runUDP, pubUDP, reason, in.nodeUDP, engineBuilt, liveUDP))
 	}
-	// WS card
 	wsState := "已停用"
-	s.mu.RLock()
-	inboundLive := s.argoInboundLive
-	s.mu.RUnlock()
 	switch {
 	case f.role == rolePanelOnly || f.role == rolePanelHook:
-		wsState = "已停用（面板专用）"
+		wsState = "已停用（面板专用隧道）"
 	case in.nodeWS == "off":
 		wsState = "手动停用"
 	case f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS:
@@ -263,17 +130,161 @@ func (s *runtimeState) reachStatusHTML(base, csrf string) string {
 		wsState = "未公布：WS 入站未建"
 	case f.runWS:
 		wsState = "未公布：引擎入站未确认"
+	case !f.wantConnector:
+		wsState = "隧道未开启（开中继接入或把本节点设为开）"
 	}
-	b.WriteString(`<div class="rcard"><h3>` + tunnelCardTitle + `</h3><p class="muted">` +
-		html.EscapeString(reachWSLabel(s)) + ` · ` + html.EscapeString(wsState) +
-		` · 角色 ` + html.EscapeString(f.role.String()) + `</p>`)
-	b.WriteString(s.reachNodeControls(base, csrf, "ws", in.nodeWS))
-	b.WriteString(`<p class="muted">重启 = 连接器重启，临时域名可能变化。</p></div>`)
+	wsLive := f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS &&
+		!hardLinkFailure(linkFail)
+	wsBadge, wsBadgeOn := nodeBadge(f.runWS, wsLive, pubWS)
+	wsDetail := html.EscapeString(wsState) + ` · 角色 ` + html.EscapeString(f.role.labelCN()) +
+		` · 重启 = 连接器重启，临时域名可能变化。`
+	if blocked := s.nodeBlockedReason("ws"); blocked != "" && !f.runWS {
+		wsDetail += ` ` + html.EscapeString(blocked) + `。`
+	}
+	nb.WriteString(s.reachNodeRow(base, csrf, "ws", tunnelCardTitle, reachWSLabel(s),
+		f.runWS, in.nodeWS, wsBadge, wsBadgeOn, wsDetail))
+	nb.WriteString(`</div>`)
+
+	// --- status card ---
+	var b strings.Builder
+	b.WriteString(`<div class="card">` + reachBadgeSVG +
+		` <strong>状态</strong> <span class="muted">默认三节点全开，不通逐个关；面板入口随隧道开关。</span>`)
+	if legacy := s.legacyReachKeysPresent(); len(legacy) > 0 {
+		fmt.Fprintf(&b, `<p class="warn">旧档位 %s 已废弃（哨兵判定已删除），现默认三节点全开、不通逐个关；下次保存会自动清除旧键。</p>`,
+			html.EscapeString(strings.Join(legacy, "/")))
+	}
+	if raw := s.getEnv("NODE_HOST", ""); raw != "" && s.manualNodeHost() == "" {
+		b.WriteString(`<p class="bad">NODE_HOST 格式不合法，已忽略，请修正。</p>`)
+	}
+	ingress := s.ingressCandidate()
+	switch {
+	case ingress != "" && egress != "" && ingress == egress && s.manualNodeHost() == "":
+		pubPort := s.port
+		if mp := s.manualNodePort(); mp > 0 {
+			pubPort = mp
+		}
+		fmt.Fprintf(&b, `<p class="warn">直连公布地址暂用出口 IP %s 作候选（未必是入网地址，入出不同时可能不通，节点照常公布，不通在上方逐个关）。`+
+			`确认它就是入网地址后一键转手动入口（公布端口 %d，映射不同先改 NODE_PORT）。</p>`,
+			html.EscapeString(egress), pubPort)
+		if s.envManaged("NODE_HOST") {
+			b.WriteString(`<p class="warn">NODE_HOST 由环境变量接管，控制台改不动，请在面板变量里填写。</p>`)
+		} else {
+			b.WriteString(reachActionForm(base, csrf, "confirm-egress", "", "一键确认转手动入口"))
+		}
+	case ingress != "":
+		pubPort := s.port
+		if mp := s.manualNodePort(); mp > 0 {
+			pubPort = mp
+		}
+		fmt.Fprintf(&b, `<p class="muted">直连公布地址 %s:%d</p>`, html.EscapeString(ingress), pubPort)
+	default:
+		b.WriteString(`<p class="muted">暂无可用公布地址（等出口候选探测，或填手动入口 NODE_HOST）</p>`)
+	}
+	if f.role != roleOff {
+		state := "连接器启动中"
+		switch {
+		case tunnelUp && argoDomain != "":
+			state = tunnelDoorPrefix + argoDomain + s.adminSecretPath()
+		case hardConnectorFailure(linkFail):
+			state = "连接器硬失败（" + linkFail + "），不会自动重试，面板隧道入口不可用"
+		case linkFail == "off":
+			state = "连接器已关闭"
+		case linkFail != "" && linkFail != "warming":
+			state = "连接器未通（" + linkFail + "），退避重试中"
+		case argoDomain == "":
+			state = "连接器启动中，等域名注册"
+		}
+		fmt.Fprintf(&b, `<p class="muted">面板入口（%s）：%s</p>`,
+			html.EscapeString(f.role.labelCN()), html.EscapeString(state))
+		if strings.HasSuffix(argoDomain, quickTunnelSuffix) {
+			b.WriteString(`<p class="muted">临时隧道域名重启会变；固定隧道可稳定入口。</p>`)
+		}
+	} else {
+		b.WriteString(`<p class="muted">面板入口：直连（隧道未开启；没有直连入口的部署请开中继接入，面板随隧道进来）。</p>`)
+	}
+	if in.intent.offline {
+		b.WriteString(`<p class="warn">隧道硬显式关闭（OFFLINE/DISABLE_ARGO），面板隧道入口不启用，任何开关都压不过；订阅只公布真正在跑的节点。</p>`)
+	} else if in.intent.explicitOff {
+		b.WriteString(`<p class="warn">隧道已显式关闭，面板走直连；订阅只公布真正在跑的节点。</p>`)
+	}
+	if engineErr != "" {
+		fmt.Fprintf(&b, `<p class="bad">引擎实际状态异常：%s，节点行与订阅已按实际入站标注。</p>`,
+			html.EscapeString(engineErrLabel(engineErr)))
+	}
+	if f.comboNote == "offline-form" {
+		b.WriteString(`<p class="warn">本形态无隧道组件，面板隧道入口不可用。</p>`)
+	}
 	if reachWebhookActive(s) {
 		b.WriteString(`<p class="muted">伪装接收面：运行中</p>`)
 	}
-	// Record corner: only finished facts, exact counts.
-	b.WriteString(`<p class="muted">` + recordLine + `</p>`)
+	b.WriteString(`</div>`)
+
+	// --- header badges ---
+	// Header count is actual live inbounds, not desired form.
+	shown, running := 1, 0
+	if showTCP {
+		shown++
+		if engineBuilt && liveTCP {
+			running++
+		}
+	}
+	if showUDP {
+		shown++
+		if engineBuilt && liveUDP {
+			running++
+		}
+	}
+	if wsLive {
+		running++
+	}
+	anyPub := pubTCP || pubUDP || pubWS
+	var hb strings.Builder
+	runLabel := "已停止"
+	if running == shown {
+		runLabel = "运行中"
+	} else if running > 0 {
+		runLabel = fmt.Sprintf("%d/%d 运行中", running, shown)
+	}
+	hb.WriteString(`<span class="badge` + map[bool]string{true: " on", false: ""}[running > 0] +
+		`">` + runLabel + `</span> `)
+	if anyPub {
+		hb.WriteString(`<span class="badge on">节点通</span>`)
+	} else {
+		hb.WriteString(`<span class="badge">节点暂未公布</span>`)
+	}
+	return hb.String(), nb.String(), b.String()
+}
+
+func (s *runtimeState) reachNodeRow(base, csrf, proto, title, sub string,
+	run bool, mode, badge string, badgeOn bool, detailHTML string) string {
+	key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
+	disabled := ""
+	if s.envManaged(key) {
+		disabled = " disabled"
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="node-row"><div class="node-name">` +
+		html.EscapeString(title) + ` <span class="sub">` + html.EscapeString(sub) + `</span></div>`)
+	if badgeOn {
+		b.WriteString(`<span class="badge on">` + html.EscapeString(badge) + `</span>`)
+	} else {
+		b.WriteString(`<span class="badge">` + html.EscapeString(badge) + `</span>`)
+	}
+	quickVal, quickLabel, quickClass := "on", "启动", ""
+	if run {
+		quickVal, quickLabel, quickClass = "off", "停止", ` class="stop"`
+	} else if s.nodeBlockedReason(proto) != "" {
+		disabled = " disabled" // fake start: reason is in the detail
+	}
+	b.WriteString(`<form method="post" action="` + base + `/reach" style="display:inline">` +
+		`<input type="hidden" name="csrf" value="` + csrf + `">` +
+		`<input type="hidden" name="action" value="node">` +
+		`<input type="hidden" name="proto" value="` + proto + `">` +
+		`<input type="hidden" name="value" value="` + quickVal + `">` +
+		`<button type="submit"` + quickClass + disabled + `>` + quickLabel + `</button></form></div>`)
+	b.WriteString(`<div class="node-detail">` + detailHTML)
+	b.WriteString(s.reachNodeControls(base, csrf, proto, mode, run))
+	b.WriteString(`</div>`)
 	return b.String()
 }
 
@@ -285,20 +296,24 @@ func reachActionForm(base, csrf, action, value, label string) string {
 		`<button type="submit">` + html.EscapeString(label) + `</button></form>`
 }
 
-func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string) string {
+func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string, run bool) string {
 	disabled := ""
 	key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 	if s.envManaged(key) {
 		disabled = " disabled"
 	}
 	var b strings.Builder
-	b.WriteString(`<div class="rrow"><form method="post" action="` + base + `/reach">` +
+	b.WriteString(`<div class="rrow" style="margin-top:4px"><form method="post" action="` + base + `/reach" style="display:inline">` +
 		`<input type="hidden" name="csrf" value="` + csrf + `">` +
 		`<input type="hidden" name="action" value="node">` +
 		`<input type="hidden" name="proto" value="` + proto + `">` +
 		`<select name="value"` + disabled + `>`)
+	autoLabel, onLabel := "开（默认·跟随）", "开（固定）"
+	if proto == "ws" {
+		autoLabel, onLabel = "随隧道开关", "开（固定起隧道）"
+	}
 	for _, opt := range []struct{ v, label string }{
-		{"auto", "自动"}, {"on", "强制开"}, {"off", "停用"},
+		{"auto", autoLabel}, {"on", onLabel}, {"off", "停用"},
 	} {
 		sel := ""
 		if cur == opt.v {
@@ -307,7 +322,13 @@ func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string) string {
 		b.WriteString(`<option value="` + opt.v + `"` + sel + `>` + opt.label + `</option>`)
 	}
 	b.WriteString(`</select> <button type="submit"` + disabled + `>应用</button></form>`)
-	b.WriteString(reachActionForm(base, csrf, "restart", proto, "重启"))
+	if run || proto == "ws" && deriveForm(s.currentFormInput()).role != roleOff {
+		b.WriteString(reachActionForm(base, csrf, "restart", proto, "重启"))
+	} else {
+		// Restarting a stopped node is a fake success; disable
+		// it here and reject it at the endpoint too.
+		b.WriteString(`<button type="button" disabled>重启</button>`)
+	}
 	b.WriteString(`</div>`)
 	if disabled != "" {
 		b.WriteString(`<p class="muted">由面板环境变量接管。</p>`)
@@ -346,19 +367,13 @@ func (s *runtimeState) reachEmptySubNote() string {
 }
 
 func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
-	run, pub bool, reason, node string, verdict reachVerdict, rtt int64,
+	run, pub bool, reason, node string,
 	engineBuilt, live bool) string {
 	state := "运行中"
 	if !run {
 		switch reason {
-		case "no-entry", "recovery-pending":
-			state = "外网直连不可达，已自动停用"
 		case "manual-off":
 			state = "手动停用"
-		case "direct-mode-relay":
-			state = "手动档位只隧道，已停用"
-		case cutReasonManualPort:
-			state = noPortCutLabel
 		case "direct-disabled":
 			state = "直连未启用（策略关闭）"
 		case "not-compiled":
@@ -378,26 +393,18 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 		if reason == "no-cert" {
 			state = "运行中，未公布：证书不可用"
 		} else {
-			state = "运行中，未公布：缺入网地址，去填手动入口"
+			state = "运行中，暂无可用公布地址（等出口候选探测，或填手动入口 NODE_HOST）"
 		}
-	} else if verdict != verdictProven || (proto == "tcp" && s.realStand) {
-		state = "运行中 · 待证实"
 	} else {
 		state = "运行中 · 已公布"
 	}
-	var b strings.Builder
-	b.WriteString(`<div class="rcard"><h3>` + html.EscapeString(title) + `</h3><p class="muted">` +
-		html.EscapeString(sub) + ` · ` + html.EscapeString(state))
-	if rtt >= 0 {
-		fmt.Fprintf(&b, " · 本机自连探测 RTT %dms（本机自连口径，非客户端延迟）", rtt)
+	detail := html.EscapeString(state)
+	if blocked := s.nodeBlockedReason(proto); blocked != "" && !run {
+		detail += " · " + html.EscapeString(blocked) + "。"
 	}
-	if proto == "tcp" && s.realStand {
-		b.WriteString(" · 独立端口无传感器，靠手动重检")
-	}
-	b.WriteString(`</p>`)
-	b.WriteString(s.reachNodeControls(base, csrf, proto, node))
-	b.WriteString(`<p class="muted">重启 = 引擎重建，全节点短暂中断。</p></div>`)
-	return b.String()
+	detail += " · 重启 = 引擎重建，全节点短暂中断。"
+	badge, badgeOn := nodeBadge(run, engineBuilt && live, pub)
+	return s.reachNodeRow(base, csrf, proto, title, sub, run, node, badge, badgeOn, detail)
 }
 
 // respondReachAction handles POST <secret>/reach. Caller has
@@ -423,32 +430,6 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 	// "已应用"; synchronous work only claims success after it ran.
 	resultTitle, resultBody, resultLoc := "已应用", "正在返回…", base+"?saved=1"
 	switch action {
-	case "recheck":
-		r := s.reach()
-		r.mu.Lock()
-		if time.Since(r.lastRecheck) < reachRecheckThrottle && !r.lastRecheck.IsZero() {
-			r.mu.Unlock()
-			return reject(409, "重新检测节流中（30 秒内已检测），未重复执行。")
-		}
-		r.mu.Unlock()
-		if !s.startProbeRound(true) {
-			return reject(409, "已有检测进行中，本次未重复执行，稍后刷新看结果。")
-		}
-		r.mu.Lock()
-		r.lastRecheck = time.Now()
-		r.mu.Unlock()
-		resultTitle, resultBody, resultLoc = "检测已开始", "检测进行中，稍后刷新本页看结果。", base+"?saved=queued"
-	case "panel-mode":
-		mode, ok := normPanelMode(value)
-		if !ok || s.envManaged(cfgKeyPanel) {
-			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
-				"<p class=\"err\">档位不合法或由环境变量接管。</p>"), nil, keep)
-		}
-		if err := save(map[string]string{cfgKeyPanel: mode}); err != nil {
-			return s.adminWrite(bw, req, 500, adminPage("保存失败",
-				"<p class=\"err\">保存失败。</p>"), nil, keep)
-		}
-		s.applyForm(true)
 	case "node":
 		key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 		if key == "" || s.envManaged(key) {
@@ -459,37 +440,38 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		if value != "auto" && value != "on" && value != "off" {
 			return reject(400, "节点开关值不合法，未改动。")
 		}
+		if v == "on" {
+			if blocked := s.nodeBlockedReason(proto); blocked != "" {
+				return reject(409, "启动未执行："+blocked+"。")
+			}
+		}
 		if err := save(map[string]string{key: v}); err != nil {
 			return s.adminWrite(bw, req, 500, adminPage("保存失败",
 				"<p class=\"err\">保存失败。</p>"), nil, keep)
 		}
-		// Manual node change clears recovery pending for that side.
-		r := s.reach()
-		r.mu.Lock()
-		if proto == "tcp" {
-			r.pendingTCP = false
-		}
-		if proto == "udp" {
-			r.pendingUDP = false
-		}
-		r.mu.Unlock()
 		s.applyForm(true)
+		// Synchronous: the redirect target's copy row must not
+		// hand out the pre-switch node list (P1-11).
+		s.refreshSubscription()
 	case "restart":
 		switch proto {
 		case "ws":
-			// Soft off + console panel-only override: the panel
-			// connector is legitimately running, so its restart
-			// must not 409 on explicitOff alone. Every other
-			// explicit off still refuses honestly.
 			in := s.currentFormInput()
-			if in.intent.explicitOff && !softOverridePanel(deriveForm(in), in) {
+			if in.intent.explicitOff {
 				return reject(409, "隧道已显式关闭，重启未执行。")
+			}
+			if deriveForm(s.currentFormInput()).role == roleOff {
+				return reject(409, "隧道未开启，重启未执行；先启动隧道节点或开中继接入。")
 			}
 			// Signal only: the launcher owns the connector, so this
 			// is queued, not applied. Temporary domain may change.
 			s.writeRelayWant("restart")
 			resultTitle, resultBody, resultLoc = "重启信号已发出", "连接器重启已排队，临时域名可能变化，稍后刷新确认。", base+"?saved=queued"
 		case "tcp", "udp":
+			f := deriveForm(s.currentFormInput())
+			if proto == "tcp" && !f.runTCP || proto == "udp" && !f.runUDP {
+				return reject(409, "该节点已停用/未启用，重启未执行；先启动它。")
+			}
 			r := s.reach()
 			r.mu.Lock()
 			buildFn := r.engineBuildFn
@@ -519,34 +501,11 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			if err != nil {
 				return reject(500, "引擎重启失败，未应用；卡片与订阅已按实际入站标注。")
 			}
-			s.syncUDPSensor(s.currentForm())
 			go s.refreshSubscription()
 			resultTitle, resultBody = "已重启", "引擎已重建，正在返回…"
 		default:
 			return reject(400, "重启对象不合法，未执行。")
 		}
-	case "confirm-recovery":
-		if value != "tcp" && value != "udp" && value != "both" {
-			return reject(400, "恢复对象不合法，未改动。")
-		}
-		s.confirmRecovery(value)
-	case "snooze-recovery":
-		if value != "tcp" && value != "udp" && value != "both" {
-			return reject(400, "暂缓对象不合法，未改动。")
-		}
-		r := s.reach()
-		r.mu.Lock()
-		until := r.now().Add(reachSnoozeWindow)
-		if value == "tcp" || value == "both" {
-			r.snoozeTCP = until
-			r.pendingTCP = false
-		}
-		if value == "udp" || value == "both" {
-			r.snoozeUDP = until
-			r.pendingUDP = false
-		}
-		r.mu.Unlock()
-		s.persistReach()
 	case "confirm-egress":
 		if s.envManaged("NODE_HOST") {
 			return reject(409, "NODE_HOST 由环境变量接管，控制台改不动，未保存。")
@@ -572,27 +531,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		s.writeError(bw, req, 404, keep)
 		return keep
 	}
+	consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
 	return s.adminWrite(bw, req, 303, adminPage(resultTitle, "<p>"+html.EscapeString(resultBody)+"</p>"),
 		[]headerPair{{"Location", resultLoc}}, keep)
-}
-
-// evidenceLabel: inside the gate everything is said plainly.
-func evidenceLabel(kind string) string {
-	switch kind {
-	case "tcp-external":
-		return "有真实外来 TCP 连接进来（直连入口是通的）"
-	case "udp-game-double":
-		return "收到两次合格 UDP 游戏包（UDP 入口是通的）"
-	case "udp-game-weak":
-		return "收到一次 UDP 游戏包（弱证据，还不能证实）"
-	case "udp-datagram-weak":
-		return "有 UDP 数据报到达（弱证据，还不能证实）"
-	case "tcp-no-entry":
-		return "观察期满仍无外来连接且无公网入口，已判定无直连入口"
-	case "udp-no-entry":
-		return "整体无入口，UDP 跟随判定无入口"
-	case "tcp-decayed":
-		return "直连曾证实，长期无外来连接，降为待证实（不砍节点、不起兜底）"
-	}
-	return kind
 }

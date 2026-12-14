@@ -163,11 +163,14 @@ def sign_manifest(manifest):
     import base64, time
     key = os.environ.get("MANIFEST_SIGNING_KEY", "").strip()
     manifest = dict(manifest)
-    manifest.update({"version": 1, "key_id": "driftline-release-1",
+    manifest.update({"version": 1, "key_id": os.environ.get("RELEASE_KEY_ID", "driftline-release-big-1"),
                      "rollback_counter": int(time.time()),
                      "expires_at": int(time.time()) + 180 * 86400})
     raw = (json.dumps(manifest, indent=2) + "\n").encode()
     if not key:
+        if os.environ.get("REQUIRE_SIGNING") == "1":
+            raise SystemExit("REQUIRE_SIGNING=1 but MANIFEST_SIGNING_KEY "
+                             "is not set; refusing to publish unsigned")
         print("MANIFEST_SIGNING_KEY not set; publishing UNSIGNED index "
               "(launchers with UPDATE_KEYS configured will refuse it)",
               file=sys.stderr)

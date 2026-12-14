@@ -162,7 +162,16 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 	manifestURL := strings.TrimSuffix(base, "/lib") + "/assets.json"
 	want := ""
 	if body, err := fetchBytes(manifestURL, 15*time.Second); err == nil {
+		if len(releaseKeys) > 0 {
+			sig, serr := fetchBytes(manifestURL+".sig", 15*time.Second)
+			if serr != nil || !verifyManifest(body, sig) {
+				return nil, "", "refused"
+			}
+		}
 		want = manifestDigest(body, name)
+	} else if len(releaseKeys) > 0 {
+		// Keys configured: no manifest, no unverified module.
+		return nil, "", "refused"
 	}
 	client := &http.Client{Timeout: 120 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, base+"/"+name, nil)

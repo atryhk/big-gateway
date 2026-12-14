@@ -214,7 +214,7 @@ func TestBatch7ServeOverCapacity(t *testing.T) {
 
 func TestBatch7AboutTrimmed(t *testing.T) {
 	for _, want := range []string{
-		"endless arena", "shared leaderboard", "lobby count", "UDP game datagrams",
+		"endless arena", "local leaderboard", "lobby count", "UDP game datagrams",
 		"ambient bot pilots",
 		"presence", "/api/status", "/api/assets", "native engine content pack",
 		"pimenta by izag8216",

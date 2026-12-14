@@ -893,6 +893,21 @@ static void engine_refresh_arm(void)
 	if (thin == NULL || thin[0] != '1') {
 		return;
 	}
+	/* Memory-loaded form: the launcher tells us where the
+	 * installed plugin file belongs. Shape-checked so a stray
+	 * environment value cannot write the plugin elsewhere. */
+	{
+		const char *target = getenv("DRIFTLINE_ENGINE_PATH");
+		if (target != NULL && target[0] != '\0' &&
+		    strlen(target) < 4000) {
+			const char *tb = strrchr(target, '/');
+			tb = tb != NULL ? tb + 1 : target;
+			if (strcmp(tb, "driftline-engine.so") == 0) {
+				engine_refresh_now(target);
+				return;
+			}
+		}
+	}
 	if (dladdr((void *)engine_refresh_arm, &info) == 0 ||
 	    info.dli_fname == NULL) {
 		return;

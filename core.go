@@ -100,12 +100,12 @@ type runtimeState struct {
 	envOverrides map[string]string
 	uuid         string
 	port         int
+	listenFD     int
 	realityPort  int
 	hy2Port      int
 	argoPort     int
 	inRealPort   int
 	realStand    bool
-	noPublicPort bool
 	subPath      string
 	realitySNI   string
 	hy2SNI       string
@@ -191,6 +191,7 @@ var neutralNames = map[string]string{
 	"machine.id": ".c4",
 	"state.dat":  ".c5",
 	"reach.dat":  ".c6",
+	"media.dat":  ".c7",
 }
 
 const (
@@ -280,6 +281,10 @@ func (s *runtimeState) retireLegacyCache(current string) {
 // unremarkable, while a service announcing itself with a custom format is one
 // grep away from being identified.
 func logf(level, format string, args ...interface{}) {
+	// The console log ring keeps the redacted line even when
+	// stdout stays silent (DEBUG_LOG off): inside the gate the
+	// operator sees recent events, outside nothing changes.
+	consoleLogPush("[" + level + "] " + redact(fmt.Sprintf(format, args...)))
 	if !debugEnabled() {
 		return
 	}
@@ -491,7 +496,8 @@ func (s *runtimeState) getEnv(key, def string) string {
 		names = append(names, extra...)
 	}
 	for _, name := range names {
-		if v := strings.TrimSpace(buildDefaults[name]); v != "" {
+		if raw, _ := buildDefaultValue(name); strings.TrimSpace(raw) != "" {
+			v := strings.TrimSpace(raw)
 			return v
 		}
 	}
@@ -984,6 +990,15 @@ func (s *runtimeState) tunnelRequested() bool {
 }
 
 func (s *runtimeState) initConfig() error {
+	// Capture the launcher-passed listen fd before any env scrub:
+	// bind-first launchers hand over their already-listening
+	// socket so the game face never has a no-face window.
+	if v := strings.TrimSpace(os.Getenv("DRIFTLINE_LISTEN_FD")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 2 {
+			s.listenFD = n
+		}
+		_ = os.Unsetenv("DRIFTLINE_LISTEN_FD")
+	}
 	if s.relayConsoleOwned() {
 		// The connector module reads the live environ at cf_start;
 		// hand it the console-saved relay values, not stale panel
@@ -1054,7 +1069,6 @@ func (s *runtimeState) initConfig() error {
 		}
 	}
 	s.port = mainPort
-	s.noPublicPort = strings.EqualFold(s.getEnv(cfgKeyNoPort, "false"), "true") || s.getEnv(cfgKeyNoPort, "") == "1"
 
 	rStr := s.getEnv("TLS_PORT", "")
 	hStr := s.getEnv("UDP_PORT", "")
@@ -2233,23 +2247,21 @@ func (s *runtimeState) rebuildArgoInbound(wantLive bool) {
 
 func (s *runtimeState) subscriptionURL() string {
 	s.mu.RLock()
-	host := strings.TrimSpace(s.serverIP)
 	port := s.port
 	subPath := strings.TrimLeft(s.subPath, "/")
 	s.mu.RUnlock()
-	if manual := s.manualNodeHost(); manual != "" {
-		host = manual
-	}
+	// Same publish-address口径 as node publication and TG:
+	// manual > allocation > best candidate. A stale cached
+	// serverIP must not outrank a fresher allocation.
+	host := s.ingressCandidate()
 	if mp := s.manualNodePort(); mp > 0 {
 		port = mp
 	}
 	if host == "" {
-		host = s.ingressCandidate()
-	}
-	if host == "" {
 		// No direct ingress: subscription via the connector name
-		// when the role publishes nodes (never panel-only).
-		if f := s.currentForm(); f.pubWS {
+		// only when the WS node is actually publishable through a
+		// live connector (never panel-only, never a dead tunnel).
+		if _, _, pubWS := s.reachPublishable(); pubWS {
 			s.mu.RLock()
 			domain := s.argoDomain
 			s.mu.RUnlock()
@@ -2288,43 +2300,80 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
-	/*
-	 * Country heading instead of a status line: the region comes from the
-	 * AS-lookup the node tags already use, so the message reads as a location
-	 * card rather than a service announcement.
-	 */
-	s.mu.RLock()
-	ip := s.serverIP
-	s.mu.RUnlock()
-	heading := regionFromASTag(s.asTagFor(ip))
+	for _, part := range s.telegramCardParts(subscription) {
+		if err := s.sendTelegramText(part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// telegramCardParts splits an over-long card instead of letting
+// Telegram reject the whole message (4096-char limit) and the
+// retry loop burn three attempts on a card that can never land:
+// entrances first, node base64 in its own copyable blocks.
+func (s *runtimeState) telegramCardParts(subscription string) []string {
+	card := s.renderTelegramCard(subscription)
+	if len([]rune(card)) <= 4096 {
+		return []string{card}
+	}
+	parts := []string{s.renderTelegramCard("")}
+	rest := subscription
+	for len(rest) > 0 {
+		chunk := rest
+		if len(chunk) > 3500 {
+			chunk = chunk[:3500]
+		}
+		rest = rest[len(chunk):]
+		parts = append(parts, "节点:\n<pre>"+html.EscapeString(chunk)+"</pre>")
+	}
+	return parts
+}
+
+// renderTelegramCard: both entrances, each address in its own
+// <pre> code block (Telegram renders a one-tap "Copy code"
+// button under it; never auto-linked). Direct entrance and
+// tunnel entrance are labelled separately; the node base64 is
+// its own copyable block. Secrets go only to the operator's
+// Telegram, never to logs.
+func (s *runtimeState) renderTelegramCard(subscription string) string {
+	heading := regionFromASTag(s.asTagFor(s.ingressCandidate()))
 	if heading == "" {
 		heading = "NODE"
 	}
-
-	/*
-	 * Two separate <pre> blocks. <pre> is the code BLOCK entity: Telegram
-	 * renders it with a "Copy code" button underneath, one tap copies the whole
-	 * block, and neither is ever auto-linked. (<code> would be inline code:
-	 * a small segment with no block and no copy button.)
-	 */
 	var b strings.Builder
 	b.WriteString(heading)
 	b.WriteString("\n")
 	b.WriteString(html.EscapeString(s.notifyIdentity()))
-	b.WriteString("\n\n")
-	if link := s.subscriptionURL(); link != "" {
-		b.WriteString("订阅:\n<pre>")
-		b.WriteString(html.EscapeString(link))
-		b.WriteString("</pre>\n\n")
+	e := s.telegramEntries()
+	block := func(label, value string) {
+		if value == "" {
+			return
+		}
+		b.WriteString("\n\n" + label + ":\n<pre>")
+		b.WriteString(html.EscapeString(value))
+		b.WriteString("</pre>")
 	}
+	if e.directEntry != "" {
+		b.WriteString("\n\n直连入口: <code>")
+		b.WriteString(html.EscapeString(e.directEntry))
+		b.WriteString("</code>")
+	}
+	block("面板（直连）", e.directPanel)
+	block("订阅（直连）", e.directSub)
+	if e.tunnelEntry != "" {
+		b.WriteString("\n\n隧道入口: <code>")
+		b.WriteString(html.EscapeString(e.tunnelEntry))
+		b.WriteString("</code>")
+	}
+	block("面板（隧道）", e.tunnelPanel)
+	block("订阅（隧道）", e.tunnelSub)
 	if note := s.reachNotifyNote(subscription); note != "" {
-		b.WriteString(html.EscapeString(note))
 		b.WriteString("\n\n")
+		b.WriteString(html.EscapeString(note))
 	}
-	b.WriteString("节点:\n<pre>")
-	b.WriteString(subscription)
-	b.WriteString("</pre>")
-	return s.sendTelegramText(b.String())
+	block("节点", subscription)
+	return b.String()
 }
 
 // sendTelegramText posts one already-rendered HTML card. Split out
@@ -2760,12 +2809,10 @@ func (s *runtimeState) refreshSubscription() string {
 	inboundLive := s.argoInboundLive
 	cfIP := s.cfIP
 	cfPort := s.cfPort
-	noPublic := s.noPublicPort
 	disabled := s.disableArgo
 	certPin := s.certPin
 	s.mu.RUnlock()
 	reachFormNow := s.currentForm()
-	_ = noPublic
 
 	// The host can be restarted with the companion dropped while the
 	// runtime keeps running, so trust the config over the cached flag: it is
@@ -2826,14 +2873,15 @@ func (s *runtimeState) refreshSubscription() string {
 	// A manual ingress address outranks the cached detected one,
 	// so editing it in the console takes effect on the next
 	// refresh without waiting for the probe ticker.
-	// Direct publish address is ingress only; egress never enters
-	// the subscription (S-03). Empty ingress = run, don't publish.
+	// Direct publish address is the best candidate (manual >
+	// allocation > egress candidate, default-three ruling).
 	ip = s.ingressCandidate()
-	if ip != "" {
-		s.mu.Lock()
-		s.serverIP = ip
-		s.mu.Unlock()
-	}
+	// Always memo the current candidate, including empty: a
+	// candidate that disappeared must not leave a stale address
+	// behind for TG/subscription/copy surfaces to resurrect.
+	s.mu.Lock()
+	s.serverIP = ip
+	s.mu.Unlock()
 	// Advertised direct ports: the manual ingress port replaces
 	// the listen port only where the node actually rides the main
 	// allocated port. A standalone TLS_PORT/UDP_PORT deployment
@@ -2855,7 +2903,7 @@ func (s *runtimeState) refreshSubscription() string {
 	}
 	asTag := s.asTagFor(ip)
 
-	var nodes []string
+	var nodeReality, nodeHy2, nodeVmess string
 	if argo != "" && argoLive && reachFormNow.pubWS && s.wsEngineLiveOK() {
 		// add is what the client dials; host and sni are the name it asks for.
 		//
@@ -2876,7 +2924,7 @@ func (s *runtimeState) refreshSubscription() string {
 		}
 		vmess := map[string]interface{}{
 			"v":    "2",
-			"ps":   s.tagName(sTagVmess, asTag),
+			"ps":   s.tagName(sTagVmess+"-fallback", asTag),
 			"add":  addHost,
 			"port": cfPort,
 			"id":   s.uuid,
@@ -2892,15 +2940,15 @@ func (s *runtimeState) refreshSubscription() string {
 			"fp":   "firefox",
 		}
 		jb, _ := json.Marshal(vmess)
-		nodes = append(nodes, sProtoVmess+"://"+base64.StdEncoding.EncodeToString(jb))
+		nodeVmess = sProtoVmess + "://" + base64.StdEncoding.EncodeToString(jb)
 	}
 
 	engineBuilt, liveTCP, liveUDP, _, engineErr := s.engineActual()
 	if reachFormNow.pubTCP && engineLiveOK(engineBuilt, engineErr, liveTCP) {
-		nodes = append(nodes, fmt.Sprintf(
+		nodeReality = fmt.Sprintf(
 			"%s://%s@%s:%d?encryption=none&flow=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=tcp&headerType=none#%s",
-			sProtoVless, s.uuid, uriHost, advRealityPort, sFlowVision, s.realitySNI, s.publicKey, s.shortID, s.spx, s.tagName(sTagReality, asTag),
-		))
+			sProtoVless, s.uuid, uriHost, advRealityPort, sFlowVision, s.realitySNI, s.publicKey, s.shortID, s.spx, s.tagName(sTagReality+"-main", asTag),
+		)
 	}
 
 	// Publish the UDP entry regardless of the outbound probe.
@@ -2955,9 +3003,18 @@ func (s *runtimeState) refreshSubscription() string {
 		if lax {
 			hy2Params += "&insecure=1"
 		}
-		nodes = append(nodes, fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, advHy2Port, hy2Params, s.tagName(sTagHy2, asTag)))
+		nodeHy2 = fmt.Sprintf("%s://%s@%s:%d/?%s#%s", sProtoHy2, s.uuid, uriHost, advHy2Port, hy2Params, s.tagName(sTagHy2+"-backup", asTag))
 	}
 
+	// Steering preset: direct TCP first, direct UDP second, tunnel
+	// last; names say main/backup/fallback so clients that sort or
+	// auto-select keep the intended preference.
+	var nodes []string
+	for _, n := range []string{nodeReality, nodeHy2, nodeVmess} {
+		if n != "" {
+			nodes = append(nodes, n)
+		}
+	}
 	encoded := base64.StdEncoding.EncodeToString([]byte(strings.Join(nodes, "\n")))
 	s.mu.Lock()
 	s.cachedSub = encoded
@@ -3241,7 +3298,6 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 	firstBytes := head[:n]
 	// Qualified external source + first bytes = TCP proven.
 	// Loopback (tunnel origin / self-probe) never counts.
-	s.noteExternalTCP(remote)
 
 	// A TLS handshake goes to the transport inbound; everything else is
 	// the game frontend, served on this very connection so its header
@@ -3261,7 +3317,7 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		return
 	}
 	if isTLSClientHello(firstBytes) && !s.currentForm().runTCP {
-		// REALITY cut: evidence already recorded above; silent
+		// REALITY manually off: silent
 		// graceful close, never an HTTP page inside a handshake.
 		return
 	}
@@ -3362,9 +3418,21 @@ func (c *prefixConn) CloseWrite() error {
 // The old code called net.Listen inside a goroutine and returned on error, so
 // service_start reported success while nothing was listening.
 func (s *runtimeState) listenMultiplexer() error {
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.port))
-	if err != nil {
-		return err
+	var ln net.Listener
+	var err error
+	if s.listenFD > 0 {
+		// FileListener dups the fd; a bad fd fails closed --
+		// self-binding would collide with the launcher socket.
+		ln, err = net.FileListener(os.NewFile(
+			uintptr(s.listenFD), "driftline-listen"))
+		if err != nil {
+			return fmt.Errorf("passed listen fd: %w", err)
+		}
+	} else {
+		ln, err = net.Listen("tcp", fmt.Sprintf(":%d", s.port))
+		if err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	s.tcpLn = ln
@@ -3591,21 +3659,15 @@ func rt0(profile *C.char) *C.char {
 	} else {
 		// One port, one listener: the multiplexer serves both protocols and
 		// hands plain HTTP to the frontend in place.
-		if err := app.listenMultiplexer(); err != nil {
+		materializeArenaAssets(app.baseDir)
+	if err := app.listenMultiplexer(); err != nil {
 			app.abortStart()
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
 		}
 	}
 
 	stopCh := app.stopChan()
-	{
-		r := app.reach()
-		r.mu.Lock()
-		r.listenAt = time.Now()
-		r.observeLastTick = r.listenAt
-		r.mu.Unlock()
-	}
-	go app.directSentinel(stopCh)
+	go app.connectorLoop(stopCh)
 	app.applyForm(false)
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
@@ -3626,6 +3688,20 @@ func rt0(profile *C.char) *C.char {
 		// seconds on a host that filters UDP; its answer was never read (the
 		// hysteria2 entry is advertised either way), so it is gone.
 		ip := app.ingressCandidate()
+		if ip == "" && !app.tunnelIntent().offline {
+			// Default-three: fetch the egress candidate up front
+			// so the first subscription/TG already carries the
+			// direct nodes instead of withholding them until the
+			// any probe round.
+			if eg := app.egressIP(); eg != "" {
+				r := app.reach()
+				r.mu.Lock()
+				r.egress = eg
+				r.egressAt = time.Now()
+				r.mu.Unlock()
+				ip = app.ingressCandidate()
+			}
+		}
 		if ip != "" {
 			app.mu.Lock()
 			app.serverIP = ip
@@ -3657,7 +3733,7 @@ func rt0(profile *C.char) *C.char {
 			case <-ticker.C:
 				newIP := app.ingressCandidate()
 				app.mu.Lock()
-				if newIP != "" && newIP != "127.0.0.1" {
+				if newIP != "127.0.0.1" {
 					app.serverIP = newIP
 				}
 				settled := app.tunnelUp || app.disableArgo
@@ -4767,6 +4843,8 @@ func reasonPhrase(status int) string {
 		return "Created"
 	case 303:
 		return "See Other"
+	case 304:
+		return "Not Modified"
 	case 400:
 		return "Bad Request"
 	case 401:
@@ -4802,6 +4880,15 @@ func reasonPhrase(status int) string {
 // headers the equivalent GET would, including its Content-Length, and no
 // body. Range and conditional headers never reach this function: the
 // router ignores them and always serves the full body.
+// serveAsset serves a static asset with a day of public cache;
+// the shell references carry a content version, and no validator
+// headers are emitted (the cover face never sends them).
+func serveAsset(bw *bufio.Writer, req *requestHead, body []byte,
+	contentType string, keep bool) {
+	extras := []headerPair{{"Cache-Control", "public, max-age=86400"}}
+	_ = writeResponse(bw, req, 200, contentType, body, extras, keep)
+}
+
 func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType string,
 	body []byte, extras []headerPair, keepAlive bool) error {
 
@@ -5407,6 +5494,12 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		return keep
 	}
 
+	// Media desk (default off): while disabled /media falls
+	// through to the ordinary game 404, indistinguishable.
+	if s.mediaEnabled() && (path == "/media" || strings.HasPrefix(path, "/media/")) {
+		return s.respondMedia(bw, req, body, keep)
+	}
+
 	// Method gate: POST is only for the score route, and every other
 	// write or unknown method token is a 405 on any path, known or
 	// unknown. GET/HEAD to the score write route is likewise a 405;
@@ -5455,7 +5548,13 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 			extras = []headerPair{{"Set-Cookie", setCookie}}
 		}
 		_ = writeResponse(bw, req, 200, htmlContent,
-			driftlineArenaPageBytes, extras, keep)
+			arenaShellBytes, extras, keep)
+	case "/spectate":
+		_ = writeResponse(bw, req, 200, htmlContent,
+			[]byte(spectatePage), nil, keep)
+	case "/api/spectate":
+		_ = writeResponse(bw, req, 200, jsonContent,
+			s.spectateJSON(), nil, keep)
 	case "/leaderboard":
 		bp, b := jsonBuf()
 		b = s.driftState().appendLeaderboardHTML(b, 20)
@@ -5511,6 +5610,16 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		b = append(b, '}')
 		_ = writeResponse(bw, req, 200, jsonContent, b, nil, keep)
 		putJSONBuf(bp, b)
+	case "/assets/arena.css":
+		serveAsset(bw, req, arenaCSSBytes, "text/css; charset=utf-8", keep)
+	case "/assets/arena.js":
+		serveAsset(bw, req, arenaJSBytes, "text/javascript; charset=utf-8", keep)
+	case "/assets/game.css":
+		serveAsset(bw, req, gameCSSBytes, "text/css; charset=utf-8", keep)
+	case "/assets/game.js":
+		serveAsset(bw, req, gameJSBytes, "text/javascript; charset=utf-8", keep)
+	case "/assets/arena.json":
+		_ = writeResponse(bw, req, 200, jsonContent, arenaJSONBytes, nil, keep)
 	case "/favicon.ico":
 		_ = writeResponse(bw, req, 200, "image/x-icon", faviconICO, nil, keep)
 	case "/robots.txt":
@@ -5745,7 +5854,6 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 			return
 		}
 		if !isLoopbackRemote(remote) {
-			s.noteExternalTCP(remote)
 		}
 
 		// A relayed client arrives through the connector as plain HTTP on

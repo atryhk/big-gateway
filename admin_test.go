@@ -154,9 +154,9 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	}
 	// Save floats: fixed-position button, reachable without
 	// scrolling to the bottom of the long settings list.
-	if !strings.Contains(resp, `<button class="savebar" type="submit">保存</button>`) ||
+	if !strings.Contains(resp, "保存 / 重启") || !strings.Contains(resp, "刷新状态") ||
 		!strings.Contains(resp, ".savebar{position:fixed") {
-		t.Fatal("floating save button missing")
+		t.Fatal("floating save bar missing")
 	}
 	// Relay toggle on: want-file for the launcher + core state flip.
 	csrf = adminCSRF(t, resp)
@@ -189,7 +189,7 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
 	s.subRefreshMu.Unlock()
-	for _, want := range []string{"节点订阅（base64）", "bm9kZS1zdWItYjY0", "复制节点", "TUNNEL_ENABLE", "ACCESS_TOKEN"} {
+	for _, want := range []string{`type="hidden" id="node-sub" value="bm9kZS1zdWItYjY0"`, "复制节点", "复制订阅", "TUNNEL_ENABLE", "ACCESS_TOKEN"} {
 		if !strings.Contains(resp, want) {
 			t.Errorf("secret door missing %q", want)
 		}
@@ -326,7 +326,9 @@ func TestAdminRelayDirectUpdate(t *testing.T) {
 		os.Getenv("ARGO_AUTH") != "" {
 		t.Fatal("live environ not updated for connector restart")
 	}
-	// Unchanged re-save must not restart the connector again.
+	// Unchanged re-save must not touch the connector at all:
+	// relay.want keeps its previous generation (change-set save).
+	before := string(want)
 	if _, err := s.adminSave("secret", url.Values{
 		"TUNNEL_ENABLE": {"1"},
 		"TUNNEL_SECRET": {"fixed-new-token"},
@@ -335,8 +337,8 @@ func TestAdminRelayDirectUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, _ = os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
-	if !strings.HasPrefix(string(want), "on ") {
-		t.Fatalf("unchanged save want = %q, want on", want)
+	if string(want) != before {
+		t.Fatalf("unchanged save rewrote relay.want: %q -> %q", before, want)
 	}
 	// Clearing both returns to the temporary tunnel, still winning
 	// over the panel environment.

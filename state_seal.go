@@ -351,7 +351,10 @@ type storeDoc struct {
 // plain game-server warning on stdout is ordinary operator output,
 // the same channel the launcher already prints on.
 func operatorWarnf(format string, args ...interface{}) {
-	fmt.Printf("Driftline WARNING: "+format+"\n", args...)
+	line := fmt.Sprintf(format, args...)
+	consoleLogPush("[warn] " + line)
+	// stdout gets the redacted line too, not the raw one.
+	fmt.Printf("Driftline WARNING: %s\n", redact(line))
 }
 
 // atomicWrite0600 writes body to path via a same-directory temp file,

@@ -131,10 +131,11 @@ func TestBatch4PlayersOnlineVaries(t *testing.T) {
 	// Held frontend connections alone do not move the count (batch 5:
 	// no frontend floor); only game sessions and joined sockets do.
 	st := s.driftState()
-	// Joined presence sockets count too.
+	// A joined presence socket belongs to a browser that already
+	// holds a session: it must not count the same pilot twice.
 	st.socketJoined()
-	if got := s.status().PlayersOnline; got != 3 {
-		t.Fatalf("socket players_online = %d, want 3", got)
+	if got := s.status().PlayersOnline; got != 2 {
+		t.Fatalf("socket players_online = %d, want 2 (no double count)", got)
 	}
 	st.socketLeft()
 	if got := s.status().PlayersOnline; got != 2 {

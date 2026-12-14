@@ -38,4 +38,17 @@ func reachPublishWord(s *runtimeState) string {
 func reachCardPlan(s *runtimeState) (tcp, udp bool, note string) {
 	return true, true, ""
 }
-func reachBannerTitle(s *runtimeState) string { return "入口判定" }
+
+// adminToggleDefaultOn is the code default of a toggle field when
+// nothing is configured, so the console displays (and an unchanged
+// save compares against) the real effective state instead of the
+// empty environment.
+func adminToggleDefaultOn(key string) bool {
+	switch key {
+	case "NOTIFY_ON", "SIM_PLAYERS", "UDP_GAME", "UDP_LAX":
+		return true
+	case "UDP_BRUTAL":
+		return true // big-mouse code default: Brutal on (core.go)
+	}
+	return false
+}

@@ -13,7 +13,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # base64 不在此表：thin 走下方精确白名单，offline 另行全禁。
-SENSITIVE = ("memfd", "unseal", "mallopt", "LD_PRELOAD",
+SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
              "NOTIFY_TOKEN", "TUNNEL_SECRET", "KSRT_", "probe",
              "noexec", "cgroup",
              # 自述词门禁：启动器是玩家/巡查都能读的文件，注释与
@@ -201,6 +201,11 @@ def main():
               "%d lines" % lines)
         check_size("thin", lang, thin)
         check("%s thin differs from classic" % lang, thin != classic)
+        # memfd whitelist: exactly the engine content-pack load
+        # form (one create call naming the plugin), nothing else.
+        n_memfd = thin.count("memfd_create")
+        check(n_memfd <= 2 and "driftline-engine.so" in thin,
+              "%s thin memfd whitelist" % lang, f"{n_memfd} create call(s)")
         for word in SENSITIVE:
             check("%s thin has no %s" % (lang, word), word not in thin)
         residue = b64_violations(lang, thin)

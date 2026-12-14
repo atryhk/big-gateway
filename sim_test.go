@@ -152,7 +152,7 @@ func TestSimSubscriptionMatrix(t *testing.T) {
 		t.Fatalf("UDP_LAX=0 alone insecure=%q want absent", q3b.Get("insecure"))
 	}
 
-	// --- tunnel on: vmess node appears first ---
+	// --- tunnel on: vmess is the fallback, listed last ---
 	s4 := simBoot(t, map[string]string{"TUNNEL_ENABLE": "1", "PUBLIC_HOST": "sim-aaa.trycloudflare.com"})
 	s4.tunnelUp = true
 	s4.argoInboundLive = true
@@ -162,11 +162,11 @@ func TestSimSubscriptionMatrix(t *testing.T) {
 	if len(lines4) != 3 {
 		t.Fatalf("tunnel-on: got %d nodes, want 3", len(lines4))
 	}
-	u4, err := url.Parse(lines4[0])
+	u4, err := url.Parse(lines4[2])
 	if err != nil || u4.Scheme != "vmess" {
-		t.Fatalf("node0 not vmess: %v %q", err, lines4[0])
+		t.Fatalf("node2 not vmess: %v %q", err, lines4[2])
 	}
-	raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(lines4[0], "vmess://"))
+	raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(lines4[2], "vmess://"))
 	var vm map[string]interface{}
 	if err := json.Unmarshal(raw, &vm); err != nil {
 		t.Fatalf("vmess json: %v", err)

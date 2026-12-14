@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"html"
-	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -67,7 +66,7 @@ func (s *runtimeState) checkHoneypot(tok string) {
 		return
 	}
 	if s.tokenOK(tok, hp) {
-		log.Printf("security: honeypot credential presented; possible unauthorized memory/state read")
+		consoleLogPush("[warn] 蜜罐凭据被使用，疑似未授权读取，已自动轮换")
 		rotated := s.rotateOnHoneypot(time.Now())
 		if s.tgNotifyEnabled() {
 			go s.notifyHoneypot(rotated)
@@ -125,7 +124,7 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	}
 	newHP, err := mintToken()
 	if err != nil {
-		log.Printf("security: honeypot rotation mint failed: %v", err)
+		consoleLogPush("[warn] 蜜罐轮换生成失败")
 		return false
 	}
 	updates := map[string]string{
@@ -136,7 +135,7 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	if cur := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); cur != "" {
 		newTok, err := mintToken()
 		if err != nil {
-			log.Printf("security: honeypot rotation mint failed: %v", err)
+			consoleLogPush("[warn] 蜜罐轮换生成失败")
 			return false
 		}
 		updates["ACCESS_TOKEN"] = newTok
@@ -146,11 +145,12 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	}
 	// In-memory overrides apply even if the sealed write fails, so
 	// this process is protected either way; the failure is logged.
-	if err := s.persistAdminSettings(updates); err != nil {
-		log.Printf("security: honeypot rotation persist failed: %v", err)
+	// (Ordinary saves commit memory only after a successful write.)
+	if err := s.persistAdminSettingsMode(updates, true); err != nil {
+		consoleLogPush("[warn] 蜜罐轮换保存失败（内存中已生效）")
 	}
 	s.lastHoneypotRotate = now
-	log.Printf("security: credentials auto-rotated after honeypot hit (subscription token rotated=%v, old token grace %s)", rotated, honeypotGrace)
+	consoleLogPush("[warn] 蜜罐触发：凭据已自动轮换，旧令牌宽限 24 小时")
 	return rotated
 }
 

@@ -303,9 +303,9 @@ def main():
         as_tag = os.environ.get("AS_TAG", "").strip()
         region = region_from_tag(as_tag)
         if region:
-            if not args.disable_argo and node.get("ps") != region + "-VMESS":
+            if not args.disable_argo and node.get("ps") != region + "-VMESS-fallback":
                 raise SystemExit("vmess title is %r, expected %r"
-                                 % (node.get("ps"), region + "-VMESS"))
+                                 % (node.get("ps"), region + "-VMESS-fallback"))
             for proto in ("REALITY", "HY2"):
                 if (region + "-" + proto) not in decoded:
                     raise SystemExit("node titles are missing region prefix %r"
@@ -367,8 +367,10 @@ def main():
             raise SystemExit("frontend returned HTTP %d" % status)
         if headers.get("server") != "Driftline/1.0":
             raise SystemExit("frontend Server header is %r" % headers.get("server"))
+        # 首页是壳，游戏脚本在 /assets/arena.js：两处合起来验。
+        _, _, script = http_get(args.port, "/assets/arena.js")
         if (b"Driftline" not in body or b"<canvas" not in body
-                or b"vertical shooter" not in body):
+                or b"vertical shooter" not in body + script):
             raise SystemExit("frontend body is not the Driftline shooter")
         status, headers, body = http_get(args.port, "/health")
         if status != 200:

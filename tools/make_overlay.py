@@ -60,10 +60,6 @@ PATCHES = {
         ),
     ],
     "common/listener/listener_udp.go": [
-        (
-            '"net"\n',
-            '"net"\n\t"time"\n',
-        ),
         # ListenUDPWithConfig(): hand the QUIC service a wrapped
         # PacketConn that diverts Driftline game datagrams to
         # UDPGameHandler. The wrapper deliberately does not expose
@@ -130,13 +126,6 @@ UDP_GAME = '''
 // demultiplexer even when the socket is wrapped.
 var UDPGameHandler func(pkt []byte, addr net.Addr) []byte
 
-// UDPObserveHandler counts non-game datagram sources as weak
-// reachability evidence. It only ever runs on the already-wrapped
-// socket (game replies on, obfuscation off): wrapping is never
-// forced for observation, and the callback is throttled in the
-// wrapper to at most one report per second.
-var UDPObserveHandler func(addr net.Addr)
-
 // udpGameGateOpen applies the environment gate at wrap time:
 // UDP_GAME=0/false/no/off turns the responder off, and salamander
 // obfuscation (UDP_MASK=1/true/yes/on) forces it off -- obfuscated
@@ -182,7 +171,6 @@ func isUDPGameShape(pkt []byte) bool {
 // would otherwise read through the raw fd and bypass ReadFrom.
 type udpGameConn struct {
 	net.PacketConn
-	lastObserve int64
 }
 
 func wrapUDPGameConn(conn net.PacketConn) net.PacketConn {
@@ -199,13 +187,6 @@ func (c *udpGameConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return n, addr, err
 		}
 		if UDPGameHandler == nil || !isUDPGameShape(p[:n]) {
-			if UDPObserveHandler != nil {
-				now := time.Now().Unix()
-				if now != c.lastObserve {
-					c.lastObserve = now
-					UDPObserveHandler(addr)
-				}
-			}
 			return n, addr, nil
 		}
 		if reply := UDPGameHandler(p[:n], addr); len(reply) > 0 {
@@ -227,7 +208,6 @@ import "github.com/sagernet/sing-box/common/listener"
 
 func init() {
 	listener.UDPGameHandler = app.handleUDPGamePacket
-	listener.UDPObserveHandler = app.noteUDPObserveAddr
 }
 '''
 

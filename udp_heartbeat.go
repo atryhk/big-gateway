@@ -1,0 +1,197 @@
+package main
+
+// Standalone UDP game heartbeat listener.
+//
+// When the HY2 inbound runs, DLG1 game packets are diverted from its
+// QUIC socket by the overlay. When HY2 is off (operator switch or
+// certificate degradation) that socket does not exist, and the UDP
+// telemetry the cover advertises would go unanswered -- the exact
+// silence a proxy gives. This listener owns the UDP port in that
+// form only: DLG1 packets get the same replies from the same
+// handler, everything else is dropped in silence. It never runs
+// alongside HY2 (one socket, one owner), never binds when the
+// operator turned UDP_GAME off, and reports honestly when it could
+// not bind instead of claiming to listen.
+
+import (
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+type udpHeartbeat struct {
+	mu       sync.Mutex
+	conn     *net.UDPConn
+	port     int
+	err      string
+	requests int64
+	replies  int64
+	watching bool
+}
+
+var udpHeartbeats sync.Map // *runtimeState -> *udpHeartbeat
+
+func (s *runtimeState) heartbeat() *udpHeartbeat {
+	h, _ := udpHeartbeats.LoadOrStore(s, &udpHeartbeat{})
+	return h.(*udpHeartbeat)
+}
+
+// udpGameStandaloneEnabled is the standalone gate: UDP_GAME off is
+// respected; salamander obfuscation has no object when HY2 is off,
+// so it does not disable the heartbeat here (the overlay gate for
+// the shared socket is unchanged).
+func (s *runtimeState) udpGameStandaloneEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_GAME", ""))) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
+// udpHeartbeatWanted: listen only when no HY2 inbound owns the port.
+func (s *runtimeState) udpHeartbeatWanted() bool {
+	if !s.udpGameStandaloneEnabled() || s.hy2Port <= 0 {
+		return false
+	}
+	f := s.currentForm()
+	if !f.runUDP {
+		return true
+	}
+	// HY2 desired but degraded (no certificate / bind ladder
+	// exhausted): the port is free and the heartbeat should answer.
+	built, _, liveUDP, _, _ := s.engineActual()
+	return built && !liveUDP
+}
+
+// syncUDPHeartbeat converges the listener to the wanted state. It is
+// idempotent and safe to call on every form change and from the
+// watcher tick; bind failures are recorded, never fatal.
+func (s *runtimeState) syncUDPHeartbeat() {
+	h := s.heartbeat()
+	want := s.udpHeartbeatWanted()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !want {
+		if h.conn != nil {
+			_ = h.conn.Close()
+			h.conn = nil
+			h.port = 0
+		}
+		h.err = ""
+		return
+	}
+	if h.conn != nil && h.port == s.hy2Port {
+		return
+	}
+	if h.conn != nil {
+		_ = h.conn.Close()
+		h.conn = nil
+	}
+	var conn *net.UDPConn
+	var lastErr error
+	for _, network := range []string{"udp", "udp4"} {
+		c, err := net.ListenUDP(network, &net.UDPAddr{Port: s.hy2Port})
+		if err == nil {
+			conn = c
+			break
+		}
+		lastErr = err
+	}
+	if conn == nil {
+		h.err = fmt.Sprintf("bind udp/%d failed: %v", s.hy2Port, lastErr)
+		return
+	}
+	h.conn = conn
+	h.port = s.hy2Port
+	h.err = ""
+	go s.udpHeartbeatLoop(conn)
+}
+
+func (s *runtimeState) udpHeartbeatLoop(conn *net.UDPConn) {
+	buf := make([]byte, 2048)
+	for {
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return // closed by sync (form change) or fatal read error
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		h := s.heartbeat()
+		h.mu.Lock()
+		h.requests++
+		h.mu.Unlock()
+		reply := s.handleUDPGamePacketStandalone(pkt, addr)
+		if reply == nil {
+			continue
+		}
+		if _, err := conn.WriteToUDP(reply, addr); err == nil {
+			h.mu.Lock()
+			h.replies++
+			h.mu.Unlock()
+		} else {
+			h.mu.Lock()
+			h.err = "write: " + err.Error()
+			h.mu.Unlock()
+		}
+	}
+}
+
+// handleUDPGamePacketStandalone answers with the standalone gate.
+func (s *runtimeState) handleUDPGamePacketStandalone(pkt []byte, addr net.Addr) []byte {
+	return s.handleUDPGamePacketGate(pkt, addr, true)
+}
+
+// stopUDPHeartbeat releases the port immediately (HY2 is taking
+// it back; the watcher re-syncs afterwards if still wanted).
+func (s *runtimeState) stopUDPHeartbeat() {
+	h := s.heartbeat()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conn != nil {
+		_ = h.conn.Close()
+		h.conn = nil
+		h.port = 0
+	}
+}
+
+// watchUDPHeartbeat starts the convergence watcher once per state:
+// form changes, engine rebuilds and degradation all settle through
+// the same sync, so no transition can strand the port ownerless or
+// double-owned for more than a tick.
+func (s *runtimeState) watchUDPHeartbeat() {
+	h := s.heartbeat()
+	h.mu.Lock()
+	if h.watching {
+		h.mu.Unlock()
+		return
+	}
+	h.watching = true
+	h.mu.Unlock()
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			s.syncUDPHeartbeat()
+		}
+	}()
+}
+
+// udpHeartbeatStatus is the honest console line: listening, off by
+// operator choice, owned by HY2, or the bind error. Never claims
+// to listen when it does not.
+func (s *runtimeState) udpHeartbeatStatus() string {
+	h := s.heartbeat()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case h.conn != nil:
+		return fmt.Sprintf("UDP 游戏心跳独立监听中（端口 %d，请求 %d/应答 %d）", h.port, h.requests, h.replies)
+	case h.err != "":
+		return "UDP 游戏心跳未监听：" + h.err
+	case !s.udpGameStandaloneEnabled():
+		return "UDP 游戏心跳已关（UDP_GAME=0）"
+	default:
+		return "UDP 游戏心跳由 HY2 端口分流应答"
+	}
+}

@@ -49,11 +49,11 @@ func TestManifestDigest(t *testing.T) {
 func clearTunnelIntentEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"TUNNEL_MODE", "TUNNEL_ENABLE", "TUNNEL_SECRET",
-		"PUBLIC_HOST", "ARGO_DOMAIN", "OFFLINE_MODE", "DISABLE_ARGO", "PANEL_MODE"} {
+		"PUBLIC_HOST", "ARGO_DOMAIN", "OFFLINE_MODE", "DISABLE_ARGO", "NODE_WS"} {
 		t.Setenv(k, "")
-		if prev, had := buildDefaults[k]; had {
-			delete(buildDefaults, k)
-			t.Cleanup(func() { buildDefaults[k] = prev })
+		if prev, had := buildDefaultValue(k); had {
+			setBuildDefault(k, "")
+			t.Cleanup(func() { setBuildDefault(k, prev) })
 		}
 	}
 }

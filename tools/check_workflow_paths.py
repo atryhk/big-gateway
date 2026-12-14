@@ -154,7 +154,7 @@ CASES = [
     ("tools/check_tunnel_default.py", {"launcher.yml"}),
     ("tools/check_node_stdio.js", {"launcher.yml"}),
     ("tools/check_tunnel_node.js", {"launcher.yml"}),
-    ("tools/check_workflow_paths.py", {"launcher.yml"}),
+    ("tools/check_workflow_paths.py", {"launcher.yml", "main.yml"}),
     ("tools/check_comments_zh.py", {"launcher.yml"}),
     # 新写的检查脚本默认不构建——main.yml 的通配排除会接住它。
     ("tools/check_something_new.py", {"launcher.yml"}),
@@ -167,7 +167,8 @@ CASES = [
     ("launcher/python/thin/app.py", {"launcher.yml"}),
     ("launcher/node/classic/index.js", {"launcher.yml"}),
     ("launcher/node/thin/index.js", {"launcher.yml"}),
-    ("tools/check_thin_launcher.py", {"launcher.yml"}),
+    ("tools/check_thin_launcher.py", {"launcher.yml", "main.yml"}),
+    ("tools/selftest.py", {"main.yml"}),
     ("launcher/python/classic/requirements.txt", {"launcher.yml"}),
     ("launcher/python/thin/requirements.txt", {"launcher.yml"}),
     ("launcher/node/classic/package.json", {"launcher.yml"}),

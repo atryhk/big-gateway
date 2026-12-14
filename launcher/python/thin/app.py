@@ -32,8 +32,6 @@ _players = 0
 _scores = {}
 # 与引擎共用同一份排行榜文件，启动器与引擎同源。
 _SCORE_FILE = os.path.join(BASE, ".local", "state", "driftline.json")
-
-
 def _sanitize_name(raw):
     """排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。"""
     cleaned = "".join(ch for ch in raw
@@ -41,11 +39,8 @@ def _sanitize_name(raw):
     cleaned = cleaned.strip()[:24].strip()
     return cleaned or "pilot"
 
-
 _score_hits = {}
 _score_lock = threading.Lock()
-
-
 def _score_allowed(key):
     """收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。"""
     now = time.time()
@@ -61,8 +56,6 @@ def _score_allowed(key):
                           if not v or now - v[-1] >= 60]:
                 del _score_hits[stale]
         return True
-
-
 def _load_scores():
     """排行榜落盘读取：与引擎同一文件同一格式，重启不清零。"""
     try:
@@ -88,8 +81,6 @@ def _load_scores():
         return []
     except Exception:
         return []
-
-
 def _save_scores():
     try:
         os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
@@ -104,10 +95,7 @@ def _save_scores():
     except OSError:
         pass
 
-
 _scores = _load_scores()
-
-
 def _tick_players():
     """在线人数随昼夜曲线随机游走，冷启动从 0 爬升。"""
     global _players
@@ -127,8 +115,6 @@ def _tick_players():
     del _scores[100:]
     _save_scores()
     threading.Timer(45, _tick_players).start()
-
-
 def rooms():
     # 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
     out, left = [], _players
@@ -139,15 +125,11 @@ def rooms():
                         "capacity": capacity})
         left -= n
     return out
-
-
 def status():
     return {"game": "driftline", "version": "1.0",
             "uptime_s": int(time.time() - START),
             "players_online": _players, "capacity": 32,
             "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
-
-
 
 # ---- 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）----
 GAME_CSS = ("body{font-family:system-ui,sans-serif;background:#0b1020;"
@@ -158,15 +140,33 @@ GAME_JS = ("fetch('/api/status').then(r=>r.json()).then(d=>{"
            "+d.players_online+' - '+d.rooms.map(r=>r.name+' '"
            "+r.players+'/'+r.capacity).join(' - ')});"
            "fetch('/api/leaderboard').then(r=>r.json()).then(d=>{"
-           "document.getElementById('board').innerHTML=d.scores.slice(0,10)"
-           ".map(s=>'<li>'+s.name.replace(/[<>&]/g,'')+' '+s.score+'</li>')"
-           ".join('')});")
+           "document.getElementById('board').textContent=d.scores.slice(0,10)"
+           ".map(s=>s.name+' '+s.score).join(' - ')});")
 ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' \
              '{"name":"arena-2","capacity":8},' \
              '{"name":"arena-3","capacity":8}]}'
-FAVICON = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
-           "<rect width='32' height='32' fill='#0b1020'/>"
-           "<path d='M16 4 L26 26 L16 20 L6 26 Z' fill='#8fd0ff'/></svg>")
+def _favicon_ico():
+    # 与引擎同字节的 32x32 ICO（一张脸一种图标格式）。
+    out = bytearray(22 + 40 + 32 * 32 * 4)
+    out[2] = 1; out[4] = 1; out[6] = 32; out[7] = 32
+    out[10:12] = (1).to_bytes(2, "little"); out[12:14] = (32).to_bytes(2, "little")
+    out[14:18] = (40 + 4096).to_bytes(4, "little"); out[18:22] = (22).to_bytes(4, "little")
+    out[22:26] = (40).to_bytes(4, "little"); out[26:30] = (32).to_bytes(4, "little")
+    out[30:34] = (64).to_bytes(4, "little"); out[34:36] = (1).to_bytes(2, "little")
+    out[36:38] = (32).to_bytes(2, "little"); out[42:46] = (4096).to_bytes(4, "little")
+    for y in range(32):
+        for x in range(32):
+            i = 62 + ((31 - y) * 32 + x) * 4
+            corner = (x < 4 or x > 27) and (y < 4 or y > 27)
+            dx, dy = x - 15, y - 15
+            ring = 90 <= dx * dx + dy * dy <= 150
+            plane = 8 <= y <= 23 and 15 - (y - 8) // 2 <= x <= 16 + (y - 8) // 2
+            out[i:i + 4] = (bytes((0, 0, 0, 0)) if corner else
+                            bytes((247, 238, 232, 255)) if plane else
+                            bytes((94, 215, 255, 255)) if ring else
+                            bytes((58, 35, 22, 255)))
+    return bytes(out)
+FAVICON = _favicon_ico()
 NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
              "<title>404 - Driftline</title>"
              "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head>"
@@ -181,10 +181,11 @@ def _ensure_assets():
         os.makedirs(folder, exist_ok=True)
         for name, body in (("game.css", GAME_CSS), ("game.js", GAME_JS),
                            ("arena.json", ARENA_JSON),
-                           ("favicon.svg", FAVICON)):
+                           ("favicon.ico", FAVICON)):
             path = os.path.join(folder, name)
             if not os.path.isfile(path):
-                with open(path, "w", encoding="utf-8") as handle:
+                mode = "wb" if isinstance(body, bytes) else "w"
+                with open(path, mode) as handle:
                     handle.write(body)
     except OSError:
         pass
@@ -201,15 +202,16 @@ always get priority and bots yield as humans join.</p>
 <a href="/admin">Admin</a></p>
 <script src="/assets/game.js"></script></body></html>"""
 
-
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the shared leaderboard and the lobby shows up to 32 pilots online across the arena rooms. The arena is kept warm by ambient bot pilots so it is never empty; human pilots always get priority and bots yield as humans join. The lobby count includes ambient bot pilots. Native clients also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the local leaderboard and the lobby shows who is around on this small private server. The arena is kept warm by ambient bot pilots so it is not empty; human pilots always get priority and bots yield as humans join. The lobby count includes ambient bot pilots. Game clients can also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
 
 ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
          '<title>Driftline Admin</title></head><body>'
          '<h1>Driftline Admin</h1>'
-         '<p>Maintenance mode: the game engine is not running, so '
-         'administration is unavailable. 维护模式：引擎未运行，'
-         'Administration is unavailable.</p></body></html>')
+         '<form method="post" action="/admin/login">'
+         '<label>Password <input type="password" name="password" '
+         'autocomplete="current-password"></label> '
+         '<button type="submit">Sign in</button></form>'
+         '</body></html>')
 
 class Handler(BaseHTTPRequestHandler):
     # 与引擎同口径：Server 头只报游戏名，不露运行时版本。
@@ -312,12 +314,35 @@ class Handler(BaseHTTPRequestHandler):
             self._send("<!doctype html><title>Driftline leaderboard"
                        "</title><h1>Leaderboard</h1><ol>" + rows +
                        "</ol>", "text/html; charset=utf-8", head)
+        elif path == "/robots.txt":
+            self._send("User-agent: *\nDisallow: /api/\n",
+                       "text/plain; charset=utf-8", head)
         elif path == "/favicon.ico":
-            self._send(FAVICON, "image/svg+xml", head)
+            self._send(FAVICON, "image/x-icon", head)
         elif path == "/assets/game.css":
             self._send(GAME_CSS, "text/css; charset=utf-8", head)
         elif path == "/assets/game.js":
             self._send(GAME_JS, "text/javascript; charset=utf-8", head)
+        elif path in ("/assets/arena.css", "/assets/arena.js"):
+            try:
+                with open(os.path.join(BASE, "assets",
+                                       path.rsplit("/", 1)[1]),
+                          "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                data = None
+            if data is None:
+                body = NOT_FOUND.encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+            else:
+                self._send(data, "text/css; charset=utf-8"
+                           if path.endswith(".css") else
+                           "text/javascript; charset=utf-8", head)
         elif path == "/assets/arena.json":
             self._send(ARENA_JSON, head=head)
         elif path == "/admin":
@@ -332,7 +357,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not head:
                 self.wfile.write(data)
-
 
 # ---- 资源更新：manifest 哈希对比，不一致才下载 ----
 
@@ -404,7 +428,6 @@ def _verify_index(raw, sig_raw):
     except Exception:
         return None
     return None
-
 def _arch():
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
@@ -412,18 +435,13 @@ def _arch():
     if machine in ("aarch64", "arm64"):
         return "arm"
     raise RuntimeError("unsupported architecture: " + machine)
-
-
 def _fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "Driftline/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
-
 _RESOURCE_LIST = os.path.join(BASE, ".local", "state",
                               "driftline-assets.json")
-
-
 def _cached_counter():
     """缓存清单里上次已验索引的回滚计数；无缓存/旧格式为 0。"""
     try:
@@ -431,7 +449,8 @@ def _cached_counter():
     except (TypeError, ValueError):
         return 0
 
-
+_supply_kind = ["network"]
+_engine_fd = []
 def _manifest():
     """拉 assets.json，返回 {文件名: sha256}；拉不到返回空表。
 
@@ -451,6 +470,7 @@ def _manifest():
             except Exception:
                 counter = None
             if counter is None:
+                _supply_kind[0] = "index_refused"
                 print("Driftline resource update: index signature "
                       "check failed; refusing unverified index",
                       flush=True)
@@ -471,10 +491,11 @@ def _manifest():
         if counter is not None:
             table["_rollback_counter"] = str(counter)
         return table
-    except Exception:
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        _supply_kind[0] = ("index_not_found" if code == 404
+                           else "network")
         return {}
-
-
 def _cached_manifest():
     """上次成功拉到的资源清单：清单服务抖动时仍能校验下载。"""
     try:
@@ -483,8 +504,6 @@ def _cached_manifest():
         return {str(k): str(v) for k, v in data.items()}
     except Exception:
         return {}
-
-
 def _cache_manifest(manifest):
     try:
         os.makedirs(os.path.dirname(_RESOURCE_LIST), mode=0o700,
@@ -498,8 +517,6 @@ def _cache_manifest(manifest):
         os.replace(tmp, _RESOURCE_LIST)
     except OSError:
         pass
-
-
 def _remember_manifest(manifest, cached):
     """缓存新清单，但不抹掉旧缓存里本架构的已知好哈希。
 
@@ -510,16 +527,12 @@ def _remember_manifest(manifest, cached):
         merged = dict(cached)
         merged.update(manifest)
         _cache_manifest(merged)
-
-
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(256 << 10), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
 def update_engine():
     """引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
 
@@ -542,32 +555,39 @@ def update_engine():
         raise RuntimeError(
             "resource list unavailable; refusing unverified engine")
     try:
-        print("Driftline resource update: downloading engine plugin",
-              flush=True)
-        # 流式落盘并边下边算哈希：整包读进内存会在小内存机器上
-        # 堆出不必要的启动峰值。
-        tmp = ENGINE + ".part"
-        digest = hashlib.sha256()
-        req = urllib.request.Request(
-            ASSET_BASE.rstrip("/") + "/" + name,
-            headers={"User-Agent": "Driftline/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp, \
-                open(tmp, "wb") as handle:
+        print("Driftline resource update: downloading engine plugin", flush=True)
+        try:
+            fd = os.memfd_create("driftline-engine.so", 0x0001 | 0x0002)
+        except (AttributeError, OSError):
+            fd = None
+        digest, tmp = hashlib.sha256(), ENGINE + ".part"
+        req = urllib.request.Request(ASSET_BASE.rstrip("/") + "/" + name,
+                                     headers={"User-Agent": "Driftline/1.0"})
+        handle = os.fdopen(fd, "wb") if fd is not None else open(tmp, "wb")
+        with urllib.request.urlopen(req, timeout=120) as resp, handle:
             for chunk in iter(lambda: resp.read(256 << 10), b""):
-                digest.update(chunk)
-                handle.write(chunk)
+                digest.update(chunk); handle.write(chunk)
+        def _reject(kind, msg):
+            os.close(fd) if fd is not None else os.unlink(tmp)
+            _supply_kind[0] = kind
+            raise RuntimeError(msg)
         if digest.hexdigest() != want:
-            os.unlink(tmp)
-            raise RuntimeError("engine plugin checksum mismatch")
-        with open(tmp, "rb") as handle:
-            magic = handle.read(4)
-        if magic != b"\x7fELF" or os.path.getsize(tmp) < 4096:
-            os.unlink(tmp)
-            raise RuntimeError("engine plugin is not a native library")
+            _reject("checksum_mismatch", "engine plugin checksum mismatch")
+        if fd is not None:
+            magic, size = os.pread(fd, 4, 0), os.fstat(fd).st_size
+        else:
+            with open(tmp, "rb") as fh:
+                magic = fh.read(4)
+            size = os.path.getsize(tmp)
+        if magic != b"\x7fELF" or size < 4096:
+            _reject("bad_package", "engine plugin is not a native library")
+        if fd is not None:
+            _engine_fd.append(fd)  # 描述符与进程同寿，加载后不关
+            _remember_manifest(manifest, cached)
+            print("Driftline engine plugin installed", flush=True)
+            return "/proc/self/fd/%d" % fd
         os.replace(tmp, ENGINE)
     except Exception as exc:
-        # 回退门：盘上已装引擎哈希等于上次清单的已知好哈希才许
-        # 用它启动（新版下载失败时旧版照常跑）；对不上就不冒充。
         installed = (cached.get(name) or "").lower()
         if installed and os.path.isfile(ENGINE) \
                 and _sha256(ENGINE) == installed:
@@ -578,10 +598,10 @@ def update_engine():
     _remember_manifest(manifest, cached)
     print("Driftline engine plugin installed", flush=True)
     return ENGINE
-
 def load_engine(path):
     """普通加载引擎插件；插件内部完成后续组装。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
+    os.environ["DRIFTLINE_ENGINE_PATH"] = ENGINE
     os.environ["ASSET_BASE"] = ASSET_BASE
     os.environ["DRIFTLINE_UPDATE_URL"] = UPDATE_URL
     os.environ["DRIFTLINE_UPDATE"] = os.environ.get("DRIFTLINE_UPDATE", "1")
@@ -608,25 +628,59 @@ def load_engine(path):
         raise RuntimeError(
             "engine plugin self-check failed (flags=0x%x)" % flags)
     return engine
-
-
+def _try_engine(srv):
+    """下载/加载引擎；成功时停降级 accept 并交接监听 fd。"""
+    if os.environ.get("DRIFTLINE_UPDATE") == "0":
+        _supply_kind[0] = "disabled"
+        raise RuntimeError("resource update disabled by operator")
+    else:
+        path = update_engine()
+    srv.shutdown()
+    srv.socket.set_inheritable(True)
+    os.environ["DRIFTLINE_LISTEN_FD"] = str(srv.socket.fileno())
+    try:
+        return load_engine(path)
+    except Exception:
+        os.environ.pop("DRIFTLINE_LISTEN_FD", None)
+        raise
 def main():
     _ensure_assets()
+    try:
+        os.unlink(ENGINE + ".part")
+    except OSError:
+        pass
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
+    _tick_players()
     try:
-        (load_engine(ENGINE) if os.environ.get("DRIFTLINE_UPDATE") == "0" and os.path.isfile(ENGINE) else (_ for _ in ()).throw(RuntimeError("resource update disabled by operator")) if os.environ.get("DRIFTLINE_UPDATE") == "0" else load_engine(update_engine()))
-        print("Driftline engine loaded; arena-1 open", flush=True)
-        # 引擎负责对外服务，本进程保活即可。
-        while True:
-            time.sleep(3600)
-    except Exception as exc:
-        # 引擎不可用时游戏页面照常服务，资源更新下次启动重试。
-        print("Driftline engine unavailable (%s); serving game only" % exc,
-              flush=True)
-        _tick_players()
-        ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
-
+        srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    except OSError as bind_exc:
+        print("Driftline cannot listen on port %d (%s); exiting" % (PORT, bind_exc), flush=True)
+        os._exit(1)
+    srv.daemon_threads, srv.request_queue_size = True, 128
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    delay, fails = 15, 0
+    while True:
+        try:
+            _try_engine(srv)
+            print("Driftline engine loaded; arena-1 open", flush=True)
+            while True:
+                time.sleep(3600)
+        except Exception as exc:
+            fails += 1
+            kind = _supply_kind[0]
+            if kind in ("disabled", "unsupported"):
+                print("Driftline engine unavailable (%s); serving game only" % exc, flush=True)
+                while True:
+                    time.sleep(3600)
+            cap = 3600 if kind in ("index_refused", "checksum_mismatch",
+                                   "bad_package") else 900
+            wait = min(delay, cap) * (0.75 + random.random() * 0.5)
+            print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
+                  % (kind.replace("_", " "), fails, wait), flush=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            delay = min(delay * 2, cap)
+            time.sleep(wait)
 
 if __name__ == "__main__":
     main()

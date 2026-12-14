@@ -350,7 +350,12 @@ func (st *driftlineState) playersOnlineLocked(now time.Time) int {
 		}
 		n++
 	}
-	n += st.joinedSockets
+	// Joined presence sockets belong to browsers that already hold a
+	// session (the page load created it); adding both counted one
+	// browser twice. Count the larger of the two views instead.
+	if st.joinedSockets > n {
+		n = st.joinedSockets
+	}
 	if n > driftlineCapacity {
 		n = driftlineCapacity
 	}

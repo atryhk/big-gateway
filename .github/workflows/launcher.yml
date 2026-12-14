@@ -10,6 +10,10 @@ name: Launcher checks
 # release. Duplicating them is cheaper than the alternative, which is building
 # 24 MB of artifacts to find out that a Python file has a syntax error.
 
+concurrency:
+  group: launcher-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main, master]
@@ -64,6 +68,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            tools/requirements-ci.txt
+            launcher/python/classic/requirements.txt
 
       - uses: actions/setup-node@v4
         with:
@@ -135,7 +143,7 @@ jobs:
           python3 tools/check_workflow_paths.py
 
       - name: Probe face checklist (fallback routes/assets)
-        run: python3 tools/check_probe_face.py
+        run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger
 
       - name: Every check script is called somewhere
         # M8 already happened once: eight product checks were listed in the

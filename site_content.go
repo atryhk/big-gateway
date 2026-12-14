@@ -12,7 +12,7 @@ import (
 // the about page,
 // rendered per request from live state. The page claims exactly what the
 // server does: an arena shooter in the browser, rooms of up to 32
-// pilots, a shared leaderboard and UDP telemetry from native clients
+// pilots, a local leaderboard and UDP telemetry from native clients
 // on the same port.
 // ---------------------------------------------------------------------------
 
@@ -34,7 +34,7 @@ import (
 const driftlineArenaPage = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Driftline - Endless Hybrid Space Combat</title>
-<meta name="description" content="Driftline: a free endless arena sci-fi shooter in your browser, with escalating waves, rooms of up to 32 pilots and a shared leaderboard.">
+<meta name="description" content="Driftline: a small private endless arena shooter in your browser, with escalating waves and a local leaderboard.">
 <meta name="theme-color" content="#0e1420">
 <link rel="icon" href="/favicon.ico">
 <style>:root{--bg:#0e1420;--panel:#16233a;--line:#2b4066;--fg:#e8eef7;--mut:#9db2cc;--acc:#8fd0ff;--btn:#1d4e89}
@@ -124,7 +124,7 @@ margin-top:3px}@media(max-width:520px){.upgrade-panel{padding:13px}.upgrade-choi
 <p>Endless arena sci-fi shooter. Survive escalating drone waves, install combat upgrades, and destroy a capital ship every fifth wave.</p>
 <p class="muted small">Move with arrows, WASD, mouse or touch drag. Guns fire on their own; B or Space drops a bomb, Q uses your ship skill, F transforms into a trio, P pauses.
 The Style button switches between Pixel and Vector looks.
-Scores go to the shared leaderboard.</p>
+Scores go to the local leaderboard.</p>
 <p class="muted small"><span id="online"></span> <span id="assets"></span></p></header>
 <main><div class="game-shell">
 <canvas id="game" width="480" height="640" role="img" aria-label="Driftline game area. Fly with arrow keys, WASD, mouse or touch."></canvas>
@@ -643,7 +643,7 @@ var (
 )
 
 // driftlineAboutPage is the player-facing brief: the arena
-// shooter, the shared leaderboard, lobby presence, UDP telemetry
+// shooter, the local leaderboard, lobby presence, UDP telemetry
 // and the asset-pack manifest. It claims no welcome or state
 // message on the presence socket, because none happens. It names
 // the state files in one sentence, verbatim as they appear in the
@@ -659,14 +659,14 @@ interceptors and gunships, grab spread-shot, engine-boost, shield, bomb, extra-l
 power-ups, and take on the capital ship every fifth wave, which changes form as it takes damage. The game
 runs in your browser with an endless progression loop: after each cleared wave,
 pilots select one combat upgrade; elite enemies begin appearing in later waves,
-and the capital ship keeps returning. Scores go to the shared leaderboard and the
-lobby shows up to 32 pilots online across the arena rooms. The
-arena is kept warm by ambient bot pilots so it is never empty;
+and the capital ship keeps returning. Scores go to the local leaderboard and the
+lobby shows who is around on this small private server. Ambient
+bot pilots may keep the arena warm when it is quiet;
 human pilots always get priority and bots yield as humans join.
-Native clients also send UDP game datagrams on the same port
+Game clients can also send UDP game datagrams on the same port
 (join, ping and heartbeat get real replies); the
 browser client uses the presence socket instead.</p>
-<p>Scores go to the shared leaderboard. The lobby count shows how
+<p>Scores go to the local leaderboard. The lobby count shows how
 many pilots are around: presence is counted from browsers in the
 lobby (game, status and score activity, told apart by a session
 cookie) and joined presence sockets (ambient bot pilots

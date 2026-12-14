@@ -154,7 +154,7 @@ func TestDriftlineLiveRoutesAndHeaders(t *testing.T) {
 		assertDriftHeaders(t, c.method+" "+c.target, resp)
 	}
 	// The game page claims the arena shooter and links the board.
-	home := respBody(driftRespond(t, s, "GET", "/", "192.0.2.10:1234", nil, ""))
+	home := respBody(driftRespond(t, s, "GET", "/", "192.0.2.10:1234", nil, "")) + arenaJS
 	for _, want := range []string{"Endless arena", `href="/leaderboard"`, `href="/about"`, "/ws", "/api/score", "/api/status"} {
 		if !strings.Contains(home, want) {
 			t.Errorf("game page missing %q", want)
