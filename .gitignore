@@ -52,3 +52,15 @@ thumbs/
 # `go build ./...` writes the root main package binary here (single main package)
 # CI never hits this (build.sh always passes -o), but keep it out of git status.
 /runtime_core
+
+# local CI mirror tree, store backup/quarantine (sealed identity), seal
+# products and signing keys: never commit. No blanket *.bin/*.h (see above).
+.ci-tmp/
+driftline-store.json*
+driftline-store.db*
+*.bad-*
+fetch-*.bin
+module-master.c7
+tools/manifest_signing_key*.b64
+.env
+*.pem
