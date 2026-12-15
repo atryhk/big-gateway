@@ -1,6 +1,6 @@
 """thin 启动器瘦身检查：行数、敏感词、明文地址、classic 不变。
 
-thin 是真游戏服启动器：python <700 / node <600 行（另有字节/
+thin 是真游戏服启动器：python <880 / node <780 行（另有字节/
 长行伴随上限防并行）、无加载链花样、base64/hex 解码只许计数
 写死的索引验签形态（无藏址/藏载荷）、无机密变量。
 classic 保持完整逻辑，两组只共享游戏叙事。
@@ -28,11 +28,12 @@ SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
 # 行数上限按实测+余量定（2026-12-14 裁定）：python thin 三仓实测
 # 615-645 行，其中纯标准库手写 Ed25519 索引验签约 70 行（无第三方
 # 依赖可借）；node 用 crypto 内置验签约 20 行、实测 455-502 行。
-# 故 python 上限 700（旧 600 + 验签块，UPDATE_KEYS 填入数把公钥
-# 仍有余量），node 维持 600。把 python 瘦身回 600 须压缩游戏面、
+# 2026-12-15 用户裁定伪装面门外可见：降级面同带媒体/观战/
+# 图库真页面（图库 PNG 现场绘制），python 实测约 845 行、node
+# 约 745 行，故上限 880/780；字节上限同步按实测+余量上调。把 python 瘦身回 600 须压缩游戏面、
 # 注释或验签可读性，无生存收益，不取；上限仍远低于 classic 的
 # 两千余行，防膨胀意图不变。
-THIN_LINE_LIMIT = {"python": 700, "node": 600}
+THIN_LINE_LIMIT = {"python": 880, "node": 780}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -43,10 +44,10 @@ THIN_LINE_LIMIT = {"python": 700, "node": 600}
 # 117。上限按基线加小额余量定（py thin 字节 32KB 为天花板），
 # 再涨须重新归因，不许只改数字放行。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
-    ("thin", "python"): (32768, 2, 1748),
-    ("thin", "node"): (24576, 2, 256),
-    ("offline", "python"): (20480, 2, 1748),
-    ("offline", "node"): (16384, 2, 256),
+    ("thin", "python"): (40960, 2, 1748),
+    ("thin", "node"): (32768, 2, 256),
+    ("offline", "python"): (26624, 2, 1748),
+    ("offline", "node"): (24576, 2, 256),
 }
 
 # base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
@@ -258,8 +259,13 @@ def main():
         check("%s offline has no base64 payload literal" % lang,
               not payload_literals(offline))
         for word in ("ASSET_BASE", "assets.json", "raw.githubusercontent",
-                     "manifest", "download"):
+                     "manifest"):
             check("%s offline has no %s" % (lang, word), word not in offline)
+        # "download" 只许图库原图路由（/gallery/download/ 与
+        # Download original 文案），引擎下载通道词仍全禁。
+        rest = offline.replace("/gallery/download/", "").replace(
+            "Download original", "").replace("or download it", "")
+        check("%s offline has no download" % lang, "download" not in rest)
         check("%s offline loads local engine only" % lang,
               "driftline-engine.so" in offline
               and "driftline_engine_boot" in offline

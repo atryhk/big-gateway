@@ -288,7 +288,8 @@ function galleryPNG(item) {
     return t; })());
   const chunk = (tag, data) => {
     const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
-    const body = Buffer.concat([Buffer.from(tag), data]);
+    const tagBuf = Buffer.alloc(4); tagBuf.write(tag, 'latin1');
+    const body = Buffer.concat([tagBuf, data]);
     let crc = 0xFFFFFFFF;
     for (const byte of body) crc = crcTable[(crc ^ byte) & 0xFF] ^ (crc >>> 8);
     const tail = Buffer.alloc(4); tail.writeUInt32BE((crc ^ 0xFFFFFFFF) >>> 0);
@@ -297,7 +298,9 @@ function galleryPNG(item) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
   ihdr[8] = 8; ihdr[9] = 2;
-  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+  const magic = Buffer.alloc(8);
+  [137, 80, 78, 71, 13, 10, 26, 10].forEach((v, i) => { magic[i] = v; });
+  const png = Buffer.concat([magic,
     chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
     chunk('IEND', Buffer.alloc(0))]);
   galleryCache[slug] = png;
