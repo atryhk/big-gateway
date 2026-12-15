@@ -19,6 +19,10 @@
   * checkout 必须 persist-credentials: false（令牌不落 .git/config
     给后续步骤/产物捡）。
   * pull_request_target 全拒；actions 引用必须 SHA 钉版。
+  * 通知凭据成对：step 有效 env（workflow<-job<-step 合并）里
+    令牌/频道只填一半即拒——半配按运行时语义停用通知且不与
+    内置默认混搭，selftest 只给令牌会让 tg_ready=false 假红；
+    成对时 API 必须指 loopback，CI 假凭据绝不真发。
 
 Run: python3 tools/check_workflow_secrets.py
 自测: python3 -m unittest tools.test_check_workflow_secrets
@@ -75,6 +79,40 @@ def _strings(node):
     elif isinstance(node, (list, tuple)):
         for item in node:
             yield from _strings(item)
+
+
+# 通知凭据三件套（主名+旧别名，与 core.go envAliases 同口径）。
+NOTIFY_TOKEN_KEYS = ("NOTIFY_TOKEN", "TG_BOT_TOKEN")
+NOTIFY_CHAT_KEYS = ("NOTIFY_CHAT", "TG_CHAT_ID")
+NOTIFY_API_KEYS = ("NOTIFY_API", "TG_API_BASE")
+LOOPBACK_API = re.compile(
+    r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/.*)?$")
+
+
+def _env_value(env, keys):
+    """env 里 keys 任一非空值（空串=未填，与运行时半配判定一致）。"""
+    for key in keys:
+        value = env.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _check_notify_env(name, where, env):
+    """一份有效 env 的通知成对检查（空=过）。"""
+    token = _env_value(env, NOTIFY_TOKEN_KEYS)
+    chat = _env_value(env, NOTIFY_CHAT_KEYS)
+    if bool(token) != bool(chat):
+        return ["%s: %s 通知凭据半配（%s）：半配停用通知且不与"
+                "内置默认混搭，selftest 须令牌+频道成对假值"
+                % (name, where, "只填令牌" if token else "只填频道")]
+    if token:
+        api = _env_value(env, NOTIFY_API_KEYS)
+        if not LOOPBACK_API.match(api):
+            return ["%s: %s 通知凭据成对但 API 不是 loopback"
+                    "（实际 %r）：CI 假凭据绝不真发，须指 "
+                    "http://127.0.0.1:<port>" % (name, where, api)]
+    return []
 
 
 def _triggers(doc):
@@ -175,6 +213,31 @@ def check_doc(name, doc):
                 if iname not in ALLOWED_INPUTS:
                     fails.append("%s: job %s 引用未白名单输入 inputs.%s"
                                  % (name, job_name, iname))
+        # 通知成对按 step 有效 env 查：workflow<-job<-step 合并。
+        # job/workflow 层只给一半时其余 step 继承半配，同样拒——
+        # 要放上层就三件套一起放，selftest 假凭据放 step 层最干净。
+        job_env = {}
+        for layer in (doc.get("env"), job.get("env")):
+            if isinstance(layer, dict):
+                job_env.update(layer)
+        steps = [s for s in (job.get("steps") or [])
+                 if isinstance(s, dict)]
+        if not steps:
+            fails += _check_notify_env(
+                name, "job %s" % job_name, job_env)
+        seen_notify = set()
+        for step in steps:
+            env = dict(job_env)
+            if isinstance(step.get("env"), dict):
+                env.update(step["env"])
+            for fail in _check_notify_env(
+                    name, "job %s step %r" % (
+                        job_name, step.get("name") or "?"), env):
+                # 同 job 多 step 继承同一半配只报一次。
+                key = fail.split(" step ")[0] + fail.split("：", 1)[-1]
+                if key not in seen_notify:
+                    seen_notify.add(key)
+                    fails.append(fail)
         for step in job.get("steps") or []:
             if not isinstance(step, dict):
                 continue
@@ -221,7 +284,7 @@ def main():
     if fails:
         return 1
     print("PASS: dispatch 输入/secrets/权限白名单、release 只认 push、"
-          "checkout 不留凭据、actions SHA 钉版")
+          "checkout 不留凭据、actions SHA 钉版、通知凭据成对+loopback")
     return 0
 
 

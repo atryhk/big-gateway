@@ -836,6 +836,9 @@ jobs:
           SUB_PATH: "envcheck"
           SUB_TOKEN: "tok-value-must-not-leak"
           TG_BOT_TOKEN: "fake-bot-token"
+          # 成对假凭据：半配（只填令牌）按新语义停用通知、
+          # tg_ready=false；频道给假值成对，API 指 loopback 不真发。
+          TG_CHAT_ID: "424242"
           TG_NOTIFY: "1"
           TG_API_BASE: "http://127.0.0.1:18146"
           HY2_OBFS: "false"
@@ -1001,6 +1004,9 @@ jobs:
           SERVER_PORT: "18140"
           ARGO_DOMAIN: "selftest-quick.trycloudflare.com"
           TG_BOT_TOKEN: "fake-bot-token"
+          # 成对假凭据：半配（只填令牌）按新语义停用通知、
+          # tg_ready=false；频道给假值成对，API 指 loopback 不真发。
+          TG_CHAT_ID: "424242"
           TG_API_BASE: "http://127.0.0.1:18145"
           TG_NOTIFY: "1"
           HY2_OBFS: "false"

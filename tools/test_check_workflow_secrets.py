@@ -107,6 +107,58 @@ jobs: {gate: {runs-on: ubuntu-24.04, steps: [{run: "true"}]}}
             lambda d: d["jobs"]["gate"]["steps"][0].update(
                 {"with": {"persist-credentials": True}})))
 
+    def _with_step_env(self, env, job_env=None):
+        def fn(d):
+            if job_env is not None:
+                d["jobs"]["gate"]["env"] = job_env
+            d["jobs"]["gate"]["steps"].append(
+                {"name": "selftest", "env": env, "run": "true"})
+        return mutated(fn)
+
+    def test_notify_half_pair_rejected(self):
+        # CI修复4：selftest 只给令牌 -> 半配停用、tg_ready=false 假红。
+        fails = self._with_step_env(
+            {"TG_BOT_TOKEN": "fake", "TG_API_BASE": "http://127.0.0.1:9"})
+        self.assertTrue(any("半配" in f and "只填令牌" in f
+                            for f in fails), fails)
+        fails = self._with_step_env({"NOTIFY_CHAT": "424242"})
+        self.assertTrue(any("半配" in f and "只填频道" in f
+                            for f in fails), fails)
+        # 一半填空串仍是半配（空=未填）。
+        fails = self._with_step_env(
+            {"TG_BOT_TOKEN": "fake", "TG_CHAT_ID": ""})
+        self.assertTrue(any("半配" in f for f in fails), fails)
+
+    def test_notify_paired_fake_loopback_passes(self):
+        self.assertEqual(self._with_step_env({
+            "TG_BOT_TOKEN": "fake", "TG_CHAT_ID": "424242",
+            "TG_API_BASE": "http://127.0.0.1:18146"}), [])
+        # 主名/别名混搭成对同样算数（core envAliases 口径）。
+        self.assertEqual(self._with_step_env({
+            "NOTIFY_TOKEN": "fake", "TG_CHAT_ID": "424242",
+            "NOTIFY_API": "http://localhost:18145"}), [])
+        # job 层三件套齐全：各 step 有效 env 都成对。
+        self.assertEqual(self._with_step_env(
+            {}, job_env={"TG_BOT_TOKEN": "fake",
+                         "TG_CHAT_ID": "424242",
+                         "TG_API_BASE": "http://127.0.0.1:18145"}), [])
+        # job 层只给令牌、step 层补齐仍拒：其余 step 继承半配。
+        fails = self._with_step_env(
+            {"TG_CHAT_ID": "424242",
+             "TG_API_BASE": "http://127.0.0.1:18145"},
+            job_env={"TG_BOT_TOKEN": "fake"})
+        self.assertTrue(any("半配" in f for f in fails), fails)
+        # 两半都空/都不填：不启用通知，放行。
+        self.assertEqual(self._with_step_env(
+            {"TG_BOT_TOKEN": "", "TG_CHAT_ID": ""}), [])
+
+    def test_notify_paired_without_loopback_rejected(self):
+        for env in ({"TG_BOT_TOKEN": "fake", "TG_CHAT_ID": "424242"},
+                    {"TG_BOT_TOKEN": "fake", "TG_CHAT_ID": "424242",
+                     "TG_API_BASE": "https://api.telegram.org"}):
+            fails = self._with_step_env(env)
+            self.assertTrue(any("loopback" in f for f in fails), fails)
+
     def test_unpinned_action_and_pr_target(self):
         self.assertTrue(mutated(
             lambda d: d["jobs"]["gate"]["steps"].append(
