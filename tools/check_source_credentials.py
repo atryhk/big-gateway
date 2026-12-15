@@ -24,6 +24,17 @@
     并判红（go.sum/package-lock 哈希文件除外，只报告）——
     凭据藏进大文件/zip/.so 不再等于没扫到。
 
+语法族覆盖（bug-hunt7 第20队）：YAML 冒号种子、Go :=/类型
+名、Python 类型标注/括号/bytes 前缀、下标赋值
+environ["EDGE_TOKEN"]=、YAML 块标量（值在下一行）、缩进
+PEM、裸 44 字 base64、文档面裸引号 64-hex、password/token
+类通用变量名赋值，全部同判。哈希文件豁免只认精确路径
+（go.sum/tunnelwrap/go.sum/三份 node package-lock），任意
+目录同名文件不豁免，且哈希文件仍扫非哈希类凭据形状
+（lock 里 resolved URL 带 token 同样红）。SELF_FILES 整
+文件豁免已删：五份门禁文件照扫，只对自测夹具的
+secret-env-literal 一类精确豁免。
+
 已声明取舍的豁免（路径+类别精确匹配，新增豁免须改本文件并
 说明理由；豁免只免形状，不免其他类别）：
   * classic 启动器 TG 形状：用户裁定的硬编码通知回退，
@@ -44,12 +55,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHAPES = {
     "pem-private-key": re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\r?\n"
-        r"(?:(?:Proc-Type|DEK-Info|Comment|Version):[^\r\n]*\r?\n)*"
-        r"(?:[ \t]*\r?\n)?[A-Za-z0-9+/=]{40,}"),
+        r"(?:[ \t]*(?:Proc-Type|DEK-Info|Comment|Version):"
+        r"[^\r\n]*\r?\n)*"
+        r"(?:[ \t]*\r?\n)?[ \t]*[A-Za-z0-9+/=]{40,}"),
     "tg-bot-token": re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"),
     "github-token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
     "github-pat": re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    "aws-access-key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    "aws-access-key": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     "slack-token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     "google-api-key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     "jwt": re.compile(
@@ -59,20 +71,49 @@ SHAPES = {
     # （无填充）/ 64-hex / 88 字 base64（含 urlsafe 变体）。
     "seed-literal": re.compile(
         r"(?i)(?:seed|signing[_-]?key|private[_-]?key|edge[_-]?token"
-        r"|manifest[_-]?signing)[A-Za-z0-9_]*\s*[:=]\s*"
-        r"[\"'](?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?"
+        r"|manifest[_-]?signing)[A-Za-z0-9_]*"
+        # := / : (YAML) / = / 类型标注 seed: str = / Go 类型名
+        # const seed string =，值可带括号与 bytes 前缀。
+        r"(?:\s*:\s*[A-Za-z_][A-Za-z0-9_.]*\s*=|\s*:=|\s*[:=]"
+        r"|\s+[A-Za-z_][A-Za-z0-9_.]*\s*=)\s*\(?\s*b?[\"']"
+        r"(?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?"
         r"|[0-9a-fA-F]{64}|[A-Za-z0-9+/]{86}==|[A-Za-z0-9_-]{86}==?)"
         r"[\"']"),
+    # 通用秘密变量名（password/token/secret/api-key 等）赋
+    # 64-hex/44-base64/长令牌字面量：种子类名之外的日常写法。
+    "generic-secret-literal": re.compile(
+        r"(?i)(?:password|passwd|secret|credential|api[_-]?key"
+        r"|auth[_-]?token|access[_-]?token|token)"
+        r"[A-Za-z0-9_]*\s*(?::=|[:=])\s*\(?\s*b?[\"']"
+        r"(?:[0-9a-fA-F]{64}|[A-Za-z0-9+/]{43}="
+        r"|[A-Za-z0-9_-]{32,})[\"']"),
     # secret 名被赋非表达式字面量：YAML 无引号/引号键、流式
     # 映射、export 行、行内 env 赋值、JSON 键同判（旧版只认
     # 行首裸名，export EDGE_TOKEN=... 直接绕过）。
     "secret-env-literal": re.compile(
         r"(?m)(?:^|[\s{,;])(?:export\s+)?[\"']?"
-        r"(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN)[\"']?\s*[:=]\s*"
-        r"(?!\$\{\{)(?![\"']?\$\{\{)[\"']?[A-Za-z0-9+/=_-]{16,}"),
+        r"(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)[\"']?\s*[:=]\s*"
+        r"(?!\$\{\{)(?![\"']?\$\{\{)[\"']?[A-Za-z0-9+/=_-]{16,}"
+        # 下标赋值 environ["EDGE_TOKEN"] = "..."（名后是 "]）。
+        r"|(?:environ|env|getenv)\s*\[\s*[\"']"
+        r"(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)[\"']\s*\]"
+        r"\s*=\s*[\"'][A-Za-z0-9+/=_-]{16,}[\"']"
+        # YAML 块标量：值在下一行缩进裸写。
+        r"|^[ \t]*[\"']?(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)"
+        r"[\"']?\s*:\s*[>|][+-]?\s*\r?\n[ \t]+"
+        r"(?!\$\{\{)[A-Za-z0-9+/=_-]{16,}"),
 }
 B64_44 = re.compile(
     r"[\"'](?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?)[\"']")
+# 裸 44 字 base64（无引号写进文档）：前后不得是引号/base64
+# 字母表字符，避免与引号形重复计数、避免长串截段误报。
+B64_44_BARE = re.compile(
+    r"(?<![A-Za-z0-9+/=\"'])[A-Za-z0-9+/]{43}="
+    r"(?![A-Za-z0-9+/=])")
+# 文档面（md/txt/yml/yaml/json/toml）裸引号 64-hex：代码面
+# 有测试向量合法存在，只在文档面判；代码面靠种子/通用名。
+DOC_HEX64 = re.compile(r"[\"'][0-9a-fA-F]{64}[\"']")
+DOC_SUFFIXES = (".md", ".txt", ".yml", ".yaml", ".json", ".toml")
 # 公钥白名单块与路径绑定：块内 44 字 base64 是发布公钥。
 # 同名块出现在别的文件不豁免——种子粘进任意文件再套个
 # UPDATE_KEYS 壳不能自证是公钥。releaseKeys 是 Go 引擎侧
@@ -96,18 +137,26 @@ EXEMPTIONS = {
     ("launcher/python/classic/app.py", "tg-bot-token"),
     ("launcher/node/classic/index.js", "tg-bot-token"),
     ("tools/test_check_binary_hygiene.py", "slack-token"),
+    # 自测夹具里 secret 名赋假字面量是被测形态本身；只免这一
+    # 类，其余类别照扫（旧 SELF_FILES 整文件豁免已删，hunt7
+    # 第20队：真令牌粘进五份门禁文件任意位置都不扫）。
+    ("tools/test_check_source_credentials.py",
+     "secret-env-literal"),
 }
-# 本文件与自测含形状正则/假夹具构造，不自扫（形状串本身不是凭据，
-# 自测用拼接构造假值，仍整文件豁免避免自指误报）。
-SELF_FILES = {
-    "tools/check_source_credentials.py",
-    "tools/test_check_source_credentials.py",
-    "tools/check_workflow_secrets.py",
-    "tools/check_binary_hygiene.py",
-    "tools/validate_dispatch_inputs.py",
+# 哈希清单文件精确路径：任意目录放同名文件不豁免（旧版
+# endswith 判定，docs/package-lock.json/evilgo.sum 全放行）。
+# 哈希文件仍扫非哈希类形状（见 scan_hash_text）。
+HASH_FILES = {
+    "go.sum",
+    "tunnelwrap/go.sum",
+    "launcher/node/classic/package-lock.json",
+    "launcher/node/thin/package-lock.json",
+    "launcher/node/offline/package-lock.json",
 }
-# 哈希清单文件：内容是完整性哈希不是凭据，只报告不判红。
-HASH_FILES = ("go.sum", "package-lock.json")
+# 哈希文件里合法存在的类别（完整性哈希本身）。
+HASH_OK_CATEGORIES = {"b64-44-outside-pubkey-allowlist",
+                      "seed-literal", "generic-secret-literal",
+                      "doc-hex64"}
 # 二进制后缀：扫不了就报告+判红，不静默跳过（凭据藏 zip/.so
 # 等于绕过源码面扫描；真要入仓二进制须在此显式豁免并说明）。
 BINARY_SUFFIXES = (".png", ".jpg", ".jpeg", ".so", ".bin",
@@ -123,11 +172,14 @@ GUARDS = {
     "tg-bot-token": ":",
     "github-token": "gh",
     "github-pat": "github_pat_",
-    "aws-access-key": "AKIA",
+    "aws-access-key": ("AKIA", "ASIA"),
     "slack-token": "xox",
     "google-api-key": "AIza",
     "jwt": "eyJ",
-    "seed-literal": "=",
+    # 预检不得比正则窄：YAML 冒号种子文件无 "=" 时旧预检
+    # 直接跳过（hunt7 P2-1 第一项）。
+    "seed-literal": ("=", ":"),
+    "generic-secret-literal": ("=", ":"),
     "secret-env-literal": ("TOKEN", "SIGNING_KEY"),
 }
 
@@ -149,10 +201,22 @@ def scan_text(rel, text):
     rest = text
     for block in PUBKEY_BLOCKS.get(rel, ()):
         rest = block.sub("", rest)
-    count = len(B64_44.findall(rest))
+    count = len(B64_44.findall(rest)) + len(B64_44_BARE.findall(rest))
     if count:
         hits.append(("b64-44-outside-pubkey-allowlist", count))
+    if rel.lower().endswith(DOC_SUFFIXES):
+        count = len(DOC_HEX64.findall(rest))
+        if count:
+            hits.append(("doc-hex64", count))
     return hits
+
+
+def scan_hash_text(rel, text):
+    """哈希清单文件：只报非哈希类凭据形状（TG/GitHub/PEM/
+    secret 名赋值等），完整性哈希本身不判红。"""
+    return [(category, count) for category, count
+            in scan_text(rel, text)
+            if category not in HASH_OK_CATEGORIES]
 
 
 def source_files(root=ROOT):
@@ -175,7 +239,7 @@ def source_files(root=ROOT):
 
 def classify(rel, size):
     """文件处置：scan / hash-note / unscanned(原因)。"""
-    if rel.endswith(HASH_FILES):
+    if rel in HASH_FILES:
         return "hash-note"
     if rel.lower().endswith(BINARY_SUFFIXES):
         return "unscanned:binary-suffix"
@@ -188,8 +252,6 @@ def main():
     fails = []
     scanned = 0
     for rel in source_files():
-        if rel in SELF_FILES:
-            continue
         path = os.path.join(ROOT, rel)
         try:
             size = os.path.getsize(path)
@@ -199,7 +261,18 @@ def main():
             continue
         disposition = classify(rel, size)
         if disposition == "hash-note":
-            print("NOTE: %s 哈希清单文件，未扫凭据形状" % rel)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError):
+                print("NOTE: %s 非 UTF-8 文本，未扫" % rel)
+                fails.append("%s: unscanned-non-utf8" % rel)
+                continue
+            scanned += 1
+            for category, count in scan_hash_text(rel, text):
+                fails.append("%s: %s x%d（哈希文件里的非哈希类"
+                             "凭据形状；值不打印）"
+                             % (rel, category, count))
             continue
         if disposition != "scan":
             print("NOTE: %s %s，未扫" % (rel, disposition))

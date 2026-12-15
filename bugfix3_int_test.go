@@ -197,12 +197,13 @@ func TestBugfix3IntSourceMarkers(t *testing.T) {
 			t.Fatalf("%s state path not APP_BASE_DIR aligned", rel)
 		}
 	}
-	// Materialize stays synchronous-parallel by declaration:
-	// backgrounding it would break disk/served agreement at
-	// first request (see site_assets.go comment).
+	// Materialize is serialised (materializeMu) and gallery
+	// drawing stays parallel-joined (wg.Wait) by declaration:
+	// overlapping writers must not rename half-written files
+	// over good ones (see site_assets.go comment).
 	assets := read("site_assets.go")
-	if !strings.Contains(assets, "Still synchronous") ||
+	if !strings.Contains(assets, "materializeMu") ||
 		!strings.Contains(assets, "wg.Wait()") {
-		t.Fatal("materialize sync-parallel declaration gone")
+		t.Fatal("materialize serial/parallel declaration gone")
 	}
 }

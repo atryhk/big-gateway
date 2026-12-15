@@ -262,35 +262,45 @@ def _quarantine(path):
         pass
 
 
+_scores_pending = [False]
 def load_scores():
     # 损坏榜原件隔离 .bad-<time> 并从 .bak 恢复，绝不清零后
-    # 被第一次落盘覆盖掉恢复机会。损坏的 .bak 同样隔离，
-    # 不能让第一次落盘把它毁掉。
+    # 被第一次落盘覆盖掉恢复机会。损坏的 .bak 同样隔离。
+    # 瞬时读错（权限/目录占位）不隔离、不回滚旧 .bak：原件
+    # 可能完好，挪走顶旧榜是数据回滚；空榜服务且禁止落盘
+    # 覆盖，修好重启即恢复。
     global _scores
-    try:
-        os.chmod(STATE_PATH, 0o600)
-        _scores = _read_scores(STATE_PATH)
-        return
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError, OverflowError):
-        _quarantine(STATE_PATH)
-    try:
-        _scores = _read_scores(STATE_PATH + ".bak")
-    except FileNotFoundError:
-        _scores = []
-    except (OSError, ValueError, OverflowError):
-        _quarantine(STATE_PATH + ".bak")
-        _scores = []
+    _scores_pending[0] = False
+    for path in (STATE_PATH, STATE_PATH + ".bak"):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        try:
+            _scores = _read_scores(path)
+            return
+        except FileNotFoundError:
+            continue
+        except (ValueError, OverflowError):
+            _quarantine(path)
+            continue
+        except OSError:
+            _scores_pending[0] = True
+            _scores = []
+            return
+    _scores = []
 
 
 def save_scores_locked():
+    if _scores_pending[0]:
+        raise OSError("score store temporarily unreadable")
     os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
     os.chmod(DATA_DIR, 0o700)
     data = json.dumps({"scores": _scores[:SCORE_KEEP]}).encode()
     for path in (STATE_PATH, STATE_PATH + ".bak"):
-        tmp_path = path + ".tmp"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+        tmp_path = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -505,44 +515,75 @@ GALLERY_ITEMS = [
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
 _gallery_cache = {}
+_gallery_locks = {}
 _gallery_lock = threading.Lock()
+# 全局绘制帽：冷生成不同图并行也封顶 2 路，画布中间态
+# 不叠峰；逐图锁只挡本图，不再全库串行排队。绘制算法与
+# 启动器同形（行跨度），体积同量级、冷生成快一个数量级。
+_gallery_draw_cap = threading.Semaphore(2)
+_GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
+    ((16,10,40),(70,40,120),(255,158,94)),
+    ((6,26,30),(16,90,92),(140,255,210)),
+    ((34,12,20),(110,36,52),(255,209,121)),
+    ((12,16,48),(44,52,140),(190,200,255)),
+    ((24,20,8),(96,74,24),(255,240,170)))
 def _gallery_png(item):
-    slug, _title, _kind, w, h, seed = item
     with _gallery_lock:
-        if slug in _gallery_cache:
-            return _gallery_cache[slug]
-        png = _draw_gallery_png(item)
-        _gallery_cache[slug] = png
-        return png
+        lock = _gallery_locks.setdefault(item[0], threading.Lock())
+    with lock:
+        if item[0] not in _gallery_cache:
+            with _gallery_draw_cap:
+                _gallery_cache[item[0]] = _draw_gallery_png(item)
+        return _gallery_cache[item[0]]
 
 
 def _draw_gallery_png(item):
-    slug, _title, _kind, w, h, seed = item
+    # 行跨度绘制（渐变/星云/碎片/星/船），不再逐像素排队；
+    # 画面体积与引擎同量级，目录与引擎一致。
+    slug, _t, _k, w, h, seed = item
     import struct, zlib
+    pal = _GAL_PAL[[it[0] for it in GALLERY_ITEMS].index(slug) % 6]
     s = (seed * 2654435761 + 97) & 0xFFFFFFFF
     def rnd(n):
         nonlocal s
         s ^= (s << 13) & 0xFFFFFFFF; s ^= s >> 17
         s ^= (s << 5) & 0xFFFFFFFF; s &= 0xFFFFFFFF
         return s % n
+    blobs = [(rnd(w), rnd(h), 60 + rnd(140)) for _ in range(5)]
+    rects = [(rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40))
+             for _ in range(320)]
+    stars = {}
+    for _ in range(w * h // 180):
+        x, y = rnd(w), rnd(h)
+        stars.setdefault(y, []).append((x, 140 + rnd(115)))
     rows = []
-    stars = {(rnd(w), rnd(h)) for _ in range(w * h // 900)}
     for y in range(h):
-        row = bytearray(b"\x00")
-        r = 10 + y * 14 // h; g = 18 + y * 46 // h; b = 38 + y * 72 // h
-        for x in range(w):
-            if (x, y) in stars:
-                row += bytes((220, 230, 255))
-            elif abs(x - w // 2) + abs(y - h * 4 // 5) < w // 14:
-                row += bytes((232, 238, 247))
-            elif abs(x - w // 2) < 3 and h // 2 < y < h * 4 // 5 - 30:
-                row += bytes((255, 240, 170))
-            else:
-                row += bytes((r, g, b))
+        base = bytes(int(pal[0][i] + y / h * (pal[1][i] - pal[0][i]))
+                     for i in range(3))
+        row = bytearray(b"\x00" + base * w)
+        def span(x0, x1, col):
+            x0, x1 = max(0, x0), min(w, x1)
+            if x1 > x0: row[1 + x0 * 3:1 + x1 * 3] = bytes(col) * (x1 - x0)
+        for cx, cy, rad in blobs:
+            if abs(y - cy) < rad:
+                dx = int((rad * rad - (y - cy) ** 2) ** .5)
+                a = .1 + .1 * (1 - abs(y - cy) / rad)
+                span(cx - dx, cx + dx, tuple(
+                    min(255, int(base[i] + a * pal[2][i])) for i in range(3)))
+        for x, ry, rw, rh, sh in rects:
+            if ry <= y < ry + rh:
+                span(x, x + rw, tuple(min(255, base[i] + sh + pal[2][i] // 8)
+                                      for i in range(3)))
+        for x, b in stars.get(y, ()):
+            row[1 + x * 3:4 + x * 3] = bytes((b, b, 255))
+        dy = abs(y - h * 4 // 5)
+        if dy < w // 14:
+            span(w // 2 - (w // 14 - dy), w // 2 + (w // 14 - dy),
+                 (232, 238, 247))
         rows.append(bytes(row))
     def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
@@ -2992,13 +3033,17 @@ def materialize_assets():
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             try:
-                with open(path, "rb") as handle:
-                    if handle.read() == body:
-                        continue
+                # 先比大小再读：预置大文件不全量入内存。
+                if os.path.getsize(path) == len(body):
+                    with open(path, "rb") as handle:
+                        if handle.read(len(body) + 1) == body:
+                            continue
             except OSError:
                 pass
-            tmp = path + ".tmp"
-            with open(tmp, "wb") as handle:
+            # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+            tmp = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "wb") as handle:
                 handle.write(body)
             os.replace(tmp, path)
         except OSError:

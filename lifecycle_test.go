@@ -114,22 +114,26 @@ func TestStateDeletionMatrix(t *testing.T) {
 		t.Fatalf(".c5 delete kept the VLESS node (pbk should differ)")
 	}
 
-	// .c4 (machine.id) holds the UUID: deleting it re-derives the same one
-	// from the same panel IP, so nothing observable changes at all.
+	// .c4 (machine.id) holds the UUID: deleting it mints a NEW
+	// random identity (fix6, hunt7 P1-13 -- no IP derivation to
+	// fall back to), while keypair/cert in other entries survive.
 	removeStoreEntries(t, base, ".c4")
 	afterC4 := snapshot(t, lifecycleBoot(t, base))
-	if !sameIdentity(afterC4, afterC5) {
-		t.Fatalf(".c4 delete changed the identity:\n%+v\n%+v", afterC5, afterC4)
+	if afterC4.uuid == afterC5.uuid || !isValidUUIDv4(afterC4.uuid) {
+		t.Fatalf(".c4 delete kept/invalid uuid: %q -> %q", afterC5.uuid, afterC4.uuid)
+	}
+	if afterC4.pbk != afterC5.pbk || afterC4.pin != afterC5.pin {
+		t.Fatalf(".c4 delete changed keypair/cert:\n%+v\n%+v", afterC5, afterC4)
 	}
 
-	// Wiping the whole state dir: the UUID re-derives identically (same IP
-	// seed), but the keypair and the certificate are new.
+	// Wiping the whole state dir: new random UUID, new keypair,
+	// new certificate -- nothing is reproducible from the IP.
 	if err := os.RemoveAll(filepath.Join(base, ".local", "state")); err != nil {
 		t.Fatalf("wipe state: %v", err)
 	}
 	afterWipe := snapshot(t, lifecycleBoot(t, base))
-	if afterWipe.uuid != orig.uuid {
-		t.Fatalf("wipe changed the uuid: %q -> %q", orig.uuid, afterWipe.uuid)
+	if afterWipe.uuid == orig.uuid || !isValidUUIDv4(afterWipe.uuid) {
+		t.Fatalf("wipe kept/invalid uuid: %q -> %q", orig.uuid, afterWipe.uuid)
 	}
 	if afterWipe.pbk == orig.pbk {
 		t.Fatalf("wipe kept the old keypair")

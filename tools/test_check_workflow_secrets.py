@@ -288,3 +288,123 @@ jobs: {gate: {runs-on: ubuntu-24.04, steps: [{run: "true"}]}}
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Hunt7SecretsTest(unittest.TestCase):
+    """hunt7 第14队 P1 两族 + 拓扑钉变异。"""
+
+    def test_expression_string_truncation_bypass(self):
+        # }} 藏进字符串字面量：旧非贪婪正则截断后小写名/
+        # 裸上下文/vars 全放行。
+        for expr in ("${{ format('{0} }}', secrets.edge_token) }}",
+                     "${{ format('{0} }}', toJSON(secrets)) }}",
+                     "${{ format('{0} }}', vars.MY_SECRET) }}",
+                     "${{ format('{0} }}', inputs.evil) }}",
+                     "${{ format('it''s }}', secrets.edge_token) }}"):
+            fails = mutated(lambda d, e=expr: d["jobs"]["gate"]
+                            ["steps"].append({"run": "echo " + e}))
+            self.assertTrue(fails, expr)
+        # checkout with.token 同形态小写 secret。
+        fails = mutated(lambda d: d["jobs"]["gate"]["steps"].append(
+            {"uses": "actions/checkout@"
+                     "11d5960a326750d5838078e36cf38b85af677262",
+             "with": {"persist-credentials": False,
+                      "token": "${{ format('{0} }}', "
+                               "secrets.edge_token) }}"}}))
+        self.assertTrue(fails)
+        # release 内合法引用带字符串 }} 不误杀。
+        self.assertEqual(mutated(
+            lambda d: d["jobs"]["release"]["steps"].append(
+                {"env": {"T": "${{ format('{0} }}', "
+                              "secrets.EDGE_TOKEN) }}"},
+                 "run": "x"})), [])
+
+    def test_new_workflow_release_cannot_take_secrets(self):
+        doc = copy.deepcopy(BASE)
+        self.assertTrue(check_doc("evil.yml", doc))
+        self.assertTrue(check_doc("evil.yaml", doc))
+        # launcher.yml 里 publish job 同样不许（只许 release）。
+        doc2 = copy.deepcopy(BASE)
+        doc2["jobs"]["publish"] = doc2["jobs"].pop("release")
+        self.assertTrue(check_doc("launcher.yml", doc2))
+        self.assertEqual(check_doc("main.yml", doc2), [])
+
+    def test_master_release_if_rejected(self):
+        fails = mutated(lambda d: d["jobs"]["release"].update(
+            {"if": "github.event_name == 'push' && "
+                   "(github.ref == 'refs/heads/main' || "
+                   "github.ref == 'refs/heads/master')"}))
+        self.assertTrue(fails)
+
+    def _real_docs(self):
+        from tools.check_workflow_secrets import load_docs
+        from tools.release_freshness import load_patterns
+        docs = load_docs()
+        patterns = {name: load_patterns(name) for name in docs}
+        return docs, patterns
+
+    def test_real_topology_passes(self):
+        from tools.check_workflow_secrets import check_topology
+        docs, patterns = self._real_docs()
+        self.assertEqual(
+            check_topology(docs, patterns_by_file=patterns), [])
+
+    def test_topology_mutations_rejected(self):
+        from tools.check_workflow_secrets import check_topology
+        docs, patterns = self._real_docs()
+
+        def check(mutator):
+            mutated_docs = copy.deepcopy(docs)
+            mutator(mutated_docs)
+            return check_topology(
+                mutated_docs, patterns_by_file=patterns)
+
+        # 删 needs：发布闭包不再覆盖全部 job。
+        def drop_needs(d):
+            for job in d["main.yml"]["jobs"].values():
+                if isinstance(job, dict) and "needs" in job:
+                    job.pop("needs")
+        self.assertTrue(check(drop_needs))
+        # 删 fresh2 复查步。
+        def drop_fresh2(d):
+            for doc in d.values():
+                for job in doc["jobs"].values():
+                    if isinstance(job, dict):
+                        job["steps"] = [
+                            s for s in job.get("steps") or []
+                            if not (isinstance(s, dict)
+                                    and s.get("id") == "fresh2")]
+        self.assertTrue(check(drop_fresh2))
+        # 挪走秘密门调用（两 workflow 都删）。
+        def drop_gate(d):
+            for doc in d.values():
+                for job in doc["jobs"].values():
+                    if isinstance(job, dict):
+                        for step in job.get("steps") or []:
+                            if isinstance(step, dict) and \
+                                    "check_workflow_secrets" in \
+                                    (step.get("run") or ""):
+                                step["run"] = step["run"].replace(
+                                    "python3 tools/"
+                                    "check_workflow_secrets.py",
+                                    "true")
+        self.assertTrue(check(drop_gate))
+        # 加回 master 双分支。
+        def add_master(d):
+            d["main.yml"][True]["push"]["branches"] = \
+                ["main", "master"]
+        self.assertTrue(check(add_master))
+        # 共用互斥组（pending 取消丢发布）。
+        def share_group(d):
+            for doc in d.values():
+                for job in doc["jobs"].values():
+                    if isinstance(job, dict) and \
+                            isinstance(job.get("concurrency"), dict):
+                        job["concurrency"]["group"] = \
+                            "latest-release"
+        self.assertTrue(check(share_group))
+        # 路径表解析漂移（少一条 pattern）。
+        drifted = {k: list(v) for k, v in patterns.items()}
+        drifted["main.yml"] = drifted["main.yml"][1:]
+        self.assertTrue(check_topology(
+            copy.deepcopy(docs), patterns_by_file=drifted))

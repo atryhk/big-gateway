@@ -6,6 +6,7 @@ import os
 import platform
 import random
 import re
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -137,8 +138,13 @@ def _read_scores(path):
             score, at = r["score"], r.get("at", 0)
             if isinstance(score, bool) or not isinstance(score, (int, float)): continue
             if isinstance(at, bool) or not isinstance(at, (int, float)): at = 0
+            # at 钳到 [0, now]：极端值曾让模块级 localtime 崩溃
+            # 循环；score 非有限值钳到边界，不丢整行。
+            now = int(time.time())
+            at = now if at == float("inf") else 0 if at != at or at < 0 \
+                else min(int(at), now)
             out.append({"name": _sanitize_name(r["name"]),
-                        "score": max(0, min(int(score), 1000000)), "at": int(at)})
+                        "score": int(max(0, min(score, 1000000))), "at": at})
         except Exception:
             continue
     return sorted(out, key=lambda r: (-r["score"], r["at"]))[:100]
@@ -148,20 +154,23 @@ def _quarantine(path):
         os.replace(path, path + ".bad-%d-%d" % (int(time.time()), os.getpid()))
     except OSError:
         pass
+_scores_pending = [False]
 def _load_scores():
-    try:
-        os.chmod(_SCORE_FILE, 0o600)
-        return _read_scores(_SCORE_FILE)
-    except FileNotFoundError:
-        pass
-    except Exception:
-        _quarantine(_SCORE_FILE)
-    try:
-        return _read_scores(_SCORE_FILE + ".bak")
-    except FileNotFoundError:
-        pass
-    except Exception:
-        _quarantine(_SCORE_FILE + ".bak")
+    # 瞬时读错（权限/目录占位）不隔离原件、不回滚旧 .bak：
+    # 原件可能完好。此时空榜服务且禁止落盘覆盖，修好重启
+    # 即恢复。真损坏（解析/形状错）才隔离并用 .bak。
+    _scores_pending[0] = False
+    for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
+        try: os.chmod(path, 0o600)
+        except OSError: pass
+        try:
+            return _read_scores(path)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            _quarantine(path); continue
+        except OSError:
+            _scores_pending[0] = True; return []
     try:
         os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -173,15 +182,16 @@ def _load_scores():
     return []
 def _save_scores():
     with _scores_lock:
-        if _engine_live[0]:
+        if _engine_live[0] or _scores_pending[0]:
             return False
         try:
             os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
             data = (json.dumps({"scores": _scores[:100]},
                                ensure_ascii=False) + chr(10)).encode()
             for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
-                tmp = path + ".tmp"
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+                tmp = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data); handle.flush(); os.fsync(handle.fileno())
@@ -357,6 +367,11 @@ GALLERY_ITEMS = [
 ]
 _gallery_cache, _gallery_locks = {}, {}
 _gallery_lock = threading.Lock()
+# 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出几十 MB
+# 画布中间态；低内存 1 路绘制、只留 2 张，宽裕 2 路/12 张。
+_gallery_draw_cap = threading.Semaphore(
+    1 if os.environ.get("LOW_MEM") == "1" else 2)
+_gallery_keep = 2 if os.environ.get("LOW_MEM") == "1" else 12
 _GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
     ((16,10,40),(70,40,120),(255,158,94)),
     ((6,26,30),(16,90,92),(140,255,210)),
@@ -414,26 +429,47 @@ def _draw_gallery_png(item):
             + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
             + chunk(b"IEND", b""))
+def _gallery_disk(slug, data):
+    # 落盘只补缺、绝不覆写：引擎落盘的同名图是正本，启动器
+    # 晚到覆写会让磁盘与服务不一致、且下轮引擎全量重画。
+    # tmp 唯一名 O_EXCL + link 原子占位，已有文件/链接不动。
+    try:
+        folder = os.path.join(BASE, "assets", "gallery")
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, slug + ".png")
+        if os.path.lexists(dest):
+            return
+        tmp = dest + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try: os.link(tmp, dest)
+        except OSError: pass
+        os.unlink(tmp)
+    except OSError:
+        pass
 def _gallery_png(item):
-    # 逐图锁：冷生成只挡本图请求，不再全库串行排队。
+    # 逐图锁+全局绘制帽：冷生成只挡本图，不同图并行也封顶。
     with _gallery_lock:
         lock = _gallery_locks.setdefault(item[0], threading.Lock())
     with lock:
         if item[0] not in _gallery_cache:
-            _gallery_cache[item[0]] = _draw_gallery_png(item)
-            try:  # 与引擎同落 assets/gallery/，交接后引擎覆盖同名
-                folder = os.path.join(BASE, "assets", "gallery")
-                os.makedirs(folder, exist_ok=True)
-                with open(os.path.join(folder, item[0] + ".png"), "wb") as fh:
-                    fh.write(_gallery_cache[item[0]])
-            except OSError:
-                pass
+            with _gallery_draw_cap:
+                data = _draw_gallery_png(item)
+            _gallery_cache[item[0]] = data
+            while len(_gallery_cache) > _gallery_keep:
+                _gallery_cache.pop(next(iter(_gallery_cache)))
+            _gallery_disk(item[0], data)
         return _gallery_cache[item[0]]
 def _gallery_prewarm():
-    # 启动后台逐张预热（让出 GIL 间隔），首访不冷生成。
+    # 只在降级面预热（引擎活着时图库归引擎）；低内存不预热。
+    if os.environ.get("LOW_MEM") == "1" or _engine_live[0]:
+        return
     def run():
         time.sleep(2)
         for it in GALLERY_ITEMS:
+            if _engine_live[0]:
+                break
             try: _gallery_png(it)
             except Exception: pass
             time.sleep(.05)
@@ -635,7 +671,12 @@ class Handler(BaseHTTPRequestHandler):
             page = int(digits) if 0 < len(digits) <= 6 else (999999 if digits else 1)
             self._send(_gallery_page(page), "text/html; charset=utf-8", head)
         elif path.startswith("/gallery/img/") or path.startswith("/gallery/download/"):
-            item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
+            _prefix = "/gallery/img/" if path.startswith(
+                "/gallery/img/") else "/gallery/download/"
+            _rest = path[len(_prefix):]
+            # 只认单段 <slug>.png，与引擎/退役面同答案。
+            item = _gallery_find(_rest[:-4]) if _rest.endswith(".png") \
+                and "/" not in _rest else None
             if item is None:
                 self._not_found(head)
             else:
@@ -722,13 +763,57 @@ def load_engine(path):
         print("Driftline engine self-check warning (flags=0x%x); "
               "serving anyway" % flags, flush=True)
     return engine
+def _engine_answering(wait=10):
+    # boot 返回成功不等于在服务：真连一次候选端口，有 HTTP
+    # 应答才算活，不监听的引擎文件不假报 loaded。
+    ports = []
+    for raw in (str(PORT), os.environ.get("P_SERVER_PORT", ""),
+                os.environ.get("PROT", ""),
+                os.environ.get("WEBSITES_PORT", "")):
+        raw = raw.strip()
+        if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 \
+                and int(raw) not in ports:
+            ports.append(int(raw))
+    deadline = time.time() + wait
+    while True:
+        for port in ports:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=2) as conn:
+                    conn.sendall(b"GET /api/status HTTP/1.0\r\n"
+                                 b"Host: 127.0.0.1\r\n\r\n")
+                    if conn.recv(64).startswith(b"HTTP/"):
+                        return True
+            except OSError:
+                pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(.25)
+def _watch_late_boot():
+    # boot 超时后降级面先占端口，迟到结果不能无声丢失：
+    # 回来时记一行；若它其实已绑端口（hang 在 bind 之后），
+    # 重绑循环的探针会认它为活。
+    if not _boot_pending:
+        return
+    thread, box = _boot_pending[0]
+    def run():
+        thread.join()
+        _boot_pending.clear()
+        err = box.get("exc") or box.get("err")
+        print("Driftline engine late boot result: %s"
+              % (err if err else "started"), flush=True)
+    threading.Thread(target=run, daemon=True).start()
 def main():
-    _ensure_assets(); _gallery_prewarm()
+    _ensure_assets()
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
     try:
         _engine_live[0] = True
         load_engine(check_engine())
+        if not _engine_answering(10):
+            raise RuntimeError(
+                "engine started but its port is not answering")
+        _gallery_cache.clear()
         print("Driftline engine loaded; arena-1 open", flush=True)
         while True:
             time.sleep(3600)
@@ -736,11 +821,21 @@ def main():
         _engine_live[0] = False
         print("Driftline engine unavailable (%s); serving game only" % exc,
               flush=True)
+        _watch_late_boot()
+        _gallery_prewarm()
         _tick_players()
         # 半启动引擎可能暂占端口：重绑重试（对齐 thin），
         # 不因一次 bind 失败整站退出；退避封顶持续重试。
         delay = 1
         while True:
+            if _engine_answering(1):
+                # 迟到 boot 其实已绑端口在服务：认活，不再
+                # 与它抢绑、也不再报 unavailable。
+                _engine_live[0] = True
+                print("Driftline engine loaded; arena-1 open",
+                      flush=True)
+                while True:
+                    time.sleep(3600)
             try:
                 srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
                 srv.daemon_threads, srv.request_queue_size = True, 128

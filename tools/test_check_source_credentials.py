@@ -120,3 +120,87 @@ class SourceCredentialsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Hunt7SyntaxFamilyTest(unittest.TestCase):
+    HEX64 = "a" * 64
+
+    def test_seed_syntax_family(self):
+        for rel, text in (
+                ("x.yml", 'signing_key: "%s"\n' % self.HEX64),
+                ("x.go", 'seed := "%s"\n' % self.HEX64),
+                ("x.go", 'const seed string = "%s"\n' % self.HEX64),
+                ("x.py", 'seed: str = "%s"\n' % self.HEX64),
+                ("x.py", 'seed = ("%s")\n' % self.HEX64),
+                ("x.py", 'seed = b"%s"\n' % self.HEX64)):
+            self.assertIn("seed-literal",
+                          [c for c, _n in scan_text(rel, text)],
+                          text)
+
+    def test_secret_env_syntax_family(self):
+        for text in ('os.environ["EDGE' + '_TOKEN"] = '
+                     '"abcdefghijklmnop1234"\n',
+                     "EDGE" + "_TOKEN: >-\n"
+                     "  abcdefghijklmnop1234\n",
+                     "EDGE" + "_TOKEN: |\n"
+                     "  abcdefghijklmnop1234\n"):
+            self.assertIn("secret-env-literal",
+                          [c for c, _n in scan_text("x.yml", text)],
+                          text)
+
+    def test_indented_pem_and_bare_shapes(self):
+        pem = ("    -----BEGIN " + "PRIVATE KEY-----\n"
+               "    " + "D" * 64 + "\n")
+        self.assertIn("pem-private-key",
+                      [c for c, _n in scan_text("x.md", pem)])
+        self.assertIn(
+            "b64-44-outside-pubkey-allowlist",
+            [c for c, _n in scan_text("x.md",
+                                      "value %s end\n" % B64_44)])
+        self.assertIn("doc-hex64",
+                      [c for c, _n in scan_text(
+                          "x.md", 'x = "%s"\n' % self.HEX64)])
+        self.assertIn("generic-secret-literal",
+                      [c for c, _n in scan_text(
+                          "x.py", 'password = "%s"\n' % self.HEX64)])
+        self.assertIn("generic-secret-literal",
+                      [c for c, _n in scan_text(
+                          "x.py", 'TOKEN = "%s"\n' % ("A" * 40))])
+
+    def test_hash_exemption_exact_paths_only(self):
+        from tools.check_source_credentials import (
+            classify, scan_hash_text)
+        self.assertEqual(classify("go.sum", 10), "hash-note")
+        self.assertEqual(
+            classify("launcher/node/thin/package-lock.json", 10),
+            "hash-note")
+        for rel in ("docs/package-lock.json", "evilgo.sum",
+                    "a/b/go.sum", "tools/package-lock.json"):
+            self.assertEqual(classify(rel, 10), "scan", rel)
+        # 哈希文件仍扫非哈希类形状。
+        gh = "ghp_" + "C" * 36
+        self.assertIn("github-token", [c for c, _n in scan_hash_text(
+            "launcher/node/thin/package-lock.json",
+            '{"resolved": "https://x/?t=%s"}\n' % gh)])
+        self.assertEqual(scan_hash_text(
+            "go.sum", "example.com/mod v1 h1:%s\n" % B64_44), [])
+
+    def test_self_files_scanned(self):
+        # 旧 SELF_FILES 整文件豁免已删：五份门禁文件照扫，
+        # 粘入真形状必须红；现行内容本身干净。
+        import os
+        root = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        tg = "123456789:" + "B" * 35
+        for rel in ("tools/check_source_credentials.py",
+                    "tools/test_check_source_credentials.py",
+                    "tools/check_workflow_secrets.py",
+                    "tools/check_binary_hygiene.py",
+                    "tools/validate_dispatch_inputs.py"):
+            with open(os.path.join(root, rel),
+                      encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertEqual(scan_text(rel, text), [], rel)
+            self.assertIn("tg-bot-token",
+                          [c for c, _n in scan_text(
+                              rel, text + "\n" + tg + "\n")], rel)

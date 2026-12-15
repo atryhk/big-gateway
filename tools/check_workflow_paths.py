@@ -113,8 +113,8 @@ CASES = [
     (".github/workflows/main.yml", {"main.yml", "launcher.yml"}),
     (".github/workflows/launcher.yml", {"main.yml", "launcher.yml"}),
     (".github/workflows/evil.yml", {"main.yml", "launcher.yml"}),
-    ("tools/shadow_ledger.py", {"launcher.yml"}),
-    ("tools/golden/probe_golden.json", {"launcher.yml"}),
+    ("tools/shadow_ledger.py", {"main.yml", "launcher.yml"}),
+    ("tools/golden/probe_golden.json", {"main.yml", "launcher.yml"}),
     ("tools/release_freshness.py", {"main.yml", "launcher.yml"}),
 
     # 编进产物里：必须重新构建。
@@ -181,7 +181,9 @@ CASES = [
     # 策略与哈希锁进 main 发布链，launcher 秒级门禁也查。
     ("tools/signing_policy.json", {"main.yml", "launcher.yml"}),
     ("tools/requirements-classic-ci.txt", {"main.yml", "launcher.yml"}),
-    ("tools/check_dependency_pins.py", {"launcher.yml"}),
+    ("tools/check_dependency_pins.py", {"main.yml", "launcher.yml"}),
+    ("tools/check_tracked_files.py", {"main.yml", "launcher.yml"}),
+    ("tools/check_probe_face.py", {"main.yml", "launcher.yml"}),
     ("tools/test_publish_pack.py", {"launcher.yml"}),
     ("tools/validate_dispatch_inputs.py", {"main.yml"}),
     ("launcher/python/thin/requirements.txt", {"launcher.yml"}),

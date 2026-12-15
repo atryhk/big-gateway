@@ -258,9 +258,13 @@ func TestBugfix4BGatePublishKeepsPanelLock(t *testing.T) {
 	t.Setenv("UDP_MASK", "")
 	t.Setenv("HY2_OBFS", "")
 	s2 := reachTestState(t)
+	s2.mu.Lock()
 	s2.envOverrides["UDP_MASK"] = "0"
+	s2.mu.Unlock()
 	before := s2.engineSettingsFingerprint()
+	s2.mu.Lock()
 	s2.envOverrides["UDP_MASK"] = "1"
+	s2.mu.Unlock()
 	if s2.engineSettingsFingerprint() == before {
 		t.Fatal("UDP_MASK not in engine fingerprint; hot toggle never rebuilds")
 	}

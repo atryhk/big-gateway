@@ -14,17 +14,43 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 )
 
 var releaseKeys []string
 
+// flexInt64 is an envelope integer that also accepts the
+// integral-float spelling (1.0 / 5.0): the py/node launchers
+// accept that shape (1.0 == 1, Number.isSafeInteger(5.0)), so
+// the Go segment refusing it split the segments on a manifest
+// the launcher had already verified. Non-integral values and
+// magnitudes a float64 cannot represent exactly still refuse.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(raw []byte) error {
+	s := strings.TrimSpace(string(raw))
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		*f = flexInt64(n)
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v != math.Trunc(v) ||
+		v > 9007199254740991 || v < -9007199254740991 {
+		return fmt.Errorf("not an integral envelope number: %s", s)
+	}
+	*f = flexInt64(int64(v))
+	return nil
+}
+
 type netManifestEnvelope struct {
-	Version         int    `json:"version"`
-	KeyID           string `json:"key_id"`
-	RollbackCounter int64  `json:"rollback_counter"`
-	ExpiresAt       int64  `json:"expires_at"`
+	Version         flexInt64 `json:"version"`
+	KeyID           string    `json:"key_id"`
+	RollbackCounter flexInt64 `json:"rollback_counter"`
+	ExpiresAt       flexInt64 `json:"expires_at"`
 }
 
 type netManifestSignature struct {
@@ -49,14 +75,18 @@ func verifyManifest(raw, sigRaw []byte) bool {
 	if env.Version != 1 || sig.Alg != "ed25519" ||
 		env.KeyID == "" || sig.KeyID != env.KeyID ||
 		env.RollbackCounter <= 0 || env.ExpiresAt <= 0 ||
-		time.Now().Unix() > env.ExpiresAt {
+		time.Now().Unix() > int64(env.ExpiresAt) {
 		return false
 	}
 	signature, err := base64.StdEncoding.DecodeString(
 		strings.TrimSpace(sig.Signature))
-	if err != nil {
+	if err != nil || len(signature) != ed25519.SignatureSize {
 		return false
 	}
+	// A malformed configured key (bad base64, wrong length)
+	// is skipped, never fatal: one mistyped key during
+	// rotation must not brick verification for the good keys
+	// behind it.
 	for _, encoded := range releaseKeys {
 		pub, err := base64.StdEncoding.DecodeString(
 			strings.TrimSpace(encoded))

@@ -123,6 +123,14 @@ var retireTimer *time.Timer
 // do and the file keeps its honest older timestamp. A manifest that
 // does not exist is never invented.
 func writeManifestIfChanged(manifest, body string) {
+	// A symlinked manifest is the operator's file elsewhere:
+	// never write through the link. An oversized manifest is
+	// not ours either; do not read it unbounded.
+	info, err := os.Lstat(manifest)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 ||
+		info.IsDir() || info.Size() > 1<<20 {
+		return
+	}
 	current, err := os.ReadFile(manifest)
 	if err != nil || string(current) == body {
 		return
@@ -131,9 +139,26 @@ func writeManifestIfChanged(manifest, body string) {
 }
 
 func retireLauncher(target string) {
-	info, err := os.Stat(target)
+	info, err := os.Lstat(target)
 	if err != nil || info.IsDir() {
 		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		// A symlinked launcher: only retire through it when it
+		// resolves inside the same directory (the deployment's
+		// own file under another name). A link pointing
+		// elsewhere is an operator file; writing through it
+		// would destroy something that is not the launcher.
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil ||
+			filepath.Dir(resolved) != filepath.Dir(target) {
+			return
+		}
+		target = resolved
+		info, err = os.Stat(target)
+		if err != nil || info.IsDir() {
+			return
+		}
 	}
 	// Already retired (a second start, or a restart that reused the file).
 	// The marker is the header line the templates carry.
@@ -141,6 +166,14 @@ func retireLauncher(target string) {
 		if isRetiredScript(string(body)) {
 			return
 		}
+	}
+	// Re-check identity before writing: if the operator swapped
+	// the file during the delay window, the new file is theirs
+	// and must not be overwritten by the retirement.
+	if now, err := os.Stat(target); err != nil ||
+		!os.SameFile(info, now) || !now.ModTime().Equal(info.ModTime()) ||
+		now.Size() != info.Size() {
+		return
 	}
 
 	script := app.buildRetiredServer(target)

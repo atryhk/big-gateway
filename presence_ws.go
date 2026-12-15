@@ -114,6 +114,14 @@ const (
 	presenceMaxPerKey  = 8   // tabs per browser
 	presenceMaxPerIP   = 64  // sockets per client address (NAT-safe)
 	presenceMaxSockets = 256 // global presence socket budget
+	// presenceMaxDistinctPerIP caps distinct pilots (session
+	// keys, or keyless sockets) one address may hold at once,
+	// matching the homepage distinct-creation rate: 24 forged
+	// keys from one address used to spend the whole
+	// non-reserve room. NAT取舍: more genuinely distinct
+	// browsers than this behind one address still get the
+	// page and status poll; only extra presence sockets wait.
+	presenceMaxDistinctPerIP = 8
 	// relayReserveSlots are room slots presence can never
 	// take: a presence socket creates a lobby session, and
 	// the relay gate counts sessions, so fake-session
@@ -138,7 +146,16 @@ func presenceSocketBudget(connLimit int) int {
 	}
 	budget := connLimit - reserve
 	if budget < 8 {
-		budget = 8
+		// Tiny ceilings (CONN_LIMIT is console-settable down
+		// to 1): the old floor of 8 made the reserve negative
+		// and let presence spend slots that do not exist.
+		// Keep at least half the ceiling for everyone else;
+		// budget stays >= 1 because 0 means "no cap" to the
+		// reservation check.
+		budget = connLimit / 2
+		if budget < 1 {
+			budget = 1
+		}
 	}
 	if budget > presenceMaxSockets {
 		budget = presenceMaxSockets
@@ -186,6 +203,26 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 	if st.presenceIPs == nil {
 		st.presenceIPs = map[string]int{}
 	}
+	if st.presenceIPKeys == nil {
+		st.presenceIPKeys = map[string]map[string]int{}
+	}
+	if st.presenceAnonIPs == nil {
+		st.presenceAnonIPs = map[string]int{}
+	}
+	// Distinct-pilot cap per address (see the const): a new
+	// key from an address already holding the cap of distinct
+	// keys is refused; tabs of a held key and other addresses
+	// are unaffected. Keyless sockets count the same way.
+	if ipKey != "" {
+		if key == "" {
+			if st.presenceAnonIPs[ipKey] >= presenceMaxDistinctPerIP {
+				return false
+			}
+		} else if st.presenceIPKeys[ipKey][key] == 0 &&
+			len(st.presenceIPKeys[ipKey]) >= presenceMaxDistinctPerIP {
+			return false
+		}
+	}
 	if key != "" && st.presenceKeys[key] >= presenceMaxPerKey {
 		return false
 	}
@@ -218,7 +255,7 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 			already = true
 		}
 	}
-	if !already && st.countLocked(time.Now(), true) >=
+	if !already && st.countForAdmissionLocked(time.Now()) >=
 		driftlineCapacity-relayReserveSlots {
 		return false
 	}
@@ -230,6 +267,16 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 	}
 	if ipKey != "" {
 		st.presenceIPs[ipKey]++
+		if key == "" {
+			st.presenceAnonIPs[ipKey]++
+		} else {
+			keys := st.presenceIPKeys[ipKey]
+			if keys == nil {
+				keys = map[string]int{}
+				st.presenceIPKeys[ipKey] = keys
+			}
+			keys[key]++
+		}
 	}
 	return true
 }
@@ -255,6 +302,22 @@ func (st *driftlineState) presenceLeft(key, ipKey string) {
 			delete(st.presenceIPs, ipKey)
 		} else {
 			st.presenceIPs[ipKey]--
+		}
+		if key == "" {
+			if st.presenceAnonIPs[ipKey] <= 1 {
+				delete(st.presenceAnonIPs, ipKey)
+			} else {
+				st.presenceAnonIPs[ipKey]--
+			}
+		} else if keys := st.presenceIPKeys[ipKey]; keys != nil {
+			if keys[key] <= 1 {
+				delete(keys, key)
+			} else {
+				keys[key]--
+			}
+			if len(keys) == 0 {
+				delete(st.presenceIPKeys, ipKey)
+			}
 		}
 	}
 }
@@ -378,10 +441,20 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		if req.remote != "" {
 			// Retire the address-keyed entry the first cookieless
 			// page load created (loopback bucket behind the
-			// tunnel included), so one browser is one pilot.
-			st.forgetSession(clientKeyAddr(req.remote))
-			if ipKey != "" && ipKey != skey {
-				st.forgetSession(ipKey)
+			// tunnel included), so one browser is one pilot --
+			// but only on handover, when this cookie session is
+			// new. A browser whose session is already live
+			// deleting the address entry on every reconnect
+			// kept erasing a cookieless neighbour behind the
+			// same NAT; that entry expires on its own TTL.
+			st.mu.Lock()
+			handover := !st.sessionLiveLocked(skey, time.Now())
+			st.mu.Unlock()
+			if handover {
+				st.forgetSession(clientKeyAddr(req.remote))
+				if ipKey != "" && ipKey != skey {
+					st.forgetSession(ipKey)
+				}
 			}
 		}
 		st.touchSession(skey, true)

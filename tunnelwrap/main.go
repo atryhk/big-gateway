@@ -7,6 +7,8 @@ import "C"
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log"
@@ -215,16 +217,65 @@ func tunnelMemLimit(limit int64) int64 {
 	}
 }
 
+// tunnelTransitionCap sizes this runtime on the 161-255MiB
+// automatic tier (hunt7 team07 P2-4): one MiB past the
+// 160MiB low-memory ceiling the connector used to shed
+// every cap at once -- unbounded heap, host-sized
+// GOMAXPROCS -- while the core was still on its tight
+// 0.40/0.45 bands. The transition cap scales to the
+// 256MiB band, where the core's 0.72 heap leaves real
+// headroom. An explicit LOW_MEM/RESOURCE_TIER decision
+// (either way) is the operator's and is not overridden;
+// garbage LOW_MEM blocks the tier (core口径) but is not an
+// explicit decision, so the automatic cap still applies.
+func tunnelTransitionCap(raw, tier string, limit int64) (memLimit int64, procs int, ok bool) {
+	if limit <= 160<<20 || limit >= 256<<20 {
+		return 0, 0, false
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes", "y", "0", "false", "off", "no", "n":
+		return 0, 0, false
+	case "":
+		switch strings.ToLower(strings.TrimSpace(tier)) {
+		case "strict", "128", "roomy", "full":
+			return 0, 0, false
+		}
+	default:
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+			return 0, 0, false
+		}
+	}
+	if limit < 192<<20 {
+		return 24 << 20, 2, true
+	}
+	return 32 << 20, 2, true
+}
+
 func tuneLowMemRuntime() {
-	debug.SetGCPercent(40)
-	if !lowMemRequested() {
+	// An explicit GOGC wins here too (the core already
+	// respects it; this runtime used to stomp it with 40
+	// in every profile).
+	if strings.TrimSpace(getenvLive("GOGC")) == "" {
+		debug.SetGCPercent(40)
+	}
+	if lowMemRequested() {
+		if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
+			debug.SetMemoryLimit(tunnelMemLimit(cgroupMemoryLimit()))
+		}
+		if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
+			runtime.GOMAXPROCS(1)
+		}
 		return
 	}
-	if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
-		debug.SetMemoryLimit(tunnelMemLimit(cgroupMemoryLimit()))
-	}
-	if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
-		runtime.GOMAXPROCS(1)
+	if memLimit, procs, ok := tunnelTransitionCap(
+		getenvLive("LOW_MEM"), getenvLive("RESOURCE_TIER"),
+		cgroupMemoryLimit()); ok {
+		if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
+			debug.SetMemoryLimit(memLimit)
+		}
+		if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
+			runtime.GOMAXPROCS(procs)
+		}
 	}
 }
 
@@ -255,6 +306,22 @@ var (
 	stopPendingDone     chan struct{}
 	stopPendingGen      int
 	stopRestoreArmedGen int
+	// startSeq counts start() entries; startInFlight is the
+	// seq currently inside start() (waiting out a previous
+	// exit / the cross-copy singleton / claiming), and
+	// stopLatchSeq is the in-flight seq an external cf_stop
+	// has asked to abort. Before the latch, a cf_stop during
+	// start's prev-exit wait saw nothing running, returned
+	// "already", and the start then resurrected the
+	// connector behind the stop (hunt7 team06 P2-2, cf
+	// layer). startFingerprint/startBeganAt identify the
+	// running connector's configuration for adopt-vs-
+	// restart in start().
+	startSeq         int
+	startInFlight    int
+	stopLatchSeq     int
+	startFingerprint string
+	startBeganAt     time.Time
 	// buildInfoOnce guards the build_info gauge registration: see
 	// registerBuildInfoOnce.
 	buildInfoOnce sync.Once
@@ -467,32 +534,97 @@ func start(localURL string) int {
 		return 1
 	}
 
+	// Configuration fingerprint for adopt-vs-restart below.
+	// The token is hashed, never stored raw.
+	fpSum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" + proto + "\x00" + localURL))
+	fingerprint := hex.EncodeToString(fpSum[:])
+
+	mu.Lock()
+	startSeq++
+	mySeq := startSeq
+	startInFlight = mySeq
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		if startInFlight == mySeq {
+			startInFlight = 0
+		}
+		mu.Unlock()
+	}()
+	stopLatched := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return stopLatchSeq >= mySeq
+	}
+
 	// Restart while the previous connector is still exiting:
 	// wait (bounded) for it to leave rather than double-running.
 	// Graceful connector shutdown can take well past the old
 	// 15s bound, and the caller treated the refusal as a hard
 	// start failure with no retry -- one slow exit killed the
 	// tunnel until a manual toggle. Wait in slices up to
-	// startPrevWait; the host side additionally retries.
+	// startPrevWait; the host side additionally retries. The
+	// wait is interruptible by the cf_stop latch: a stop that
+	// lands here aborts this start instead of being lost.
+	//
+	// A start that finds a connector already running (thin
+	// out-of-order work, hunt7 team06 P2-1: the newer
+	// restart's work ran first and its cf_start was refused
+	// because the old connector had not been stopped yet)
+	// adopts it when the configuration is identical and it
+	// is up or still connecting, and restarts it in place
+	// when the configuration changed or it is wedged
+	// (running >=45s, never registered). Refusing (the old
+	// rc=1) left the tunnel down until the 20s retry.
 	deadline := time.Now().Add(startPrevWait)
+	var myGen int
+	var quitCh chan struct{}
+	var myDone chan struct{}
 	for {
-		mu.Lock()
-		if running {
-			mu.Unlock()
+		if stopLatched() {
 			return 1
 		}
+		mu.Lock()
+		if running {
+			same := fingerprint == startFingerprint
+			age := time.Since(startBeganAt)
+			mu.Unlock()
+			if same && (hostReady() != "" || age < 45*time.Second) {
+				if stopLatched() {
+					return 1
+				}
+				return 0 // adopt the running connector
+			}
+			// Changed configuration or wedged: restart in
+			// place. The internal stop must not latch this
+			// very start, hence cfStopBeginMode(false).
+			cfStopBeginMode(false)
+			continue
+		}
 		prevDone := done
-		mu.Unlock()
 		if prevDone == nil {
+			// Claim atomically with the prev-exit check.
+			running = true
+			started = true
+			gen++
+			myGen = gen
+			quit = make(chan struct{})
+			quitCh = quit
+			done = make(chan struct{})
+			myDone = done
+			startFingerprint = fingerprint
+			startBeganAt = time.Now()
+			mu.Unlock()
 			break
 		}
+		mu.Unlock()
 		remain := time.Until(deadline)
 		if remain <= 0 {
 			return 1
 		}
 		slice := remain
-		if slice > 5*time.Second {
-			slice = 5 * time.Second
+		if slice > 100*time.Millisecond {
+			slice = 100 * time.Millisecond
 		}
 		select {
 		case <-prevDone:
@@ -504,20 +636,47 @@ func start(localURL string) int {
 		case <-time.After(slice):
 		}
 	}
-	mu.Lock()
-	if running {
+
+	// Cross-copy singleton (hunt7 team06 P1-1): classic
+	// loads a fresh copy of this module per restart, so the
+	// prev-exit wait above cannot see the previous copy's
+	// connector still exiting -- two connectors ran at
+	// once, the new copy saved the old capture pipe as its
+	// "real" stdout, and the old copy's async restore then
+	// stomped the new redirect. The flock is held from
+	// claim until stdio restore; a new copy's start waits
+	// (bounded, latch-interruptible) for the old copy to
+	// finish leaving. Roll the claim back on abort/timeout
+	// so cf_stop waiters and state stay honest.
+	if !acquireConnectorSingleton(myGen, deadline, stopLatched) {
+		mu.Lock()
+		if gen == myGen {
+			running = false
+			started = false
+			quit = nil
+			if done == myDone {
+				done = nil
+			}
+		}
 		mu.Unlock()
+		close(myDone)
 		return 1
 	}
-	running = true
-	started = true
-	gen++
-	myGen := gen
-	quit = make(chan struct{})
-	quitCh := quit
-	done = make(chan struct{})
-	myDone := done
-	mu.Unlock()
+	if stopLatched() {
+		releaseConnectorSingleton(myGen)
+		mu.Lock()
+		if gen == myGen {
+			running = false
+			started = false
+			quit = nil
+			if done == myDone {
+				done = nil
+			}
+		}
+		mu.Unlock()
+		close(myDone)
+		return 1
+	}
 	errMu.Lock()
 	lastErr = ""
 	errMu.Unlock()
@@ -624,11 +783,18 @@ func start(localURL string) int {
 
 	go func() {
 		defer close(myDone)
-		_ = app.Run(args)
+		runConnectorApp(app, args, quitCh)
 		connectorExited(myGen)
 	}()
 
 	return 0
+}
+
+// runConnectorApp runs the connector client. A var so tests
+// can drive start/stop/adopt/restart without a real edge
+// connection or stdio-capturing client output.
+var runConnectorApp = func(app *cli.App, args []string, quitCh chan struct{}) {
+	_ = app.Run(args)
 }
 
 // connectorExited records a connector generation's exit:
@@ -660,7 +826,104 @@ func connectorExited(myGen int) {
 		// via started, not via a retained hostname.
 		clearHostState()
 		restoreStdioIfGen(myGen)
+		releaseConnectorSingleton(myGen)
 	}
+}
+
+// --- cross-copy connector singleton -----------------------------------
+//
+// Classic loads a fresh copy of this module on every restart
+// (new memfd, new dlopen path), so per-copy globals cannot
+// see the previous copy's connector still exiting: two
+// connectors ran at once and the stdio redirects nested
+// (hunt7 team06 P1-1). The flock below is the process-wide
+// rendezvous copies share: held from start claim until
+// stdio restore, on the deployment directory itself (no
+// new file, an innocuous directory fd). A new copy's start
+// waits bounded for the old copy to finish leaving instead
+// of double-running. The runtime leak per loaded copy
+// itself is the launcher's to fix by caching the handle;
+// this closes the double-connector/stdio-stomp window even
+// when it does not. Any flock failure degrades to the old
+// behaviour rather than refusing the tunnel: survival
+// first, and an exotic filesystem must not kill the node.
+var (
+	singletonMu     sync.Mutex
+	singletonFd     = -1
+	singletonGen    int
+	singletonHeld   bool
+	singletonBroken bool
+	// singletonDir is a var for tests; empty means
+	// APP_BASE_DIR or the working directory.
+	singletonDir string
+)
+
+func connectorSingletonFd() (int, bool) {
+	singletonMu.Lock()
+	defer singletonMu.Unlock()
+	if singletonBroken {
+		return -1, false
+	}
+	if singletonFd >= 0 {
+		return singletonFd, true
+	}
+	dir := singletonDir
+	if dir == "" {
+		dir = getenvAny("APP_BASE_DIR")
+	}
+	if dir == "" {
+		dir = "."
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		singletonBroken = true
+		return -1, false
+	}
+	singletonFd = fd
+	return fd, true
+}
+
+// acquireConnectorSingleton waits (bounded by deadline,
+// interruptible by the stop latch) for the cross-copy lock.
+// Same-copy re-entry flocks the same fd, which succeeds at
+// once and re-tags the generation; the previous
+// generation's async release is gen-checked and cannot
+// drop the new hold.
+func acquireConnectorSingleton(myGen int, deadline time.Time, stopLatched func() bool) bool {
+	fd, ok := connectorSingletonFd()
+	if !ok {
+		return true // degraded: old behaviour, tunnel still starts
+	}
+	for {
+		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			singletonMu.Lock()
+			singletonHeld = true
+			singletonGen = myGen
+			singletonMu.Unlock()
+			return true
+		}
+		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+			return true // degraded, see above
+		}
+		if stopLatched() || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// releaseConnectorSingleton drops the lock only for the
+// generation that holds it, so a slow old exit cannot
+// unlock a newer start (same rule as restoreStdioIfGen).
+func releaseConnectorSingleton(gen int) {
+	singletonMu.Lock()
+	defer singletonMu.Unlock()
+	if !singletonHeld || singletonGen != gen || singletonFd < 0 {
+		return
+	}
+	singletonHeld = false
+	_ = unix.Flock(singletonFd, unix.LOCK_UN)
 }
 
 var (
@@ -727,6 +990,10 @@ func redirectStdioToPipeFull(myGen int) (func(), bool) {
 		if derr != nil {
 			continue
 		}
+		// CLOEXEC on the saved copies: a child exec'd later
+		// (probe, helper) must not inherit the real console
+		// fd or pin the capture pipe open (team06 P3-2).
+		_, _ = unix.FcntlInt(uintptr(dup), unix.F_SETFD, unix.FD_CLOEXEC)
 		if serr := unix.Dup2(writeFd, fd); serr != nil {
 			_ = unix.Close(dup)
 			continue
@@ -887,22 +1154,30 @@ func forwardDriftlineLine(line string) {
 	if consoleCount > consoleForwardPerMinute {
 		return
 	}
-	out := []byte(line + "\n")
-	for len(out) > 0 {
-		n, err := unix.Write(consoleFd, out)
-		if n > 0 {
-			out = out[n:]
-		}
-		if err != nil {
-			if err == unix.EINTR {
-				continue
-			}
-			return
-		}
-		if n == 0 {
-			return
-		}
+	writeConsoleLine(consoleFd, []byte(line+"\n"))
+}
+
+// writeConsoleLine forwards one line without ever blocking
+// (hunt7 team06 P2-3): the old loop wrote blocking under
+// consoleMu, so a full panel console pipe wedged drain,
+// filled the capture pipe, froze the connector, and made
+// cf_stop's restore wait unboundedly on consoleMu.
+// Forwarding is best-effort by design -- a line that cannot
+// go out now is dropped. O_NONBLOCK is not an option: the
+// saved fd shares its file status flags with the host's
+// real stdout, and flipping it would hand the host EAGAIN
+// on its own writes. Poll-then-single-write instead: a
+// line is <=257 bytes, under PIPE_BUF, so a POLLOUT pipe
+// takes it whole without blocking; a partial write drops
+// the rest rather than looping.
+func writeConsoleLine(fd int, out []byte) bool {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+	n, err := unix.Poll(pfd, 0)
+	if err != nil || n == 0 || pfd[0].Revents&unix.POLLOUT == 0 {
+		return false
 	}
+	written, err := unix.Write(fd, out)
+	return err == nil && written == len(out)
 }
 
 // Connector log lines this module reacts to, in the pinned client's
@@ -946,7 +1221,11 @@ func needsProbe(tail, data []byte) bool {
 			bytes.IndexByte(tail[idx:], '\n') < 0 {
 			return true
 		}
-		for k := 4; k < len(m) && k <= len(tail); k++ {
+		// k from 1: a split leaving only 1-3 marker bytes
+		// in the tail used to miss the probe when the rest
+		// of the line arrived in one chunk (hunt7 team06
+		// P3-1). A false probe costs one regex scan.
+		for k := 1; k < len(m) && k <= len(tail); k++ {
 			if bytes.HasSuffix(tail, []byte(m[:k])) {
 				return true
 			}
@@ -1132,6 +1411,7 @@ func drain(pipeR *os.File, myGen int) {
 // restoreStdioLocked puts the host's descriptors back, once.
 // Caller holds stdioMu.
 func restoreStdioLocked() {
+	restoredGen := g_stdioGen
 	if g_restoreStdio != nil {
 		g_restoreStdio()
 		g_restoreStdio = nil
@@ -1141,6 +1421,13 @@ func restoreStdioLocked() {
 		g_pipeR = nil
 	}
 	g_stdioGen = 0
+	// Stdio is back with the host: the next copy may start.
+	// Gen-checked, so restoring a leftover redirect inside
+	// a newer start (which already re-tagged the lock)
+	// cannot drop the new hold.
+	if restoredGen != 0 {
+		releaseConnectorSingleton(restoredGen)
+	}
 }
 
 // restoreStdioIfGen restores only if gen still owns the redirect:
@@ -1216,17 +1503,41 @@ var cfStopWait = 1 * time.Second
 // stop, possibly while an earlier stop is still pending --
 // state() keeps saying "stopping" for that one).
 func cfStopBegin() (doneCh chan struct{}, oldGen int, wasRunning, already bool) {
+	return cfStopBeginMode(true)
+}
+
+// cfStopBeginMode with latch=true is the external cf_stop:
+// it also latches any in-flight start() so the start aborts
+// instead of resurrecting the connector after this stop
+// (hunt7 team06 P2-2 cf layer: stop during start's
+// prev-exit wait returned "already" and was lost).
+// latch=false is start()'s own restart-in-place stop,
+// which must not latch itself.
+func cfStopBeginMode(latch bool) (doneCh chan struct{}, oldGen int, wasRunning, already bool) {
 	mu.Lock()
+	if latch && startInFlight > 0 {
+		stopLatchSeq = startInFlight
+	}
 	q := quit
 	wasRunning = running
 	oldGen = gen
 	if q == nil && !wasRunning && !started {
+		if latch && startInFlight > 0 {
+			// Nothing running yet, but a start is in
+			// flight and now latched: the stop is
+			// accepted (not "already"), and the start
+			// aborts at its next latch check.
+			mu.Unlock()
+			clearHostState()
+			return nil, oldGen, false, false
+		}
 		// Repeat/never-started stop: do not bump gen, or a
 		// still-pending earlier stop would stop reading as
 		// "stopping" (its pending record keys off gen-1).
 		mu.Unlock()
 		clearHostState()
 		restoreStdioIfGen(oldGen)
+		releaseConnectorSingleton(oldGen)
 		return nil, oldGen, false, true
 	}
 	quit = nil
@@ -1247,6 +1558,7 @@ func cfStopBegin() (doneCh chan struct{}, oldGen int, wasRunning, already bool) 
 
 	if q == nil && !wasRunning {
 		restoreStdioIfGen(oldGen)
+		releaseConnectorSingleton(oldGen)
 		return nil, oldGen, false, true
 	}
 	// Order is load-bearing: closeQuit first, then wait for the
@@ -1279,12 +1591,14 @@ func clearStopPending(doneCh chan struct{}, oldGen int) {
 func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int {
 	if doneCh == nil {
 		restoreStdioIfGen(oldGen)
+		releaseConnectorSingleton(oldGen)
 		return 0
 	}
 	select {
 	case <-doneCh:
 		clearStopPending(doneCh, oldGen)
 		restoreStdioIfGen(oldGen)
+		releaseConnectorSingleton(oldGen)
 		return 0
 	case <-time.After(timeout):
 	}
@@ -1303,6 +1617,7 @@ func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int 
 			<-doneCh
 			clearStopPending(doneCh, oldGen)
 			restoreStdioIfGen(oldGen)
+			releaseConnectorSingleton(oldGen)
 		}()
 	}
 	return 2
@@ -1318,6 +1633,7 @@ func cf_stop() C.int {
 		// Self-dead connector: nothing to wait for, cf_stop is
 		// the stdio-restore path.
 		restoreStdioIfGen(oldGen)
+		releaseConnectorSingleton(oldGen)
 		return 0
 	}
 	return C.int(cfStopWaitFor(doneCh, oldGen, cfStopWait))
@@ -1329,8 +1645,14 @@ func cf_stop() C.int {
 // past it) from claiming the current connector is stopping.
 func stopPending() bool {
 	mu.Lock()
+	defer mu.Unlock()
+	return stopPendingLocked()
+}
+
+// stopPendingLocked is stopPending for callers already
+// holding mu (state()'s atomic snapshot).
+func stopPendingLocked() bool {
 	doneCh, pendingGen, curGen := stopPendingDone, stopPendingGen, gen
-	mu.Unlock()
 	if doneCh == nil || pendingGen+1 != curGen {
 		return false
 	}
@@ -1355,11 +1677,17 @@ func hostReady() string {
 	// mu -> hostMu, as in observeConnectorOutput.
 	mu.Lock()
 	defer mu.Unlock()
+	hostMu.Lock()
+	defer hostMu.Unlock()
+	return hostReadyLocked()
+}
+
+// hostReadyLocked is hostReady for callers holding
+// mu -> hostMu (state()'s atomic snapshot).
+func hostReadyLocked() string {
 	if !running {
 		return ""
 	}
-	hostMu.Lock()
-	defer hostMu.Unlock()
 	if hostname == "" || linkDown {
 		return ""
 	}
@@ -1468,18 +1796,25 @@ func cf_state() *C.char {
 
 // state is cf_state without the C string, so it can be tested.
 func state() string {
+	// One atomic snapshot under mu -> hostMu (team06 P3-4):
+	// the old three separate reads could report
+	// "connecting" for a connector that had just died,
+	// between the running read and the hostname read. A
+	// latched in-flight start also reads "stopping": a
+	// stop has been accepted and the start is aborting.
 	mu.Lock()
+	hostMu.Lock()
 	runningNow := running
 	wasStarted := started
+	h := hostReadyLocked()
+	known := hostname != ""
+	pending := stopPendingLocked() ||
+		(!runningNow && startInFlight > 0 && stopLatchSeq >= startInFlight)
+	hostMu.Unlock()
 	mu.Unlock()
 
-	h := hostReady()
-	hostMu.Lock()
-	known := hostname != ""
-	hostMu.Unlock()
-
 	switch {
-	case !runningNow && stopPending():
+	case !runningNow && pending:
 		// cf_stop begun, connector still exiting: not idle,
 		// not stopped-clean. Callers polling for a restart
 		// window must not read this as "gone".

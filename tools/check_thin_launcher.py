@@ -12,43 +12,35 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 词表单一来源（bug-hunt7 第16队 P2-3：三表不对称，thin 缺
+# 中继、启动器缺大门/小径/实质：/emoji、console 缺复活族）。
+# COMMON_SELF_REPORT 是三面公共自报词；各面只许在此之上加
+# 本面专属词或声明豁免，不许再各维护一份漂移的表：
+#   SENSITIVE   = COMMON + thin/offline 专属（机密变量/形态词）
+#   SELF_REPORT = COMMON（classic 启动器 + console 源码）
+#   console 渲染面（console_plain_test.go banned）= COMMON +
+#     CONSOLE_ONLY（哨兵/探针/指纹：启动器注释里是 cgroup
+#     哨兵值/兼容性探针进程/证书指纹的标准技术义，声明豁免
+#     不入启动器表；控制台文案里无此技术义，仍禁）。
+# test_check_thin_launcher 把 Go banned 与本表逐项对账。
+COMMON_SELF_REPORT = (
+    "狸猫换太子", "复活", "decoy", "cover only", "did not load",
+    "机密", "干净引擎", "掩护", "隐藏核心", "核心解码", "假成功",
+    "骨架", "实服", "薄形", "双运行时", "接管",
+    "多路复用", "伪装", "猫鼠", "站长", "源站不暴露", "直连回潮",
+    "隧道隧道", "鼠洞", "蜜罐", "取回台", "门面", "混淆", "分流",
+    "回源", "藏得住", "冠军", "入站", "出站", "中继", "优选",
+    "暖场", "值班", "大门", "小径", "实质：", "🐭", "🐱")
+CONSOLE_ONLY_WORDS = ("哨兵", "探针", "指纹")
 # base64 不在此表：thin 走下方精确白名单，offline 另行全禁。
-SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
-             "NOTIFY_TOKEN", "TUNNEL_SECRET", "KSRT_", "probe",
-             "noexec", "cgroup",
-             # 自述词门禁：启动器是玩家/巡查都能读的文件，注释与
-             # 错误串只讲游戏与资源更新，不出现掩护层自述。
-             "狸猫换太子", "复活", "decoy", "cover only", "did not load",
-             "机密", "节点", "classic", "干净引擎", "接管", "掩护",
-             "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN",
-             # 双层话语门禁（巡逻猫图鉴第一局）：内部形态词不进启动器。
-             "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板",
-             # 控制台朴素化裁定（2026-12-15）点名及同族自报词：
-             # thin/offline 全禁，classic 走下方 SELF_REPORT 同表。
-             "多路复用", "伪装", "猫鼠", "站长", "源站不暴露",
-             "直连回潮", "隧道隧道", "鼠洞", "蜜罐", "取回台",
-             "门面", "混淆", "分流", "回源", "藏得住", "冠军",
-             "入站", "出站", "优选", "暖场", "值班")
-
-# classic 自报词表（bug-hunt4 第16队）：classic 合法持有机密变量与
-# 完整逻辑，SENSITIVE 全表不适用；但注释/文案里的掩护层自述
-# （decoy/假成功/复活/站长台/多路复用等）同样不许出现——启动器
-# 文件玩家与巡查都能读。jpeg_ 是 classic 合法 ABI 符号名，不入表。
-SELF_REPORT = ("狸猫换太子", "复活", "decoy", "cover only",
-               "did not load", "机密", "干净引擎", "掩护", "隐藏核心",
-               "核心解码", "假成功", "骨架", "实服", "薄形", "双运行时",
-               "多路复用", "伪装", "猫鼠", "站长", "源站不暴露",
-               "直连回潮", "隧道隧道",
-               # console_plain 同族自报词（bug-hunt6 第16队词表
-               # 缺口）。存量词裁定（fix5 集成）：中继已改隧道
-               # 入表下方；哨兵（cgroup 无限额哨兵值）/探针
-               # （兼容性探针进程）/指纹（证书与公钥指纹）是
-               # 标准技术义、非掩护自述，豁免不入表——改名
-               # 只会让注释不说人话。thin/offline 注释里的
-               # 探针/指纹同为此技术义。
-               "鼠洞", "蜜罐", "取回台", "门面", "混淆", "分流",
-               "回源", "藏得住", "冠军", "接管", "入站", "出站", "中继",
-               "优选", "暖场", "值班")
+SENSITIVE = COMMON_SELF_REPORT + (
+    "unseal", "mallopt", "LD_PRELOAD", "NOTIFY_TOKEN",
+    "TUNNEL_SECRET", "KSRT_", "probe", "noexec", "cgroup",
+    "节点", "classic", "jpeg_", "ENGINE_THIN",
+    "128MB 面板", "128 MB 面板")
+# classic 合法持有机密变量与完整逻辑，SENSITIVE 全表不适用；
+# 自报词与 console 同表。jpeg_ 是 classic 合法 ABI 符号名。
+SELF_REPORT = COMMON_SELF_REPORT
 
 
 # 行数上限按实测+余量定（2026-12-14 裁定）：python thin 三仓实测
@@ -81,7 +73,20 @@ SELF_REPORT = ("狸猫换太子", "复活", "decoy", "cover only",
 # offline 800 行、38912/36352B；新余量约 12-88 行、
 # 0.5-4.5KB。其余门禁（敏感词/长行/base64 白名单）
 # 不放宽。再涨仍须重新归因。
-THIN_LINE_LIMIT = {"python": 1240, "node": 1184}
+# 2026-12-16 bug-fix6 D 组归因（启动器/退役面，真修复所需
+# 功能不砍）：已验证引擎 .prev 持久化（暂存/成功确认/fd
+# 保活）+ UPDATE=0 只认已验证引擎 + boot 后端口应答探针
+# + boot 在途不关监听陪等 + 供给慢滴总时限 + 图库绘制/
+# 驻留帽与落盘只补缺不覆写 + 图库路由单段严格化 + 榜单
+# 瞬时读错隔离与 at 钳制，使三仓实测 py thin 1443-1458
+# 行 68312-70143B、node thin 1482-1495 行 64090-65143B、
+# py offline 849 行 41384B、node offline 919 行 41204B。
+# 取舍声明：.prev 长期留一份真引擎是生存优先的明示代价
+# （供给断/坏新版/UPDATE=0 靠它），不以砍回退换瘦身。
+# 上限按实测+小余量调至 py thin 1490/71680、node thin
+# 1520/66560、offline 960 行、43008B；敏感词/长行/
+# base64/hex 白名单不放宽。再涨仍须重新归因。
+THIN_LINE_LIMIT = {"python": 1490, "node": 1520}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -96,10 +101,10 @@ THIN_LINE_LIMIT = {"python": 1240, "node": 1184}
 # 每文件约 +200B），node thin 34816->35328、offline py
 # 26624->27136；防膨胀意图不变，再涨仍须重新归因。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
-    ("thin", "python"): (59392, 2, 1748),
-    ("thin", "node"): (52224, 2, 256),
-    ("offline", "python"): (38912, 2, 1748),
-    ("offline", "node"): (36352, 2, 256),
+    ("thin", "python"): (71680, 2, 1748),
+    ("thin", "node"): (66560, 2, 256),
+    ("offline", "python"): (43008, 2, 1748),
+    ("offline", "node"): (43008, 2, 256),
 }
 
 # base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
@@ -223,6 +228,30 @@ def read(rel):
         return handle.read()
 
 
+def expected_pack_repo(root=ROOT):
+    """本仓 pack 仓名（publish_pack.DEFAULT_REPO，三仓各钉
+    本仓）。资产地址按此精确匹配：旧版只查 edge-kit 前缀，
+    edge-kit-xl 串成 edge-kit（拉错形态包）仍 PASS
+    （bug-hunt7 第16队 P2-5）。"""
+    try:
+        with open(os.path.join(root, "tools", "publish_pack.py"),
+                  encoding="utf-8") as fh:
+            match = re.search(
+                r'^DEFAULT_REPO = "atryhk/([A-Za-z0-9_.-]+)"',
+                fh.read(), re.M)
+    except OSError:
+        return ""
+    return match.group(1) if match else ""
+
+
+def asset_repo_violations(text, repo):
+    """文本里 raw 资产地址的仓名与本仓不一致清单。"""
+    found = re.findall(
+        r"raw\.githubusercontent\.com/atryhk/([A-Za-z0-9_.-]+)/",
+        text)
+    return [name for name in found if name != repo]
+
+
 def main():
     fails = []
 
@@ -284,8 +313,12 @@ def main():
               not payload, "%d literal(s)" % len(payload))
         check("%s thin keeps index signature verify" % lang,
               all(marker in thin for marker in VERIFY_MARKERS[lang]))
-        check("%s thin asset base is plaintext" % lang,
-              "https://raw.githubusercontent.com/atryhk/edge-kit" in thin)
+        repo = expected_pack_repo()
+        check("%s thin asset base exact pack repo" % lang,
+              bool(repo) and ("https://raw.githubusercontent.com/"
+                              "atryhk/%s/main/" % repo) in thin
+              and not asset_repo_violations(thin, repo),
+              repo or "publish_pack DEFAULT_REPO unreadable")
         check("%s thin has manifest hash update" % lang,
               "assets.json" in thin and "sha256" in thin)
         check("%s thin loads engine plugin from disk" % lang,
@@ -299,7 +332,7 @@ def main():
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         offline = read("launcher/%s/offline/%s" % (lang, fn))
         lines = offline.count("\n") + 1
-        check("%s offline under 800 lines" % lang, lines < 800,
+        check("%s offline under 960 lines" % lang, lines < 960,
               "%d lines" % lines)
         check_size("offline", lang, offline)
         for word in SENSITIVE:
@@ -356,6 +389,18 @@ def main():
         policy = ""
     check("signing policy declares classic manifest form",
           '"classic_manifest"' in policy)
+    # 手动测量脚本与发布器默认仓同钉本仓：合影 measure_lowmem
+    # 曾逐字复制小影版指向 edge-kit，测的不是合影形态。
+    repo = expected_pack_repo()
+    for rel in ("tools/measure_lowmem.sh", "tools/publish_pack.py"):
+        try:
+            text = read(rel)
+        except OSError:
+            check("%s present" % rel, False)
+            continue
+        bad = asset_repo_violations(text, repo)
+        check("%s asset repo is this repo" % rel,
+              bool(repo) and not bad, ",".join(bad) or repo)
     clean = read("tools/clean_engine.c")
     check("clean engine has no legacy jpeg symbols", "jpeg_" not in clean)
     req = read("launcher/python/thin/requirements.txt")

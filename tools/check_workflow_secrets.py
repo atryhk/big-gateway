@@ -36,6 +36,17 @@
   * runs-on 只许 ubuntu-*（或 matrix.os 且矩阵 os 全 ubuntu-*），
     自托管 runner 拒；environment/container/services 拒
     （环境秘密/外部镜像不在白名单）。
+  * 发布拓扑（bug-hunt7 第14队）：publish 类 job 只许出现在
+    main.yml/launcher.yml（新 workflow 里叫 release 也拿不到
+    秘密/写权限）；发布 job 的 needs 闭包必须覆盖全部其他
+    job、闭包内必须真跑秘密门/覆盖门/凭据扫描/入仓门与跨
+    workflow 检查（launcher 独有门红了 main 照发即堵死）；
+    发布前必须跑 release_freshness 且发布步带 fresh 条件、
+    pack 步前必须 fresh2 复查（TOCTOU）；push 只认 main
+    单分支（main/master 双分支同抢 latest 已删 master）；
+    main/launcher 发布互斥组按 workflow 分开（共用一组时
+    pending 排队会被对方取消、静默丢发布）；新鲜度路径表
+    文本解析必须与 YAML paths 逐项对账（解析漂移即红）。
   * 通知凭据成对：step 有效 env（workflow<-job<-step 合并）里
     令牌/频道只填一半即拒——半配按运行时语义停用通知且不与
     内置默认混搭，selftest 只给令牌会让 tg_ready=false 假红；
@@ -82,12 +93,21 @@ ALLOWED_SECRETS = {
     "GITHUB_TOKEN": {"release", "publish"},
 }
 PUBLISH_JOBS = {"release", "publish"}
+# publish 类 job 与文件绑定（bug-hunt7 P1-2）：白名单只认 job
+# 名时，任意新 workflow 写个 release job 就合法拿秘密+写权限，
+# 且与门禁并行触发、红了也拦不住。发布面钉死两份文件。
+PUBLISH_JOBS_BY_FILE = {
+    "main.yml": {"release", "publish"},
+    "launcher.yml": {"release"},
+}
 # release/publish 的 if 白名单（归一后精确匹配，见 _norm_cond）。
 ALLOWED_RELEASE_IFS = {
     "github.event_name == 'push'",
+    # 只认 main 单分支：master 已从触发面删除（双分支同抢
+    # latest/pack、互斥组与新鲜度按分支隔离可降级覆盖，
+    # bug-hunt7 第14队 P2-2；三仓实际只有 main）。
     "github.event_name == 'push' && "
-    "(github.ref == 'refs/heads/main' || "
-    "github.ref == 'refs/heads/master')",
+    "github.ref == 'refs/heads/main'",
 }
 # 引用形态：点语法与索引语法同判；裸上下文/动态索引单独抓。
 # GitHub 表达式上下文名与属性名大小写不敏感、点号两侧可有
@@ -156,6 +176,44 @@ def _value_strings(node):
             yield from _value_strings(item)
 
 
+def _exprs(text):
+    """${{ }} 表达式清单，字符串字面量感知切分（hunt7 P1-1）。
+
+    旧版非贪婪正则在 format('{0} }}', secrets.edge_token) 的
+    字符串内 }} 处截断，其后小写 secret 名/裸上下文/vars 全
+    落在两道扫的缝里。GitHub 表达式字符串是单引号、'' 转义
+    一个单引号；切分时跳过字符串内的 }}。未闭合表达式把
+    余文全当表达式扫（fail-closed，宁误拦不放行）。
+    """
+    exprs = []
+    i = 0
+    while True:
+        start = text.find("${{", i)
+        if start < 0:
+            return exprs
+        j = start + 3
+        in_string = False
+        while j < len(text):
+            char = text[j]
+            if in_string:
+                if char == "'":
+                    if text[j + 1:j + 2] == "'":
+                        j += 2
+                        continue
+                    in_string = False
+                j += 1
+                continue
+            if char == "'":
+                in_string = True
+                j += 1
+                continue
+            if text.startswith("}}", j):
+                break
+            j += 1
+        exprs.append(text[start + 3:j])
+        i = j + 2 if j < len(text) else len(text)
+
+
 def _refs(text):
     """一段文本里的 (secret 名列表, input 名列表, 裸上下文列表)。
 
@@ -165,7 +223,7 @@ def _refs(text):
     # 表达式内大小写全查（GitHub secret 名大小写不敏感）；
     # 表达式外只查大写形，避免误伤 run 脚本里 Python 的
     # secrets.token_hex 这类同名模块调用。
-    exprs = re.findall(r"\$\{\{(.*?)\}\}", text, re.S)
+    exprs = _exprs(text)
     secrets, inputs = [], []
 
     def add_secret(name):
@@ -284,6 +342,10 @@ def _check_refs(name, where, node, job_name):
             if job_name is None:
                 fails.append("%s: %s 在 job 之外引用 secret %s，禁止"
                              % (name, where, secret))
+            elif name not in PUBLISH_JOBS_BY_FILE:
+                fails.append("%s: 非发布 workflow 引用 secret %s，"
+                             "禁止（发布面只许 main.yml/launcher.yml）"
+                             % (name, secret))
             elif allowed is None:
                 fails.append("%s: job %s 引用未白名单 secret %s"
                              % (name, job_name, secret))
@@ -413,13 +475,20 @@ def check_doc(name, doc):
                     fails.append("%s: job %s permissions %s: %r 不在白名单"
                                  % (name, job_name, scope, level))
                 elif level == "write" and not (
-                        scope == "contents" and job_name in PUBLISH_JOBS):
+                        scope == "contents" and job_name in
+                        PUBLISH_JOBS_BY_FILE.get(name, set())):
                     fails.append("%s: job %s 的 %s: write 不在白名单"
                                  % (name, job_name, scope))
         elif perm is not None:
             fails.append("%s: job %s permissions 形态 %r 不在白名单"
                          % (name, job_name, perm))
         if job_name in PUBLISH_JOBS:
+            if job_name not in PUBLISH_JOBS_BY_FILE.get(name, set()):
+                fails.append(
+                    "%s: %s job 不许出现在此文件（发布面钉死 "
+                    "main.yml 的 release/publish 与 launcher.yml "
+                    "的 release，新 workflow 拿秘密/写权限即拒）"
+                    % (name, job_name))
             if _norm_cond(job.get("if")) not in ALLOWED_RELEASE_IFS:
                 fails.append(
                     "%s: %s job 的 if 不是白名单发布条件（实际 %r）："
@@ -476,6 +545,200 @@ def check_doc(name, doc):
     return fails
 
 
+# 发布 needs 闭包内必须真跑的门（跨 workflow 红灯拦发布，
+# hunt7 第14队 P2-4/P2-6）：launcher 独有的启动器门在 main
+# gate 里同跑一份，launcher workflow 红而 main 照发不可能；
+# 反之 launcher 闭包同表。shadow_ledger 不是 check_* 命名，
+# 单独按调用行查。
+REQUIRED_GATE_CALLS = {
+    "check_workflow_secrets.py", "ci_check_coverage.py",
+    "check_source_credentials.py", "check_tracked_files.py",
+    "check_thin_launcher.py", "check_dependency_pins.py",
+    "check_probe_face.py", "check_disk_names.py",
+    "check_key_fetch.py", "check_tunnel_default.py",
+    "check_tunnel_node.js", "check_node_stdio.js",
+    "check_node_probe.js", "check_no_backdate.py",
+    "check_comments_zh.py",
+}
+PUBLISH_MARKERS = ("gh release upload", "gh release create",
+                   "gh release edit", "publish_pack.py",
+                   "publish_heying.js")
+PACK_MARKERS = ("publish_pack.py", "publish_heying.js")
+
+
+def _sibling(module):
+    try:
+        return __import__("tools." + module, fromlist=[module])
+    except ImportError:
+        return __import__(module)
+
+
+def _needs_closure(jobs, start):
+    seen, stack = set(), [start]
+    while stack:
+        current = stack.pop()
+        job = jobs.get(current) or {}
+        needs = job.get("needs") or []
+        if isinstance(needs, str):
+            needs = [needs]
+        for need in needs:
+            if need not in seen:
+                seen.add(need)
+                stack.append(need)
+    return seen
+
+
+def check_topology(docs, root=ROOT, patterns_by_file=None):
+    """发布拓扑钉（空=过）：needs 闭包/门禁链/新鲜度步/分支/
+    互斥组/路径表对账。删 needs、删新鲜度步、挪走秘密门、
+    加回 master、共用互斥组，任一回归即红。"""
+    fails = []
+    coverage = _sibling("ci_check_coverage")
+    freshness = _sibling("release_freshness")
+    for name in REQUIRED_WORKFLOWS:
+        doc = docs.get(name) or {}
+        jobs = doc.get("jobs") or {}
+        trig = _triggers(doc)
+        push = trig.get("push") or {}
+        branches = push.get("branches") if isinstance(push, dict) \
+            else None
+        if branches != ["main"]:
+            fails.append("%s: push branches 必须是 [main] 单分支，"
+                         "实际 %r（双分支同抢 latest）"
+                         % (name, branches))
+        # 新鲜度文本解析与 YAML paths 对账（部分丢失即红）。
+        yaml_paths = push.get("paths") or [] \
+            if isinstance(push, dict) else []
+        if patterns_by_file is not None:
+            parsed = patterns_by_file.get(name) or []
+        else:
+            try:
+                parsed = freshness.load_patterns(name, root=root)
+            except OSError:
+                parsed = []
+        if list(parsed) != list(yaml_paths):
+            fails.append("%s: release_freshness 路径表解析与 YAML "
+                         "push.paths 不一致（解析漂移会让旧 run "
+                         "误判 fresh）" % name)
+        publish = [j for j in jobs
+                   if j in PUBLISH_JOBS_BY_FILE[name]]
+        if len(publish) != 1:
+            fails.append("%s: 发布 job 必须恰一个，实际 %r"
+                         % (name, publish))
+            continue
+        pub = publish[0]
+        closure = _needs_closure(jobs, pub)
+        others = set(jobs) - {pub}
+        if closure != others:
+            fails.append("%s: %s needs 闭包 %s 必须覆盖全部其他 "
+                         "job %s（未覆盖 job 红了照发）"
+                         % (name, pub, sorted(closure),
+                            sorted(others)))
+        called = set()
+        shadow = False
+        for job_name in closure:
+            for step in (jobs.get(job_name) or {}).get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                if coverage._step_disabled(step):
+                    continue
+                run = step.get("run") or ""
+                called.update(coverage.called_in_run(run))
+                for line in coverage._strip_shell_noise(run).splitlines():
+                    for _op, segment in coverage._segments(line):
+                        if segment.strip().startswith(
+                                "python3 tools/shadow_ledger.py"):
+                            shadow = True
+        # ci_check_coverage 本身不在 check_* 命名内，单独认行。
+        for job_name in closure:
+            for step in (jobs.get(job_name) or {}).get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                for line in coverage._strip_shell_noise(
+                        step.get("run") or "").splitlines():
+                    segments = coverage._segments(line)
+                    for idx, (operator, segment) in enumerate(segments):
+                        if operator == "||":
+                            continue
+                        if re.match(r"python3\s+(?:\./)?tools/"
+                                    r"ci_check_coverage\.py\b",
+                                    segment.strip()) and not (
+                                idx + 1 < len(segments)
+                                and segments[idx + 1][0] == "||"):
+                            called.add("ci_check_coverage.py")
+        missing = REQUIRED_GATE_CALLS - called
+        if missing:
+            fails.append("%s: 发布闭包内未真跑门禁 %s（跨 "
+                         "workflow 红灯拦不住发布）"
+                         % (name, sorted(missing)))
+        if not shadow:
+            fails.append("%s: 发布闭包内未真跑 shadow_ledger.py"
+                         % name)
+        job = jobs[pub]
+        group = ((job.get("concurrency") or {}).get("group")
+                 if isinstance(job.get("concurrency"), dict)
+                 else None)
+        want_group = "latest-release-" + name[:-4]
+        if group != want_group:
+            fails.append("%s: %s 互斥组必须是 %s，实际 %r"
+                         "（共用组 pending 会被对方取消丢发布；"
+                         "带 ref 则双分支并行同抢）"
+                         % (name, pub, want_group, group))
+        if (job.get("concurrency") or {}).get(
+                "cancel-in-progress") is not False:
+            fails.append("%s: %s concurrency 必须 "
+                         "cancel-in-progress: false" % (name, pub))
+        steps = [s for s in job.get("steps") or []
+                 if isinstance(s, dict)]
+        fresh_at = {}
+        for idx, step in enumerate(steps):
+            if step.get("id") in ("fresh", "fresh2", "fresh3"):
+                run = (step.get("run") or "").strip()
+                if run != "python3 tools/release_freshness.py " + name:
+                    fails.append("%s: %s 步 run 必须是新鲜度门，"
+                                 "实际 %r" % (name, step.get("id"),
+                                              run))
+                fresh_at[step["id"]] = idx
+        if "fresh" not in fresh_at or "fresh2" not in fresh_at:
+            fails.append("%s: %s 必须有 fresh+fresh2 两道新鲜度"
+                         "步（发布前复查 TOCTOU），实际 %r"
+                         % (name, pub, sorted(fresh_at)))
+        publish_steps = []
+        for idx, step in enumerate(steps):
+            run = step.get("run") or ""
+            if not any(marker in run for marker in PUBLISH_MARKERS):
+                continue
+            publish_steps.append(idx)
+            cond = str(step.get("if") or "")
+            if "steps.fresh.outputs.fresh == 'true'" not in cond:
+                fails.append("%s: 发布步 %r 缺 fresh 条件"
+                             % (name, step.get("name")))
+            if "fresh" in fresh_at and idx < fresh_at["fresh"]:
+                fails.append("%s: 发布步 %r 在新鲜度步之前"
+                             % (name, step.get("name")))
+            # 首个发布步前必须有 fresh2 复查（下载/封包窗口）。
+            if len(publish_steps) == 1 and "fresh2" in fresh_at \
+                    and fresh_at["fresh2"] > idx:
+                fails.append("%s: 首个发布步 %r 在 fresh2 复查"
+                             "之前" % (name, step.get("name")))
+            if any(marker in run for marker in PACK_MARKERS):
+                # pack 步必须被一道位于其前、且在上一个发布步
+                # 之后的复查（fresh2/fresh3）把关：latest 上传
+                # 窗口内新提交落地时 pack 不许跟发旧内容。
+                prev_publish = publish_steps[-2] \
+                    if len(publish_steps) > 1 else -1
+                rechecks = [fid for fid in ("fresh2", "fresh3")
+                            if fid in fresh_at
+                            and prev_publish < fresh_at[fid] < idx
+                            and ("steps.%s.outputs.fresh == 'true'"
+                                 % fid) in cond]
+                if not rechecks:
+                    fails.append("%s: pack 发布步 %r 缺其前复查"
+                                 "（fresh2/fresh3）条件（TOCTOU）"
+                                 % (name, step.get("name")))
+    return fails
+
+
 def workflow_files(root=ROOT):
     """枚举 .github/workflows 下全部 .yml/.yaml（排序）。"""
     directory = os.path.join(root, ".github", "workflows")
@@ -506,6 +769,7 @@ def main():
             fails.append("%s: 必需 workflow 缺失" % required)
     for name, doc in docs.items():
         fails += check_doc(name, doc)
+    fails += check_topology(docs)
     # main.yml 必须有发布 job 且认 push（check_doc 已查条件，这里查存在）。
     main_jobs = (docs.get("main.yml") or {}).get("jobs") or {}
     if not (PUBLISH_JOBS & set(main_jobs)):
@@ -523,7 +787,8 @@ def main():
         return 1
     print("PASS: 全部 workflow 触发器/dispatch 输入/secrets（含索引/"
           "裸上下文/github.token)/权限/action 白名单、release if "
-          "精确白名单、checkout 不留凭据、通知凭据成对+loopback")
+          "精确白名单、checkout 不留凭据、通知凭据成对+loopback、"
+          "发布拓扑/新鲜度复查/单分支/互斥组")
     return 0
 
 

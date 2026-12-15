@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,10 +65,19 @@ var (
 // the same bytes by construction. Failure (read-only disk) is
 // logged in the console ring only; serving continues from the
 // constants and nothing claims the disk copy exists.
+// materializeMu serialises materialization: boot now runs it
+// off the listen path (see the call site), and an in-process
+// restart can overlap the previous run -- two writers racing
+// the same files through one fixed .tmp name could rename a
+// half-written picture over a good one.
+var materializeMu sync.Mutex
+
 func materializeArenaAssets(baseDir string) {
 	if baseDir == "" {
 		return
 	}
+	materializeMu.Lock()
+	defer materializeMu.Unlock()
 	dir := filepath.Join(baseDir, "assets")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
@@ -80,15 +90,38 @@ func materializeArenaAssets(baseDir string) {
 	write := func(name string, body []byte) {
 		path := filepath.Join(dir, name)
 		_ = os.MkdirAll(filepath.Dir(path), 0o755)
-		if cur, err := os.ReadFile(path); err == nil &&
-			bytes.Equal(cur, body) {
+		// Bounded compare: stat size first, then read at most
+		// the served length. The old whole-file ReadFile read
+		// a pre-placed oversized asset into memory whole.
+		if st, err := os.Stat(path); err == nil &&
+			st.Mode().IsRegular() && st.Size() == int64(len(body)) {
+			if f, err := os.Open(path); err == nil {
+				cur, rerr := io.ReadAll(
+					io.LimitReader(f, int64(len(body))+1))
+				_ = f.Close()
+				if rerr == nil && bytes.Equal(cur, body) {
+					return
+				}
+			}
+		}
+		// Unique temp name, created O_EXCL by CreateTemp: a
+		// fixed path+".tmp" followed a pre-planted symlink
+		// and truncated its target.
+		tmp, err := os.CreateTemp(filepath.Dir(path),
+			"."+filepath.Base(path)+".tmp-*")
+		if err != nil {
 			return
 		}
-		tmp := path + ".tmp"
-		if os.WriteFile(tmp, body, 0o644) == nil {
-			if os.Rename(tmp, path) != nil {
-				_ = os.Remove(tmp)
-			}
+		tmpName := tmp.Name()
+		_, werr := tmp.Write(body)
+		if werr == nil {
+			werr = tmp.Chmod(0o644)
+		}
+		if cerr := tmp.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil || os.Rename(tmpName, path) != nil {
+			_ = os.Remove(tmpName)
 		}
 	}
 	for name, body := range files {
@@ -102,11 +135,16 @@ func materializeArenaAssets(baseDir string) {
 	// are capped by memory tier: one on low-memory (each
 	// in-flight picture holds a full RGBA canvas, and four at
 	// once on a 128 MB box spiked RSS at the worst moment --
-	// startup), two otherwise. Still synchronous: the disk
-	// listing must agree with the served library from the first
-	// request, not eventually. Low-memory tiers evict each
-	// picture after writing instead of keeping the whole
-	// library resident for a page nobody may open.
+	// startup), two otherwise. The boot call site runs this
+	// off the listen path: a cold or stale disk used to draw
+	// all twelve synchronously before the port opened (seconds
+	// on a throttled panel CPU, worst on the low-memory tier
+	// that then evicted them and redrew on first view). The
+	// served bytes never depended on the disk copy; the
+	// listing converges moments after listen instead of
+	// gating it. Low-memory tiers evict each picture after
+	// writing instead of keeping the whole library resident
+	// for a page nobody may open.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, galleryMaterializeWorkers())
 	for i := range galleryItems {

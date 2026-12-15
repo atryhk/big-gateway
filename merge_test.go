@@ -235,12 +235,32 @@ func TestAdmitIPGCSweepsStaleEntries(t *testing.T) {
 	if !s.admitIP("192.0.2.1") {
 		t.Fatal("admit refused")
 	}
-	// Backdate the entry past the idle TTL and force the sweep.
+	// A live entry (count > 0) is never swept, however idle it
+	// looks: deleting it reset the per-IP ceiling every TTL
+	// (hunt7 team11). Backdate + force sweep: it must survive.
 	s.connLiveMu.Lock()
 	s.connLive["192.0.2.1"].last = time.Now().Add(-connLiveIdle - time.Minute)
 	s.connLiveGC = time.Now().Add(-2 * time.Minute)
 	s.connLiveMu.Unlock()
 	if !s.admitIP("192.0.2.2") {
+		t.Fatal("admit refused")
+	}
+	s.connLiveMu.Lock()
+	_, liveKept := s.connLive["192.0.2.1"]
+	s.connLiveMu.Unlock()
+	if !liveKept {
+		t.Fatalf("live entry was swept")
+	}
+	// Once released (count 0) and idle past the TTL, the sweep
+	// drops it.
+	s.connLiveMu.Lock()
+	if e, ok := s.connLive["192.0.2.1"]; ok {
+		e.count = 0 // released; entry retained for the sweep
+		e.last = time.Now().Add(-connLiveIdle - time.Minute)
+	}
+	s.connLiveGC = time.Now().Add(-2 * time.Minute)
+	s.connLiveMu.Unlock()
+	if !s.admitIP("192.0.2.3") {
 		t.Fatal("admit refused")
 	}
 	s.connLiveMu.Lock()

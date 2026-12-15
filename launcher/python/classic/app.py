@@ -170,6 +170,40 @@ PORT = 0
 HOST_IP = ""
 
 
+_KNOB_PATTERNS = {
+    # 文件头四旋钮的合法形状：核心按 libc environ 读它们
+    # （dlopen 后写进 environ 的值，Go 运行时副本看不见，
+    # 核心侧已改读 libc 兜底）。启动器侧配合：非法值不写
+    # 进 environ 并明说，免得静默无效或把运行时解析带偏；
+    # 面板环境变量优先且不经此校验，原样尊重。
+    "GOMEMLIMIT": r"(?:off|\d+(?:B|KiB|MiB|GiB|TiB)?)",
+    "GOGC": r"(?:off|-?\d+)",
+    "GOMAXPROCS": r"[1-9]\d*",
+    "CONN_LIMIT": r"[1-9]\d*",
+}
+# 文件头默认值不得压过面板里的旧拼写（别名）：默认值写进
+# environ 后核心按新名优先读，面板只填了旧拼写（如
+# SUB_PATH/TG_BOT_TOKEN/HY2_INSECURE）时会被头里的默认
+# 值影子遮住、改了没反应。别名已在环境里就跳过该默认值。
+_ALIAS_OF = {
+    "TUNNEL_SECRET": ("ARGO_AUTH", "TUNNEL_TOKEN"),
+    "PUBLIC_HOST": ("ARGO_DOMAIN",),
+    "CDN_PROTOCOL": ("ARGO_PROTOCOL",),
+    "OFFLINE_MODE": ("DISABLE_ARGO",),
+    "UPSTREAM_PROXY": ("TUNNEL_PROXY",),
+    "EDGE_HOST": ("CFIP",), "EDGE_PORT": ("CFPORT",),
+    "ACCESS_TOKEN": ("SUB_TOKEN",), "API_PATH": ("SUB_PATH",),
+    "API_PATH_SEED": ("SUB_PATH_RANDOM",),
+    "EXPORT_FILE": ("SUB_FILE",), "EXPORT_TTL": ("SUB_FILE_TTL",),
+    "NODE_PREFIX": ("NODE_TAG",),
+    "NOTIFY_TOKEN": ("TG_BOT_TOKEN",), "NOTIFY_CHAT": ("TG_CHAT_ID",),
+    "NOTIFY_ON": ("TG_NOTIFY",), "NOTIFY_API": ("TG_API_BASE",),
+    "TLS_SNI": ("REALITY_SNI",), "TLS_PORT": ("REALITY_PORT",),
+    "UDP_SNI": ("HY2_SNI",), "UDP_PORT": ("HY2_PORT",),
+    "UDP_MASK": ("HY2_OBFS",), "UDP_MASK_KEY": ("HY2_OBFS_PWD",),
+    "UDP_LAX": ("HY2_INSECURE",), "UDP_BRUTAL": ("HY2_BRUTAL",),
+    "UDP_UP_MBPS": ("HY2_UP_MBPS",), "UDP_DOWN_MBPS": ("HY2_DOWN_MBPS",),
+}
 def apply_defaults():
     """把上面那些常量写进环境变量。
 
@@ -177,8 +211,16 @@ def apply_defaults():
     在加载底层库之前写进环境，两边读到的才是同一个东西。
     """
     for name, value in _SETTINGS_DEFAULTS:
-        if value and not os.environ.get(name):
-            os.environ[name] = value
+        if value and not os.environ.get(name) and not any(
+                os.environ.get(a) for a in _ALIAS_OF.get(name, ())):
+            pattern = _KNOB_PATTERNS.get(name)
+            if pattern and not re.fullmatch(pattern, value.strip()):
+                print("Driftline config: %s=%r in the file header is "
+                      "not a valid value; ignoring it (set it in the "
+                      "panel environment instead)" % (name, value),
+                      flush=True)
+                continue
+            os.environ[name] = value.strip() if pattern else value
 
 # 容器密钥和库的地址都不写在这里。它们来自环境变量或密封的配置文件（.c7），
 # 那才是部署自己的值该待的地方。
@@ -537,8 +579,9 @@ def apply_low_mem():
         return False
     if not os.environ.get("LOW_MEM"):
         os.environ["LOW_MEM"] = "1"
-    print("low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, "
-          "CONN_LIMIT 48, at most 2 P)", flush=True)
+    # 不报具体档位数字：堆比例/连接数随限额分档，写死一档
+    # 在更小限额上就是撒谎；实际值看核心 diag。
+    print("low-memory profile: small-memory target", flush=True)
     return True
 
 
@@ -774,11 +817,15 @@ def _open_url(request, timeout):
 
 def _read_capped(response, cap, label):
     """最多读 cap+1 字节，超限抛错；Content-Length 对不上也抛错
-    （截断的下载不能当完整包落盘）。"""
+    （截断的下载不能当完整包落盘）。另加总时限：慢滴供给
+    靠不活动超时能无限拖住启动，滴速再慢也须有界结束。"""
     declared = response.headers.get("Content-Length")
     chunks, total = [], 0
+    deadline = time.time() + 60
     while True:
-        chunk = response.read(min(256 << 10, cap + 1 - total))
+        if time.time() > deadline:
+            raise OSError("%s download too slow" % label)
+        chunk = response.read1(min(256 << 10, cap + 1 - total))
         if not chunk:
             break
         chunks.append(chunk)
@@ -809,7 +856,31 @@ def _pick_key(table):
                 c in "0123456789abcdefABCDEF" for c in raw):
             return raw
     return ""
+_fetch_settings_guard = threading.Lock()
+_fetch_settings_inflight = [None]
 def fetch_settings():
+    # 单飞：主线程与隧道线程可并发刷新，同写一份 tmp 会
+    # 交错写出损坏的密封 dat。并发调用共享在途结果只出网
+    # 一次；事后调用重新拉（密钥轮换恢复路径不被缓存挡）。
+    with _fetch_settings_guard:
+        if _fetch_settings_inflight[0] is not None:
+            event, box = _fetch_settings_inflight[0]
+            owner = False
+        else:
+            event, box = threading.Event(), {}
+            _fetch_settings_inflight[0] = (event, box)
+            owner = True
+    if not owner:
+        event.wait()
+        return box.get("result", {})
+    try:
+        box["result"] = _fetch_settings_locked()
+        return box["result"]
+    finally:
+        with _fetch_settings_guard:
+            _fetch_settings_inflight[0] = None
+        event.set()
+def _fetch_settings_locked():
     """本地什么都没有时，下载一次配置文件。
 
     部署上传两个小文件然后启动，其余——包括容器密封用的密钥——都从分发包取。
@@ -878,8 +949,9 @@ def fetch_settings():
     try:
         # 原子写 dat：tmp+fsync+replace，0600，半写不毁旧配置。
         dest = os.path.join(_app_base(), "driftline-settings.dat")
-        tmp = dest + ".tmp-%d" % os.getpid()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+        tmp = dest + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -1029,7 +1101,10 @@ def fetch_seal_key():
             raw = response.read(4096).decode("utf-8", "replace").strip()
     except Exception:
         return bytearray()
-    if len(raw) != 64:
+    # 全 hex 校验：fromhex 忽略空格，含空格的 64 字符会
+    # 解出短钥被核心拒后静默回落常量钥，不如这里明拒。
+    if len(raw) != 64 or not all(
+            c in "0123456789abcdefABCDEF" for c in raw):
         return bytearray()
     try:
         return bytearray(bytes.fromhex(raw))
@@ -1573,11 +1648,28 @@ def stage_module(bin_path, name="lib", force_file=False):
     last_exc = None
     for cand in _exec_candidate_dirs(
             (os.path.dirname(os.path.abspath(bin_path)),)):
-        staged = os.path.join(cand, "." + name + os.urandom(3).hex())
+        # O_EXCL 唯一名：预置符号链接不跟随覆盖操作员文件。
+        staged = ""
+        out = None
+        for _try in range(8):
+            candidate = os.path.join(
+                cand, "." + name + os.urandom(6).hex())
+            try:
+                out = os.fdopen(os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "wb")
+                staged = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                last_exc = exc
+                break
+        if out is None:
+            continue
         try:
-            with open(staged, "wb") as out:
+            with out:
                 _stage_into(bin_path, out.write)
-            os.chmod(staged, 0o700)
             return {"path": staged}
         except OSError as exc:
             last_exc = exc
@@ -1850,12 +1942,15 @@ def probe_module(staged):
         if script:
             argv = [sys.executable, script, target, "ctypes"]
         else:
+            # -c 回落也不把 ctypes 明文放进 argv（ps 可见）：
+            # 与脚本形态同走 importlib 拼名。
             argv = [sys.executable, "-c",
-                    "import ctypes,sys\n"
-                    "try:\n ctypes.CDLL(sys.argv[1])\n"
+                    "import importlib,sys\n"
+                    "try:\n importlib.import_module(sys.argv[2])"
+                    ".CDLL(sys.argv[1])\n"
                     "except BaseException as e:\n"
                     " print(str(e), flush=True); sys.exit(3)",
-                    target]
+                    target, "ctypes"]
         try:
             proc = subprocess.run(argv, pass_fds=pass_fds,
                                   stdin=subprocess.DEVNULL,
@@ -1953,13 +2048,18 @@ def _fetch_manifest_locked(refresh=False):
     global _manifest_cache, _manifest_loaded
     if _manifest_loaded and not refresh:
         return _manifest_cache
+    # 刷新失败保留旧清单：已拿到反证（哈希不符）时，一次
+    # 清单故障不能把结论洗成"无法校验"放行坏包。首拉失败
+    # 无旧清单可留，才是已声明的未验继续。
+    previous = _manifest_cache if _manifest_loaded else None
     _manifest_loaded = True
-    _manifest_cache = None
     if _no_egress_hard():
-        return None  # 离线模式不出网，本地包按旧行为信任
+        _manifest_cache = previous
+        return previous  # 离线模式不出网，本地包按旧行为信任
     url = pack_manifest_url()
     if not url:
-        return None
+        _manifest_cache = previous
+        return previous
     try:
         import urllib.request
 
@@ -1983,9 +2083,13 @@ def _fetch_manifest_locked(refresh=False):
                 out[item["name"]] = item["sha256"].lower()
         _manifest_cache = out
     except Exception as exc:
-        _warn_unverified("assets manifest unavailable (%s); "
-                         "continuing unverified" % exc)
-        _manifest_cache = None
+        if previous is None:
+            _warn_unverified("assets manifest unavailable (%s); "
+                             "continuing unverified" % exc)
+        else:
+            _debug("assets manifest refresh failed (%s); "
+                   "keeping previous manifest" % exc)
+        _manifest_cache = previous
     return _manifest_cache
 
 
@@ -2231,13 +2335,17 @@ def _ensure_locked(name):
             # 流式下到 .part 并边下边算哈希：整包读进内存再写盘，
             # 两个模块并行下载时峰值就是两份 blob 叠在一起。校验
             # 不过就删 .part，dest 从头到尾没出现过，和以前一致。
-            tmp = dest + ".part"
+            # .part 唯一名 O_EXCL：预置符号链接不跟随覆盖
+            # 操作员文件、replace 后 dest 不变符号链接；双
+            # 进程（重启重叠）也不互踩同一份 .part。
+            tmp = dest + ".part-%d-%s" % (os.getpid(),
+                                          os.urandom(4).hex())
             digest = hashlib.sha256()
             try:
                 # .part 创建时定 0644：公开分发的内容包全员可读
                 # 正常，但不要 umask 的 group-write。
                 part_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
-                                  | os.O_TRUNC, 0o644)
+                                  | os.O_EXCL, 0o644)
                 try:
                     os.fchmod(part_fd, 0o644)
                 except OSError:
@@ -2246,8 +2354,18 @@ def _ensure_locked(name):
                 with _open_url(request, timeout=120) as response, \
                         os.fdopen(part_fd, "wb") as handle:
                     declared = response.headers.get("Content-Length")
+                    declared_n = int(declared.strip()) if declared \
+                        and declared.strip().isascii() \
+                        and declared.strip().isdigit() else 0
+                    # 总时限（64KiB/s 地板）：慢滴供给有界结束。
+                    budget = min(900, 180 + declared_n // 65536) \
+                        if declared_n else 300
+                    started = time.time()
                     while True:
-                        chunk = response.read(256 << 10)
+                        if time.time() - started > budget:
+                            raise OSError(
+                                "%s download too slow" % name)
+                        chunk = response.read1(256 << 10)
                         if not chunk:
                             break
                         total += len(chunk)
@@ -2470,6 +2588,26 @@ class _nullcontext:
         return False
 
 
+
+def _valid_relay_host(v):
+    """连接器报回的域名形状校验（与核心 normalizeRelayHost
+    同口径）：非法值当没拿到域名，绝不清 LINK_FAIL 把死
+    入口重新公布（watch 恢复路径此前无校验）。"""
+    v = (v or "").strip().rstrip(".")
+    if not v or len(v) > 253 or v.lower() == "localhost":
+        return ""
+    if any(c in v for c in " \t\r\n\\@,;:/?#[]"):
+        return ""
+    labels = v.split(".")
+    if all(l.isdigit() for l in labels):
+        return ""  # IP 字面量不是隧道域名
+    for l in labels:
+        if not l or len(l) > 63 or l[0] == "-" or l[-1] == "-":
+            return ""
+        if not all(c.isascii() and (c.isalnum() or c == "-") for c in l):
+            return ""
+    return v
+
 def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                alive=None, lock=None, on_stopped=None):
     """连接器域名与存活的长期守护，与 thin 核心 watchHost 同口径。
@@ -2500,7 +2638,7 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
         if alive is not None and not alive():
             return
         try:
-            value = _take_cstr(lib.cf_host()).strip().rstrip(".")
+            value = _valid_relay_host(_take_cstr(lib.cf_host()))
             state = state_of(lib)
             errors = 0
         except Exception:
@@ -2752,8 +2890,8 @@ def main():
                 return
             state["connector"] = connector
             state["host"] = host
-            if host:
-                os.environ[_m("PUBLIC_HOST")] = host.strip().rstrip(".")
+            if _valid_relay_host(host):
+                os.environ[_m("PUBLIC_HOST")] = _valid_relay_host(host)
                 os.environ[_m("LINK_FAIL")] = ""  # present-empty 清除
             elif failure:
                 _clear_published_locked()
@@ -2888,10 +3026,11 @@ def main():
                     continue
                 request_relay(action)
 
-    if want_fetch:
-        threading.Thread(target=tunnel_worker, daemon=True).start()
-    threading.Thread(target=relay_want_watcher, daemon=True).start()
-
+    # 隧道预下载/relay 监听延后到核心 load 之后再启动：
+    # 核心探针要单线程 fork，先起后台线程会让 fork 路径
+    # 恒为死代码、恒走 exec 脚本（ps 可见 worker_check）。
+    # 代价：冷启动隧道包下载不再与核心包下载并行，隧道
+    # 就绪晚一个核心下载时长；暖重启两包都在盘上，无差。
     fetched_cache = {}
     try:
         fetched_cache["cache"] = ensure(cache_name)
@@ -2924,6 +3063,10 @@ def main():
             "compatibility, glibc >= 2.34 (not musl), architecture "
             "(x86_64/arm64) and memfd/noexec restrictions; "
             "run with --doctor" % (core_reason or "load"))
+
+    if want_fetch:
+        threading.Thread(target=tunnel_worker, daemon=True).start()
+    threading.Thread(target=relay_want_watcher, daemon=True).start()
 
     boot = core.jpeg_CreateDecompress
     boot.argtypes = [ctypes.c_char_p]

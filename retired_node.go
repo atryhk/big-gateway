@@ -201,49 +201,49 @@ function quarantineFile(file) {
   } catch (ignored) { /* keep serving */ }
 }
 
+let scoresPending = false;
 function loadScores() {
-  try {
-    fs.chmodSync(STATE_PATH, 0o600);
-    scores = readScores(STATE_PATH);
-    sortScores();
-    return;
-  } catch (e) {
-    if (e.code !== 'ENOENT') {
-      quarantineFile(STATE_PATH);
-      try {
-        scores = readScores(STATE_PATH + '.bak');
-        sortScores();
-        return;
-      } catch (ignored) {
-        // A corrupt .bak is quarantined too: the first save
-        // must not destroy the only recovery copy.
-        if (ignored.code !== 'ENOENT') {
-          quarantineFile(STATE_PATH + '.bak');
-        }
-        scores = []; return;
+  // Transient read errors (permissions, a directory in the
+  // way) never quarantine the original or roll back to a
+  // stale .bak: the original may be intact. Serve an empty
+  // board and refuse to save over it until a restart can
+  // read it. Only real corruption quarantines.
+  scoresPending = false;
+  let sawCorrupt = false;
+  for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
+    try { fs.chmodSync(file, 0o600); } catch (e) {}
+    try {
+      scores = readScores(file);
+      sortScores();
+      return;
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      if (e instanceof SyntaxError || e.message === 'scores shape') {
+        sawCorrupt = true;
+        quarantineFile(file);
+        continue;
       }
+      scoresPending = true;
+      scores = [];
+      return;
     }
   }
-  try {
-    scores = readScores(STATE_PATH + '.bak');
-    sortScores();
-    return;
-  } catch (e) {
-    if (e.code !== 'ENOENT') quarantineFile(STATE_PATH + '.bak');
-  }
-  if (Array.isArray(SITE.scores)) {
+  if (!sawCorrupt && Array.isArray(SITE.scores)) {
     scores = SITE.scores.map(cleanEntry).filter(Boolean);
     sortScores();
   }
 }
 
 function saveScores() {
+  if (scoresPending) return false;
   try {
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
     const data = JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) });
     for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
-      const tmp = file + '.tmp';
-      const fd = fs.openSync(tmp, 'w', 0o600);
+      // Unique wx tmp: a pre-planted symlink is never followed.
+      const tmp = file + '.tmp-' + process.pid + '-' +
+        crypto.randomBytes(4).toString('hex');
+      const fd = fs.openSync(tmp, 'wx', 0o600);
       try {
         fs.writeSync(fd, data);
         fs.fsyncSync(fd);
@@ -1113,32 +1113,68 @@ const GALLERY_ITEMS = [
     ["wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127],
 ];
 const galleryCache = {};
+const GAL_PAL = [[[10,18,38],[24,64,110],[117,228,255]],
+  [[16,10,40],[70,40,120],[255,158,94]],
+  [[6,26,30],[16,90,92],[140,255,210]],
+  [[34,12,20],[110,36,52],[255,209,121]],
+  [[12,16,48],[44,52,140],[190,200,255]],
+  [[24,20,8],[96,74,24],[255,240,170]]];
 function galleryPNG(item) {
+  // Row-span drawing, same picture as the launcher form:
+  // cold generation is an order of magnitude faster than the
+  // old per-pixel loop and the encoded size is comparable.
   const [slug, , , w, h, seed] = item;
   if (galleryCache[slug]) return galleryCache[slug];
   const zlib = require('zlib');
+  const pal = GAL_PAL[GALLERY_ITEMS.findIndex((it) => it[0] === slug) % 6];
   let s = (seed * 2654435761 + 97) >>> 0;
   const rnd = (n) => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
     s >>>= 0; return s % n; };
-  const stars = new Set();
-  for (let i = 0; i < Math.floor(w * h / 900); i++) {
-    stars.add(rnd(w) + ',' + rnd(h));
+  const blobs = Array.from({ length: 5 },
+    () => [rnd(w), rnd(h), 60 + rnd(140)]);
+  const rects = Array.from({ length: 320 },
+    () => [rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40)]);
+  const stars = new Map();
+  for (let i = 0; i < Math.floor(w * h / 180); i++) {
+    const x = rnd(w), y = rnd(h);
+    if (!stars.has(y)) stars.set(y, []);
+    stars.get(y).push([x, 140 + rnd(115)]);
   }
   const raw = Buffer.alloc(h * (1 + w * 3));
-  let o = 0;
   for (let y = 0; y < h; y++) {
+    const base = [0, 1, 2].map((i) =>
+      Math.floor(pal[0][i] + y / h * (pal[1][i] - pal[0][i])));
+    let o = y * (1 + w * 3);
     raw[o++] = 0;
-    const r = 10 + (y * 14 / h | 0), g = 18 + (y * 46 / h | 0),
-      b = 38 + (y * 72 / h | 0);
-    for (let x = 0; x < w; x++) {
-      if (stars.has(x + ',' + y)) { raw[o++] = 220; raw[o++] = 230; raw[o++] = 255; }
-      else if (Math.abs(x - (w >> 1)) +
-          Math.abs(y - Math.floor(h * 4 / 5)) < Math.floor(w / 14)) {
-        raw[o++] = 232; raw[o++] = 238; raw[o++] = 247;
-      } else if (Math.abs(x - (w >> 1)) < 3 && y > (h >> 1) &&
-          y < Math.floor(h * 4 / 5) - 30) {
-        raw[o++] = 255; raw[o++] = 240; raw[o++] = 170;
-      } else { raw[o++] = r; raw[o++] = g; raw[o++] = b; }
+    for (let x = 0; x < w; x++) { raw[o++] = base[0]; raw[o++] = base[1]; raw[o++] = base[2]; }
+    const span = (x0, x1, col) => {
+      x0 = Math.max(0, x0); x1 = Math.min(w, x1);
+      for (let x = x0; x < x1; x++) {
+        const i = y * (1 + w * 3) + 1 + x * 3;
+        raw[i] = col[0]; raw[i + 1] = col[1]; raw[i + 2] = col[2];
+      }
+    };
+    for (const [cx, cy, rad] of blobs) {
+      if (Math.abs(y - cy) < rad) {
+        const dx = Math.floor(Math.sqrt(rad * rad - (y - cy) ** 2));
+        const a = .1 + .1 * (1 - Math.abs(y - cy) / rad);
+        span(cx - dx, cx + dx, [0, 1, 2].map((i) =>
+          Math.min(255, Math.floor(base[i] + a * pal[2][i]))));
+      }
+    }
+    for (const [x, ry, rw, rh, sh] of rects) {
+      if (ry <= y && y < ry + rh) span(x, x + rw, [0, 1, 2].map((i) =>
+        Math.min(255, base[i] + sh + Math.floor(pal[2][i] / 8))));
+    }
+    for (const [x, b] of stars.get(y) || []) {
+      const i = y * (1 + w * 3) + 1 + x * 3;
+      raw[i] = b; raw[i + 1] = b; raw[i + 2] = 255;
+    }
+    const dy = Math.abs(y - Math.floor(h * 4 / 5));
+    if (dy < Math.floor(w / 14)) {
+      span(Math.floor(w / 2) - (Math.floor(w / 14) - dy),
+        Math.floor(w / 2) + (Math.floor(w / 14) - dy),
+        [232, 238, 247]);
     }
   }
   const crcTable = galleryPNG.crc || (galleryPNG.crc = (() => {
@@ -1162,7 +1198,8 @@ function galleryPNG(item) {
   const magic = Buffer.alloc(8);
   [137, 80, 78, 71, 13, 10, 26, 10].forEach((v, i) => { magic[i] = v; });
   const png = Buffer.concat([magic,
-    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw, { level: 6, memLevel: 8 })),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw, { level: 6, memLevel: 8 })),
     chunk('IEND', Buffer.alloc(0))]);
   galleryCache[slug] = png;
   return png;
@@ -1244,10 +1281,16 @@ function materializeAssets() {
       const target = path.join(base, name);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       let same = false;
-      try { same = fs.readFileSync(target).equals(data); } catch (e) {}
+      try {
+        // Size first: a pre-planted huge file is never read whole.
+        same = fs.statSync(target).size === data.length &&
+          fs.readFileSync(target).equals(data);
+      } catch (e) {}
       if (!same) {
-        fs.writeFileSync(target + '.tmp', data);
-        fs.renameSync(target + '.tmp', target);
+        const tmp = target + '.tmp-' + process.pid + '-' +
+          crypto.randomBytes(4).toString('hex');
+        fs.writeFileSync(tmp, data, { flag: 'wx' });
+        fs.renameSync(tmp, target);
       }
     } catch (e) { /* read-only disk: serving continues */ }
     setImmediate(step);

@@ -109,7 +109,9 @@ func TestDefaultThreeNodes(t *testing.T) {
 	if got := s.ingressCandidate(); got != "203.0.113.5" {
 		t.Fatalf("manual host must win: %q", got)
 	}
+	s.mu.Lock()
 	delete(s.envOverrides, "NODE_HOST")
+	s.mu.Unlock()
 	f := deriveForm(reachFormInput{ingress: "198.51.100.99", certOK: true,
 		directCap: true, hy2Cap: true, nodeTCP: "auto", nodeUDP: "off", nodeWS: "auto"})
 	if !f.runTCP || !f.pubTCP || f.runUDP {

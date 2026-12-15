@@ -28,8 +28,30 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+// simLocCache memoises time.LoadLocation: simConfig runs on
+// every snapshot read (status/health/rooms/spectate/UDP), and
+// with SIM_TZ/TZ set each read re-read tzdata from disk.
+var simLocCache sync.Map // string -> *time.Location (nil = bad name)
+
+func simLoadLocation(tz string) *time.Location {
+	if v, ok := simLocCache.Load(tz); ok {
+		if loc, _ := v.(*time.Location); loc != nil {
+			return loc
+		}
+		return nil
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		simLocCache.Store(tz, (*time.Location)(nil))
+		return nil
+	}
+	simLocCache.Store(tz, loc)
+	return loc
+}
 
 const (
 	simMaxBots      = driftlineCapacity - 4 // always leave human slots
@@ -114,7 +136,7 @@ func (s *runtimeState) simConfig() simConfig {
 		tz = strings.TrimSpace(os.Getenv("TZ"))
 	}
 	if tz != "" {
-		if loc, err := time.LoadLocation(tz); err == nil {
+		if loc := simLoadLocation(tz); loc != nil {
 			cfg.loc = loc
 		}
 	}
@@ -174,9 +196,12 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 	st.mu.Lock()
 	humans := st.playersOnlineLocked(now)
 	var departed []simBot
-	if cfg.enabled {
+	if cfg.enabled && cfg.maxBots > 0 {
 		departed = st.simAdvanceLocked(seed, cfg, now, humans)
 	} else if st.sim != nil {
+		// SIM_MAX=0 means the same as SIM_PLAYERS=0: the old
+		// shape only lowered the target and let the resident
+		// bots linger for their whole session tail.
 		// Off means off, and the clock stops with it: leaving
 		// lastTick behind made re-enabling replay up to two
 		// simulated hours in one read -- a burst of arrivals,
@@ -494,6 +519,12 @@ func (sim *simState) rebalanceRooms(now time.Time) {
 // store, capped at a few per hour and never overnight-heavy.
 func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot, now time.Time) {
 	if !cfg.enabled {
+		return
+	}
+	// No ancient history: a bot whose leave predates the
+	// catch-up window (nobody polled for days) must not land
+	// a score stamped days ago on the first read back.
+	if now.Sub(b.leave) > 2*time.Hour {
 		return
 	}
 	// Night gate and daily budget key on the departure, not

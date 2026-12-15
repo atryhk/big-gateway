@@ -953,7 +953,18 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 		if merr != nil {
 			rt.mu.Lock()
 			st.EntryEpoch--
+			gen2, raw2, _ := s.mediaMarshalLocked(rt)
 			rt.mu.Unlock()
+			// A stats snapshot may already have persisted the
+			// bumped epoch; re-persist the rolled-back state
+			// or a restart revokes links the operator was
+			// told were not revoked.
+			if raw2 != nil {
+				if perr := s.mediaPersist(gen2, raw2); perr != nil {
+					consoleLogPush("[warn] 入口作废回滚落盘失败，重启后入口链接可能已被作废：" +
+						perr.Error())
+				}
+			}
 			_ = writeResponse(bw, req, 500, htmlContent,
 				[]byte("<p>作废失败：状态保存失败（"+html.EscapeString(merr.Error())+"），入口链接未作废。</p>"), nil, keep)
 			return keep
@@ -1321,11 +1332,21 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		}
 		rt.mu.Unlock()
 		if genChanged && raw2 != nil {
-			_ = s.mediaPersist(gen2, raw2)
+			if perr := s.mediaPersist(gen2, raw2); perr != nil {
+				// Memory rolled back but the disk copy may
+				// still carry the item a stats snapshot
+				// saved: a restart would revive an add the
+				// operator was told failed. Say so loudly
+				// instead of swallowing it.
+				consoleLogPush("[warn] 媒体条目回滚落盘失败，重启后未添加成功的条目可能重新出现：" +
+					perr.Error())
+			}
 		}
 		return nil, fmt.Errorf("状态保存失败，条目未添加：%v", merr)
 	}
+	rt.mu.Lock()
 	cp := *item
+	rt.mu.Unlock()
 	return &cp, nil
 }
 
@@ -1406,6 +1427,15 @@ func (s *runtimeState) mediaItemPage(item *mediaItem) string {
 		src = "/media/hls/" + item.ID + "/index.m3u8?" + s.mediaSignedPath("hls", item.ID, 6*time.Hour)
 	} else {
 		src = "/media/stream/" + item.ID + "?" + s.mediaSignedPath("stream", item.ID, 6*time.Hour)
+	}
+	if item.Kind == "img" {
+		return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>" +
+			html.EscapeString(item.Title) + "</title></head><body><h1>" +
+			html.EscapeString(item.Title) + "</h1>" +
+			"<img style=\"max-width:100%\" src=\"" + html.EscapeString(src) + "\" alt=\"" +
+			html.EscapeString(item.Title) + "\">" +
+			"<p>流链接（6 小时有效，可复制给外部播放器）：<code>" + html.EscapeString(src) + "</code></p>" +
+			"<p><a href=\"/media/desk\">返回媒体台</a></p></body></html>"
 	}
 	tag := "video"
 	if item.Kind == "audio" {
@@ -1493,7 +1523,7 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		// ignoring Range answers 200 from byte 0 and that body
 		// is sniffed in place below (it used to stream raw).
 		if !isPlaylist && mediaRangeSkipsHead(req.headers["range"]) &&
-			resp.StatusCode == 206 && mediaGenericCT(ct) {
+			resp.StatusCode == 206 {
 			isPlaylist = s.mediaSniffPlaylist(ctx, cancel, item,
 				item.URL, 0)
 		}
@@ -1519,7 +1549,10 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 			isPlaylist = sniffed
 		}
 		if isPlaylist {
-			if prefix == nil {
+			if prefix == nil || resp.StatusCode == 206 {
+				// A ranged slice (even from byte 0) is a
+				// fragment: refetch whole and rewrite,
+				// never serve a truncated playlist as 200.
 				_ = resp.Body.Close()
 				return s.mediaHLSPlaylist(bw, req, keep, item,
 					item.URL, 0, exp)
@@ -1529,9 +1562,10 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		}
 	}
 	defer resp.Body.Close()
-	if (resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type"))) ||
-		(resp.StatusCode >= 400 &&
-			strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
+	// Error bodies are never relayed, any type: a 404/416
+	// carrying a playlist-shaped body leaked upstream URLs.
+	if resp.StatusCode >= 400 ||
+		!mediaContentAllowed(resp.Header.Get("Content-Type")) {
 		s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
 			Entry: mediaEntryKind(s, req),
 			Ms:    time.Since(start).Milliseconds(), Status: resp.StatusCode})
@@ -1547,8 +1581,10 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 }
 
 func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) bool {
-	if strings.ToLower(strings.TrimSpace(s.getEnv("MEDIA_PUBLIC_IMG", ""))) != "1" &&
-		strings.ToLower(strings.TrimSpace(s.getEnv("MEDIA_PUBLIC_IMG", ""))) != "on" {
+	switch strings.ToLower(strings.TrimSpace(
+		s.getEnv("MEDIA_PUBLIC_IMG", ""))) {
+	case "1", "true", "yes", "on", "enable", "enabled":
+	default:
 		s.writeError(bw, req, 404, keep)
 		return keep
 	}

@@ -141,19 +141,22 @@ func (s *runtimeState) udpGameEnabled() bool {
 	if s.hy2Obfs {
 		return false
 	}
-	// Settings口径, not just the boot snapshot: UDP_MASK /
-	// HY2_OBFS saved in the console must silence the shared-
-	// socket responder even if hy2Obfs was derived before
-	// the save. The overlay wrap decision reads the process
-	// environment at listener build, so startEmbeddedEngine
-	// publishes this effective gate there first
-	// (publishUDPGameGateEnv); this handler gate stays the
-	// authoritative check between rebuilds.
-	for _, k := range []string{"UDP_MASK", "HY2_OBFS"} {
-		switch strings.ToLower(strings.TrimSpace(s.getEnv(k, ""))) {
-		case "1", "true", "yes", "on":
-			return false
-		}
+	// Settings口径, not just the boot snapshot: UDP_MASK
+	// saved in the console must silence the shared-socket
+	// responder even if hy2Obfs was derived before the save.
+	// Canonical key only: getEnv's alias chain already folds
+	// a legacy HY2_OBFS in when UDP_MASK is unset, and a
+	// saved UDP_MASK=0 must win over a stale HY2_OBFS=1 left
+	// in settings -- reading the alias directly as well made
+	// the console's "off" un-clearable and the shared socket
+	// silently dead while standalone answered. The overlay
+	// wrap decision reads the process environment at listener
+	// build, so startEmbeddedEngine publishes this effective
+	// gate there first (publishUDPGameGateEnv); this handler
+	// gate stays the authoritative check between rebuilds.
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_MASK", ""))) {
+	case "1", "true", "yes", "on":
+		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_GAME", ""))) {
 	case "0", "false", "no", "off":
@@ -264,8 +267,14 @@ func (s *runtimeState) handleUDPGamePacket(pkt []byte, addr net.Addr) []byte {
 // handleUDPGamePacketGate: standalone=true is the HY2-off listener,
 // where obfuscation has no object and must not silence the game.
 func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standalone bool) []byte {
-	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)
-	if !ok {
+	// Cheap shape first, then the rate limiter, then the
+	// expensive classification: this runs inside the QUIC
+	// read loop, and classifying before limiting let a
+	// bad-CRC DLG1 flood burn a core at line rate while the
+	// limiter counted nothing. The limiter now bounds
+	// diverted-packet *processing*, not only replies.
+	if len(pkt) < udpGameMinRequest || len(pkt) > udpGameMaxRequest ||
+		string(pkt[0:4]) != udpGameMagic || pkt[4] != udpGameVersion {
 		return nil
 	}
 	if standalone {
@@ -277,6 +286,10 @@ func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standa
 	}
 	now := time.Now()
 	if addr != nil && !udpGameLimiter.allow(addr, now) {
+		return nil
+	}
+	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)
+	if !ok {
 		return nil
 	}
 	if (typ == udpGameJoin || typ == udpGameHeartbeat) && addr != nil {

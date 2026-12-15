@@ -35,6 +35,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -160,7 +161,12 @@ func parseRelayWant(body string) (action, gen string) {
 }
 
 // manifestDigest returns the sha256 recorded for name in an assets.json
-// body, or "" when absent/unparseable.
+// body, or "" when absent/unparseable. Duplicate entries for
+// the same name with conflicting digests refuse ("") -- the
+// launchers void/conflict-refuse that shape, and silently
+// taking the first entry split the segments on a manifest
+// the launcher had already rejected. Identical duplicates
+// (case aside) are one digest and pass.
 func manifestDigest(body []byte, name string) string {
 	var doc struct {
 		Assets []struct {
@@ -171,12 +177,18 @@ func manifestDigest(body []byte, name string) string {
 	if json.Unmarshal(body, &doc) != nil {
 		return ""
 	}
+	found := ""
 	for _, a := range doc.Assets {
-		if a.Name == name {
-			return strings.ToLower(strings.TrimSpace(a.SHA256))
+		if a.Name != name {
+			continue
 		}
+		digest := strings.ToLower(strings.TrimSpace(a.SHA256))
+		if found != "" && digest != found {
+			return ""
+		}
+		found = digest
 	}
-	return ""
+	return found
 }
 
 // validSHA256Hex reports whether v is a full sha256 hex digest.
@@ -316,8 +328,17 @@ func (s *runtimeState) storeNetManifestRecord(rec netManifestRecord) {
 		return
 	}
 	_ = tmp.Chmod(0600)
-	if tmp.Close() != nil || os.Rename(name, s.netManifestRecordPath()) != nil {
+	// fsync before rename (and the directory after): the
+	// counter record is the rollback floor, and losing it to
+	// a power cut reopens the replay window it exists to close.
+	if tmp.Sync() != nil || tmp.Close() != nil ||
+		os.Rename(name, s.netManifestRecordPath()) != nil {
 		_ = os.Remove(name)
+		return
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 }
 
@@ -325,13 +346,13 @@ func (s *runtimeState) storeNetManifestRecord(rec netManifestRecord) {
 // from a manifest body (0 when absent/unparseable).
 func manifestEnvelopeCounter(body []byte) (counter, expires int64) {
 	var env struct {
-		RollbackCounter int64 `json:"rollback_counter"`
-		ExpiresAt       int64 `json:"expires_at"`
+		RollbackCounter flexInt64 `json:"rollback_counter"`
+		ExpiresAt       flexInt64 `json:"expires_at"`
 	}
 	if json.Unmarshal(body, &env) != nil {
 		return 0, 0
 	}
-	return env.RollbackCounter, env.ExpiresAt
+	return int64(env.RollbackCounter), int64(env.ExpiresAt)
 }
 
 // checkVerifiedManifest applies the counter gate for a
@@ -367,28 +388,106 @@ func (s *runtimeState) checkVerifiedManifest(body []byte, counter int64, asset, 
 }
 
 // launcherCounterFloor reads the launcher's verified-index
-// record (driftline-assets.json beside the net record):
-// _rollback_counter/_index_sha256 are written only after
-// the launcher verifies, so they are a trustworthy floor.
-// Absent/unparseable (hash-only era, classic form) is 0.
+// record beside the net record. Both real cache shapes are
+// honoured: driftline-assets.json with string counter
+// (_rollback_counter/_index_sha256, thin py/node) and
+// index-cache.json with numeric counter
+// (rollback_counter/index_sha256, heying thin). The old
+// reader declared an int64 for the string shape, so
+// Unmarshal always failed and the floor was silently 0 in
+// every repo. Records are written only after the launcher
+// verifies, so they are a trustworthy floor; when both
+// exist the higher counter wins. Absent/unparseable
+// (hash-only era, classic form) is 0. Both candidate
+// directories are read (net record dir and the launcher's
+// <base>/.local/state, which FILE_PATH can split apart).
 func (s *runtimeState) launcherCounterFloor() (int64, string) {
-	path := filepath.Join(filepath.Dir(s.relayWantPath()),
-		"driftline-assets.json")
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) > manifestFetchCap {
-		return 0, ""
+	// Candidate dirs: beside the net record, and the
+	// launcher's own state dir (<base>/.local/state) -- the
+	// two diverge when FILE_PATH is customised, and the
+	// launcher cache only ever lands in the latter.
+	dirs := []string{filepath.Dir(s.relayWantPath())}
+	base := s.baseDir
+	if base == "" {
+		base = s.resolveBaseDir()
 	}
-	var cache struct {
-		Counter  int64  `json:"_rollback_counter"`
-		IndexSHA string `json:"_index_sha256"`
+	if launcherDir := filepath.Join(base, ".local", "state"); launcherDir != dirs[0] {
+		dirs = append(dirs, launcherDir)
 	}
-	if json.Unmarshal(raw, &cache) != nil || cache.Counter <= 0 {
-		return 0, ""
+	best, bestSHA := int64(0), ""
+	conflict := false
+	for _, dir := range dirs {
+		for _, name := range []string{"driftline-assets.json", "index-cache.json"} {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil || len(raw) > manifestFetchCap {
+				continue
+			}
+			var cache map[string]json.RawMessage
+			if json.Unmarshal(raw, &cache) != nil {
+				continue
+			}
+			counter := int64(0)
+			for _, key := range []string{"_rollback_counter", "rollback_counter"} {
+				v, ok := cache[key]
+				if !ok {
+					continue
+				}
+				var n int64
+				if json.Unmarshal(v, &n) == nil {
+					counter = n
+					break
+				}
+				var str string
+				if json.Unmarshal(v, &str) == nil {
+					// Strict decimal digits, the shape the
+					// launchers write (str(counter)/String(counter)):
+					// signed/padded/junk spellings are poison.
+					digits := str != ""
+					for i := 0; i < len(str); i++ {
+						if str[i] < '0' || str[i] > '9' {
+							digits = false
+						}
+					}
+					if digits {
+						if parsed, err := strconv.ParseInt(str, 10, 64); err == nil {
+							counter = parsed
+						}
+					}
+					break
+				}
+			}
+			if counter <= 0 || counter < best {
+				continue
+			}
+			sha := ""
+			for _, key := range []string{"_index_sha256", "index_sha256"} {
+				var str string
+				if v, ok := cache[key]; ok && json.Unmarshal(v, &str) == nil {
+					str = strings.ToLower(strings.TrimSpace(str))
+					if validSHA256Hex(str) {
+						sha = str
+					}
+					break
+				}
+			}
+			switch {
+			case counter > best:
+				best, bestSHA, conflict = counter, sha, false
+			case sha != "" && bestSHA != "" && sha != bestSHA:
+				// Same counter, two index hashes: an
+				// equal-counter manifest matches neither
+				// claim safely; refuse it and let a newer
+				// counter heal the split.
+				conflict = true
+			case bestSHA == "":
+				bestSHA = sha
+			}
+		}
 	}
-	if !validSHA256Hex(cache.IndexSHA) {
-		return cache.Counter, ""
+	if conflict {
+		return best, strings.Repeat("0", 64)
 	}
-	return cache.Counter, cache.IndexSHA
+	return best, bestSHA
 }
 
 // cachedManifestDigest returns the previously verified digest
@@ -465,19 +564,44 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 	want := manifestDigest(body, name)
 	if len(releaseKeys) > 0 {
 		sig, serr := fetchBytes(manifestURL+".sig", 15*time.Second)
-		if serr != nil || !verifyManifest(body, sig) {
+		if serr != nil {
+			// .sig fetch failure (404 / CDN publish-window
+			// skew / timeout) is transient, not a verdict
+			// on the manifest: fall back to the digest
+			// verified before (launcher-side口径), else
+			// "download" so the watchdog retries. It used
+			// to hard-refuse and kill the node until a
+			// manual toggle despite a verified cache.
+			if digest, ok := s.cachedManifestDigest(name); ok {
+				return s.openNetModuleStream(base, name, digest)
+			}
 			if digest, ok := s.expiredVerifiedManifest(body, name); ok {
 				return s.openNetModuleStream(base, name, digest)
 			}
+			return nil, "", "download"
+		}
+		if !verifyManifest(body, sig) {
+			if digest, ok := s.expiredVerifiedManifest(body, name); ok {
+				return s.openNetModuleStream(base, name, digest)
+			}
+			return nil, "", "refused"
+		}
+		if !validSHA256Hex(want) {
+			// A verified manifest that does not vouch for
+			// this asset is an authoritative revocation.
 			return nil, "", "refused"
 		}
 		counter, _ := manifestEnvelopeCounter(body)
 		if !s.checkVerifiedManifest(body, counter, name, want) {
 			return nil, "", "refused"
 		}
-	}
-	if !validSHA256Hex(want) {
-		return nil, "", "refused"
+	} else if !validSHA256Hex(want) {
+		// Hash-only era: a manifest without this asset (or
+		// with a malformed digest) is most often publish-
+		// window CDN skew, so retry on the download
+		// backoff instead of hard-refusing forever. Still
+		// fail-closed: no digest, no module download.
+		return nil, "", "download"
 	}
 	return s.openNetModuleStream(base, name, want)
 }
@@ -518,18 +642,48 @@ func (m *netManager) detachPluginLocked() (netPlugin, bool) {
 	return plugin, need
 }
 
-// stopDetached discharges a detached cf_stop obligation under
-// startMu, serialising it against runStart's load/start phase
-// so a fresh cf_start can never race the stop it replaces.
-// Callers must not hold applyMu (lock order startMu->applyMu,
-// as runStart already takes them).
+// stopDetached discharges a detached cf_stop obligation.
+// Callers must not hold applyMu.
 func (m *netManager) stopDetached(plugin netPlugin, need bool) {
+	m.stopDetachedSeq(plugin, need, ^uint64(0))
+}
+
+// stopDetachedSeq is stopDetached scoped to the intent that
+// detached the obligation (hunt7 team06 P1-2 / team19 P2-2):
+//
+//   - A newer run already starting/running (startSeq > seq)
+//     owns the plugin: stopping now would kill the wanted
+//     connector (the async off work can land after a restart
+//     began). The obligation becomes stopOwed instead; the
+//     new run's cf_start adopt/restart-in-place supersedes
+//     the old connector, and a successful landing clears
+//     the owed flag (see runStart), so it cannot churn a
+//     later start.
+//   - startMu is held by an in-flight runStart (download or
+//     cf_start prev-exit wait, up to minutes): queueing on
+//     startMu here blocked the relay.want watcher -- and
+//     with it rt1 shutdown -- for the whole wait. cf_stop
+//     itself is bounded (~1s) and latches an in-flight
+//     cf_start in the tunnel module, so call it directly
+//     instead of queueing. The aborted start's landing
+//     check and the next start/off discharge any residue.
+func (m *netManager) stopDetachedSeq(plugin netPlugin, need bool, seq uint64) {
 	if !need || plugin == nil {
 		return
 	}
-	m.startMu.Lock()
+	m.applyMu.Lock()
+	if (m.starting || m.running) && m.startSeq > seq {
+		m.stopOwed = true
+		m.applyMu.Unlock()
+		return
+	}
+	m.applyMu.Unlock()
+	if m.startMu.TryLock() {
+		plugin.stop()
+		m.startMu.Unlock()
+		return
+	}
 	plugin.stop()
-	m.startMu.Unlock()
 }
 
 func (m *netManager) wakeWatchLocked() {
@@ -667,9 +821,15 @@ func (m *netManager) beginApply(action string) func() {
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
-		m.stopDetached(plugin, needStop)
-		m.s.refreshSubscription()
-		return nil
+		// Stop+refresh as work, not in begin: the watcher
+		// must stay prompt to read the next intent and
+		// rt1's stopCh (hunt7 team19 P2-2). The seq guard
+		// in stopDetachedSeq keeps a late off work from
+		// killing a newer restart's connector.
+		return func() {
+			m.stopDetachedSeq(plugin, needStop, seq)
+			m.s.refreshSubscription()
+		}
 	}
 	if m.stopped {
 		m.applyMu.Unlock()
@@ -680,8 +840,7 @@ func (m *netManager) beginApply(action string) func() {
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
-		m.stopDetached(plugin, needStop)
-		return nil
+		return func() { m.stopDetachedSeq(plugin, needStop, seq) }
 	}
 	if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
 		// The credential pair that was the tunnel's only
@@ -692,9 +851,10 @@ func (m *netManager) beginApply(action string) func() {
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
-		m.stopDetached(plugin, needStop)
-		m.s.refreshSubscription()
-		return nil
+		return func() {
+			m.stopDetachedSeq(plugin, needStop, seq)
+			m.s.refreshSubscription()
+		}
 	}
 	if m.s.connectorSoftOffBlocked() {
 		// Soft explicit off (TUNNEL_MODE=off / TUNNEL_ENABLE=0)
@@ -710,11 +870,12 @@ func (m *netManager) beginApply(action string) func() {
 		m.runID++
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
-		m.stopDetached(plugin, needStop)
-		if wasRunning {
-			m.s.refreshSubscription()
+		return func() {
+			m.stopDetachedSeq(plugin, needStop, seq)
+			if wasRunning {
+				m.s.refreshSubscription()
+			}
 		}
-		return nil
 	}
 	// restart, wedged on, or "on" after a self-death the
 	// watcher has not processed yet: stop first even when
@@ -754,6 +915,21 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	if !current && needStop && newerRun {
 		m.stopOwed = true
 		needStop = false
+	}
+	if !current && !newerRun && m.stopOwed {
+		// Owed-stop discharge (hunt7 team06 P1-2): restart
+		// A landed superseded behind restart B and only
+		// recorded stopOwed; B was then superseded by off
+		// before beginning, capturing needStop=false. With
+		// no newer run owning the plugin, this work is the
+		// last chance to stop A's connector -- before, it
+		// kept running under final intent=off.
+		m.stopOwed = false
+		m.needsStop = false
+		needStop = true
+		if plugin == nil {
+			plugin = m.plugin
+		}
 	}
 	if current && m.stopOwed {
 		// Discharge an owed stop before this fresh start,
@@ -844,7 +1020,7 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 		}
 		m.applyMu.Unlock()
 		if stopNow {
-			m.stopDetached(plugin, true)
+			m.stopDetachedSeq(plugin, true, seq)
 		}
 		return
 	}
@@ -855,6 +1031,11 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	}
 	m.running = true
 	m.needsStop = true
+	// A current landing supersedes any owed stop recorded
+	// against the previous incarnation (cf_start adopted
+	// or restarted it in place); leaving it set would
+	// stop+start churn the next restart.
+	m.stopOwed = false
 	m.wedged = false
 	m.runID++
 	m.watchWake = make(chan struct{})
@@ -1001,8 +1182,9 @@ func (m *netManager) shutdown() {
 	plugin, needStop := m.detachPluginLocked()
 	m.clearPublishedHostLocked()
 	m.setLinkFail("off")
+	seq := m.intentSeq
 	m.applyMu.Unlock()
-	m.stopDetached(plugin, needStop)
+	m.stopDetachedSeq(plugin, needStop, seq)
 }
 
 func itoa(n int) string {
@@ -1078,6 +1260,7 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			dead := m.running && m.runID == runID
 			var plugin netPlugin
 			needStop := false
+			seq := m.intentSeq
 			if dead {
 				m.runID++
 				plugin, needStop = m.detachPluginLocked()
@@ -1086,7 +1269,7 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			}
 			m.applyMu.Unlock()
 			if dead {
-				m.stopDetached(plugin, needStop)
+				m.stopDetachedSeq(plugin, needStop, seq)
 				m.s.refreshSubscription()
 			}
 			return

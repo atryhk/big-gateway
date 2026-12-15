@@ -162,7 +162,7 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 			`确认它就是入网地址后一键转手动入口（公布端口 %d，映射不同先改 NODE_PORT）。</p>`,
 			html.EscapeString(egress), pubPort)
 		if s.envManaged("NODE_HOST") {
-			b.WriteString(`<p class="warn">NODE_HOST 由环境变量接管，控制台改不动，请在面板变量里填写。</p>`)
+			b.WriteString(`<p class="warn">NODE_HOST 已在环境变量里设置，控制台改不动，请在面板变量里填写。</p>`)
 		} else {
 			b.WriteString(reachActionForm(base, csrf, "confirm-egress", "", "一键确认转手动入口"))
 		}
@@ -180,6 +180,8 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		switch {
 		case tunnelUp && argoDomain != "":
 			state = tunnelDoorPrefix + argoDomain + s.adminSecretPath()
+		case linkFail == "refused":
+			state = "连接器被拒绝（refused），长退避自动重试中，面板隧道入口暂不可用"
 		case hardConnectorFailure(linkFail):
 			state = "连接器硬失败（" + linkFail + "），不会自动重试，面板隧道入口不可用"
 		case linkFail == "off":
@@ -331,7 +333,7 @@ func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string, run bool
 	}
 	b.WriteString(`</div>`)
 	if disabled != "" {
-		b.WriteString(`<p class="muted">由面板环境变量接管。</p>`)
+		b.WriteString(`<p class="muted">已在面板环境变量里设置。</p>`)
 	}
 	return b.String()
 }
@@ -441,7 +443,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 		if key == "" || s.envManaged(key) {
 			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
-				"<p class=\"err\">节点不合法或由环境变量接管。</p>"), nil, keep)
+				"<p class=\"err\">节点不合法或已在环境变量里设置。</p>"), nil, keep)
 		}
 		v := normNodeSwitch(value)
 		if value != "auto" && value != "on" && value != "off" {
@@ -469,6 +471,10 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			// and write, and this restart then resurrected
 			// the connector behind the operator's off.
 			relayDecisionMu.Lock()
+			if s.reachStopped() {
+				relayDecisionMu.Unlock()
+				return reject(409, "运行时已停止，重启未执行。")
+			}
 			in := s.currentFormInput()
 			if in.intent.explicitOff {
 				relayDecisionMu.Unlock()
@@ -554,7 +560,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		adminSaveMu.Lock()
 		defer adminSaveMu.Unlock()
 		if s.envManaged("NODE_HOST") {
-			return reject(409, "NODE_HOST 由环境变量接管，控制台改不动，未保存。")
+			return reject(409, "NODE_HOST 已在环境变量里设置，控制台改不动，未保存。")
 		}
 		r := s.reach()
 		r.mu.Lock()

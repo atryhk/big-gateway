@@ -668,3 +668,140 @@ func lowMemDrainLimit() int64 {
 	}
 	return 1 << 20
 }
+
+// --- classic 文件头旋钮解析（hunt7 第7队 P1）---
+//
+// classic 启动器把文件头的 GOMEMLIMIT/GOGC/GOMAXPROCS/CONN_LIMIT
+// 在 dlopen 前 setenv 进 libc environ。Go 运行时只在 exec 时读
+// 一次 environ，dlopen 后 setenv 的值它看不见：核心若只查
+// os.Getenv 判“显式”，文件头四旋钮会被档位值静默覆盖。
+// tuneRuntime 因此改读 bootEnvRaw（Go 副本 + libc 兜底），
+// 且 libc-only 的值要由核心自己解析后 SetMemoryLimit/
+// SetGCPercent/GOMAXPROCS 落地，光跳过覆盖不够——运行时
+// 从没按它定过标。下面三个纯解析器就是落地前的校验门：
+// 解析不了的值不落地，退回档位值（与 CONN_LIMIT 垃圾值
+// 退档位同口径），绝不把垃圾喂给运行时。
+
+// parseGoMemLimit 解析 GOMEMLIMIT 拼写：纯字节数、
+// KiB/MiB/GiB/TiB 后缀（KB/MB/GB/TB 按二进制同义接受，
+// 操作员在文件头写 30MB 指的就是 30MiB 那一档）、off。
+// 返回 (字节数, 是否有效)；off 返回 (-1, true)，调用方
+// 以 SetMemoryLimit(MaxInt64) 落地。0/负数/垃圾无效。
+func parseGoMemLimit(raw string) (int64, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "off" {
+		return -1, true
+	}
+	if s == "" {
+		return 0, false
+	}
+	mult := float64(1)
+	// 长后缀先行：map 迭代序随机时 "30mib" 会先撞上 "b"。
+	for _, sm := range []struct {
+		suffix string
+		mult   float64
+	}{
+		{"tib", 1 << 40}, {"tb", 1 << 40},
+		{"gib", 1 << 30}, {"gb", 1 << 30},
+		{"mib", 1 << 20}, {"mb", 1 << 20},
+		{"kib", 1 << 10}, {"kb", 1 << 10},
+		{"b", 1},
+	} {
+		if strings.HasSuffix(s, sm.suffix) {
+			mult = sm.mult
+			s = strings.TrimSpace(strings.TrimSuffix(s, sm.suffix))
+			break
+		}
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	bytes := n * mult
+	// 地板 1MiB：GOMEMLIMIT=1 这类误填落地就是 GC 抖死，
+	// 按无效退档位。真想压到 1MiB 以下的部署不存在——
+	// 核心镜像本身就比这大。
+	if bytes < 1<<20 || bytes > float64(int64(1)<<62) {
+		return 0, false
+	}
+	return int64(bytes), true
+}
+
+// parseGoGCPercent 解析 GOGC：off -> -1（关 GC），正整数
+// 原样。0 在 Go 运行时语义是“每次分配都 GC”，文件头写 0
+// 几乎必是误填，按无效退档位。返回 (值, 是否有效)。
+func parseGoGCPercent(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "off") {
+		return -1, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 || n > 100000 {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseGoMaxProcs 解析 GOMAXPROCS：正整数，封顶 1024 防
+// 误填天文数字把 mcache 铺满。返回 (值, 是否有效)。
+func parseGoMaxProcs(raw string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	if n > 1024 {
+		n = 1024
+	}
+	return n, true
+}
+
+// --- Node V8 帽自动档警告（hunt7 第7队 P2-3）---
+//
+// thin/offline Node 启动器只在显式 LOW_MEM=1 时警告 V8 帽
+// 缺席，cgroup 自动档（128MB 面板的默认形态）无帽也无
+// 警告；且子串检测让 --max-old-space-size=4096 冒充已戴帽。
+// 核心定档时知道 lowMemMode 全口径（显式+控制台+cgroup），
+// 在这里补警告：宿主是 node、低内存档、帽缺席或帽值
+// >64MiB（32MiB 帽的 heap_size_limit 实测约 224MiB，64
+// 已是宽限）时 operatorWarnf。帽值从 NODE_OPTIONS 与
+// /proc/self/cmdline 两处解析（蛋启动命令直跑 node 时
+// 帽只可能在这两处），逐 token 解析、后写胜出，不认子串。
+
+// parseNodeOldSpaceCap 从一段参数串里解析
+// --max-old-space-size 的值（=N 或空格 N，-/_ 等价）。
+// 返回 (MiB, 是否出现)。注释/其他 token 里含子串不算。
+func parseNodeOldSpaceCap(args string) (int, bool) {
+	fields := strings.Fields(args)
+	capMiB, found := 0, false
+	for i, f := range fields {
+		name, value, hasValue := strings.Cut(f, "=")
+		if strings.ReplaceAll(name, "_", "-") != "--max-old-space-size" {
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(fields) {
+				continue
+			}
+			value = fields[i+1]
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+			capMiB, found = n, true
+		}
+	}
+	return capMiB, found
+}
+
+// nodeV8CapWarningNeeded 判低内存档下 Node 宿主是否缺一顶
+// 有效的 V8 帽。exeBase 非 node（python 宿主）永不警告。
+func nodeV8CapWarningNeeded(lowMem bool, exeBase, nodeOptions, cmdline string) bool {
+	if !lowMem || !strings.Contains(strings.ToLower(exeBase), "node") {
+		return false
+	}
+	// cmdline 的帽是 execArgv，压过 NODE_OPTIONS（node 语义
+	// 后者先解析、命令行后写胜出），故 cmdline 有值时以它为准。
+	capMiB, found := parseNodeOldSpaceCap(cmdline)
+	if !found {
+		capMiB, found = parseNodeOldSpaceCap(nodeOptions)
+	}
+	return !found || capMiB <= 0 || capMiB > 64
+}

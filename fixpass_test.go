@@ -336,7 +336,7 @@ func TestDebugEnabledReadsSealedConfig(t *testing.T) {
 // --- L17: environment UUIDs must be well-formed v4 ------------------------
 
 func TestEnvUUIDShapeValidation(t *testing.T) {
-	derived := uuidFromSeed("ip|" + simIP)
+	derived := uuidFromSeed("ip|" + simIP) // must NOT be used (fix6)
 
 	valid := []string{
 		"11111111-2222-4333-8444-555555555555", // simUUID
@@ -369,8 +369,8 @@ func TestEnvUUIDShapeValidation(t *testing.T) {
 		if s.uuid == v {
 			t.Errorf("invalid UUID %q was accepted verbatim", v)
 		}
-		if s.uuid != derived {
-			t.Errorf("invalid UUID %q: fell back to %q, want derived %q", v, s.uuid, derived)
+		if !isValidUUIDv4(s.uuid) || s.uuid == derived {
+			t.Errorf("invalid UUID %q: fell back to %q, want fresh random v4 (not IP-derived)", v, s.uuid)
 		}
 	}
 }

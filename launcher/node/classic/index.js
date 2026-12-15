@@ -105,7 +105,7 @@ const SETTINGS_DEFAULTS = [
 
 
 const crypto = require('crypto');
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -210,9 +210,51 @@ class HostIncompatible extends Error {
 //
 // 底层库是通过 getenv() 读自己的变量的，只存在于 JavaScript 名字里的值它看不见。
 // 在加载底层库之前写进环境，两边读到的才是同一个东西。
+const KNOB_PATTERNS = {
+    // 文件头四旋钮合法形状：核心按 libc environ 读（dlopen
+    // 后写入的值 Go 运行时副本看不见，核心侧已改 libc
+    // 兜底）。启动器侧配合：非法值不写并明说，免静默无效；
+    // 面板环境变量优先且不经此校验，原样尊重。
+    GOMEMLIMIT: /^(?:off|\d+(?:B|KiB|MiB|GiB|TiB)?)$/,
+    GOGC: /^(?:off|-?\d+)$/,
+    GOMAXPROCS: /^[1-9]\d*$/,
+    CONN_LIMIT: /^[1-9]\d*$/,
+};
+// 文件头默认值不得压过面板里的旧拼写（别名）：默认值写进
+// environ 后核心按新名优先读，面板只填了旧拼写（如
+// SUB_PATH/TG_BOT_TOKEN/HY2_INSECURE）时会被头里的默认
+// 值影子遮住、改了没反应。别名已在环境里就跳过该默认值。
+const ALIAS_OF = {
+    TUNNEL_SECRET: ['ARGO_AUTH', 'TUNNEL_TOKEN'],
+    PUBLIC_HOST: ['ARGO_DOMAIN'], CDN_PROTOCOL: ['ARGO_PROTOCOL'],
+    OFFLINE_MODE: ['DISABLE_ARGO'], UPSTREAM_PROXY: ['TUNNEL_PROXY'],
+    EDGE_HOST: ['CFIP'], EDGE_PORT: ['CFPORT'],
+    ACCESS_TOKEN: ['SUB_TOKEN'], API_PATH: ['SUB_PATH'],
+    API_PATH_SEED: ['SUB_PATH_RANDOM'],
+    EXPORT_FILE: ['SUB_FILE'], EXPORT_TTL: ['SUB_FILE_TTL'],
+    NODE_PREFIX: ['NODE_TAG'],
+    NOTIFY_TOKEN: ['TG_BOT_TOKEN'], NOTIFY_CHAT: ['TG_CHAT_ID'],
+    NOTIFY_ON: ['TG_NOTIFY'], NOTIFY_API: ['TG_API_BASE'],
+    TLS_SNI: ['REALITY_SNI'], TLS_PORT: ['REALITY_PORT'],
+    UDP_SNI: ['HY2_SNI'], UDP_PORT: ['HY2_PORT'],
+    UDP_MASK: ['HY2_OBFS'], UDP_MASK_KEY: ['HY2_OBFS_PWD'],
+    UDP_LAX: ['HY2_INSECURE'], UDP_BRUTAL: ['HY2_BRUTAL'],
+    UDP_UP_MBPS: ['HY2_UP_MBPS'], UDP_DOWN_MBPS: ['HY2_DOWN_MBPS'],
+};
 function applyDefaults() {
     for (const [name, value] of SETTINGS_DEFAULTS) {
-        if (value && !process.env[name]) process.env[name] = value;
+        if (value && !process.env[name] &&
+            !(ALIAS_OF[name] || []).some((a) => process.env[a])) {
+            const pattern = KNOB_PATTERNS[name];
+            if (pattern && !pattern.test(value.trim())) {
+                console.log('Driftline config: ' + name + '=' +
+                    JSON.stringify(value) + ' in the file header is ' +
+                    'not a valid value; ignoring it (set it in the ' +
+                    'panel environment instead)');
+                continue;
+            }
+            process.env[name] = pattern ? value.trim() : value;
+        }
     }
 }
 
@@ -528,14 +570,16 @@ function applyLowMem() {
     }
     if (!lowMemActive()) return false;
     if (!process.env.LOW_MEM) process.env.LOW_MEM = '1';
-    console.log('low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, ' +
-                'CONN_LIMIT 48, at most 2 P)');
+    // 不报具体档位数字：随限额分档，写死一档在更小限额
+    // 上就是撒谎；实际值看核心 diag。
+    console.log('low-memory profile: small-memory target');
     // Node 宿主本身常驻就比 Python 大一截，V8 堆又没有上限：
     // 小内存上优先 Python 启动器，或给 V8 一个上限（不自动
     // re-exec，改启动命令是操作员的决定）。
-    const nodeOptions = process.env.NODE_OPTIONS || '';
-    if (!nodeOptions.includes('--max-old-space-size') &&
-        !process.execArgv.some((a) => a.includes('--max-old-space-size'))) {
+    const capMatch = /--max-old-space-size=(\d+)/
+        .exec(process.execArgv.join(' ') + ' ' +
+            (process.env.NODE_OPTIONS || ''));
+    if (!capMatch || +capMatch[1] > 64) {
         console.log('low-memory profile: Node host has no V8 heap cap; ' +
                     'prefer the Python launcher on small-memory machines, or set ' +
                     'NODE_OPTIONS=--max-old-space-size=32 ' +
@@ -713,7 +757,17 @@ function pickKey(table) {
     }
     return '';
 }
-async function fetchSettings() {
+let fetchSettingsPromise = null;
+function fetchSettings() {
+    // 单飞：并发刷新同写一份 tmp 会交错写坏密封 dat；
+    // 共享在途 Promise，后来者等同一结果。
+    if (!fetchSettingsPromise) {
+        fetchSettingsPromise = fetchSettingsOnce()
+            .finally(() => { fetchSettingsPromise = null; });
+    }
+    return fetchSettingsPromise;
+}
+async function fetchSettingsOnce() {
     if (noEgressHard()) return {}; // 离线模式不出网
     let url;
     try {
@@ -769,8 +823,10 @@ async function fetchSettings() {
     try {
         // 原子写 dat：tmp+fsync+replace，0600，写满检查。
         const dest = path.join(appBase(), 'driftline-settings.dat');
-        const tmp = dest + '.tmp-' + process.pid;
-        const fd = fs.openSync(tmp, 'w', 0o600);
+        // tmp 唯一名 wx：预置符号链接不跟随覆盖。
+        const tmp = dest + '.tmp-' + process.pid + '-' +
+            crypto.randomBytes(4).toString('hex');
+        const fd = fs.openSync(tmp, 'wx', 0o600);
         try { fs.fchmodSync(fd, 0o600); } catch (e) { }
         for (let off = 0; off < blob.length;) {
             off += fs.writeSync(fd, blob, off, blob.length - off);
@@ -1217,14 +1273,17 @@ function stageModule(binPath, name, forceFile) {
     // 的错（调用方按原逻辑处理）。
     let lastErr = null;
     for (const cand of execCandidateDirs([path.dirname(path.resolve(binPath))])) {
-        const staged = path.join(cand,
-            '.' + name + crypto.randomBytes(3).toString('hex'));
-        try {
-            fs.writeFileSync(staged, buf);
-            fs.chmodSync(staged, 0o700);
-            return { path: staged };
-        } catch (e) {
-            lastErr = e;
+        // wx 唯一名：预置符号链接不跟随覆盖操作员文件。
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const staged = path.join(cand,
+                '.' + name + crypto.randomBytes(6).toString('hex'));
+            try {
+                fs.writeFileSync(staged, buf, { flag: 'wx', mode: 0o700 });
+                return { path: staged };
+            } catch (e) {
+                lastErr = e;
+                if (e.code !== 'EEXIST') break;
+            }
         }
     }
     throw lastErr || new Error('stageModule: no writable directory');
@@ -1326,7 +1385,9 @@ function classifyProbe(text) {
 // 只加载、不调用任何导出，核心不会真的启动；探针进程退出即
 // 释放那份镜像。试的路径与主进程一致：staged 是 memfd 就把 fd
 // 作为 fd 3 传给子进程打开 /proc/self/fd/3，是文件就试文件。
-function probeModule(staged) {
+async function probeModule(staged) {
+    // 异步 spawn：同步探针曾冻事件循环最坏 8 秒（隧道模块
+    // 在核心已服务后探针，全站陪冻）。
     let target = staged.path;
     const stdio = ['ignore', 'pipe', 'pipe'];
     if (!target && staged.fd >= 0) {
@@ -1349,40 +1410,52 @@ function probeModule(staged) {
             if (e.code !== 'EEXIST') break;
         }
     }
-    let result = '';
     try {
         const argv = script
             ? [script, target]
             : ['-e', PROBE_SOURCE, target];
-        const proc = spawnSync(process.execPath, argv, {
-            stdio, timeout: 8000, encoding: 'utf8',
-            maxBuffer: 1 << 20,
+        return await new Promise((resolve) => {
+            let out = '';
+            let done = false;
+            const finish = (v) => { if (!done) { done = true; resolve(v); } };
+            let proc;
+            try {
+                proc = spawn(process.execPath, argv, { stdio });
+            } catch (e) { finish(''); return; }
+            const timer = setTimeout(() => {
+                try { proc.kill('SIGKILL'); } catch (e) {}
+                finish('load');
+            }, 8000);
+            proc.stdout.on('data', (d) => {
+                if (out.length < (1 << 20)) out += d;
+            });
+            proc.stderr.on('data', (d) => {
+                if (out.length < (1 << 20)) out += d;
+            });
+            proc.on('error', () => { clearTimeout(timer); finish(''); });
+            proc.on('close', (status, signal) => {
+                clearTimeout(timer);
+                if (signal === 'SIGILL') finish('cpu');
+                else if (signal) finish('load');
+                else if (status !== 0) {
+                    const reason = classifyProbe(out);
+                    debug('probe failed (' + reason + '): ' +
+                          out.trim().slice(0, 300));
+                    finish(reason);
+                } else finish('');
+            });
         });
-        if (proc.signal === 'SIGILL') {
-            result = 'cpu';
-        } else if (proc.signal) {
-            result = 'load';
-        } else if (proc.status !== 0) {
-            const text = (proc.stdout || '') + (proc.stderr || '');
-            result = classifyProbe(text);
-            debug('probe failed (' + result + '): ' +
-                  text.trim().slice(0, 300));
-        }
-    } catch (e) {
-        // 试不了就当作能用——探测本身失败不该阻止加载。
-        result = '';
     } finally {
         if (script) {
             try { fs.unlinkSync(script); } catch (e) { /* 已经没了 */ }
         }
     }
-    return result;
 }
 
-function openModule(binPath, name, probe) {
+async function openModule(binPath, name, probe) {
     const staged = stageModule(binPath, name);
     if (probe) {
-        const reason = probeModule(staged);
+        const reason = await probeModule(staged);
         if (reason) {
             releaseStaged(staged);
             throw new HostIncompatible(reason);
@@ -1449,10 +1522,12 @@ function fetchManifest(refresh) {
 }
 
 async function fetchManifestOnce() {
-    assetsManifest = null;
-    if (noEgressHard()) return null; // 离线模式不出网
+    // 刷新失败保留旧清单：已拿到反证时一次清单故障不能
+    // 把结论洗成"无法校验"放行坏包；首拉失败才未验继续。
+    const previous = assetsManifest;
+    if (noEgressHard()) return previous; // 离线模式不出网
     const url = packManifestUrl();
-    if (!url) return null;
+    if (!url) return previous;
     try {
         const data = JSON.parse((await download(url, 5, MANIFEST_TIMEOUT_MS, 4 << 20)).toString('utf8'));
         const out = Object.create(null);
@@ -1465,8 +1540,13 @@ async function fetchManifestOnce() {
         }
         assetsManifest = out;
     } catch (e) {
-        warnUnverified('assets manifest unavailable (' + e.message + '); continuing unverified');
-        assetsManifest = null;
+        if (!previous) {
+            warnUnverified('assets manifest unavailable (' + e.message + '); continuing unverified');
+        } else {
+            debug('assets manifest refresh failed (' + e.message +
+                  '); keeping previous manifest');
+        }
+        assetsManifest = previous;
     }
     return assetsManifest;
 }
@@ -1517,7 +1597,10 @@ const MANIFEST_TIMEOUT_MS = 15000;
 const SETTINGS_TIMEOUT_MS = 20000;
 
 function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
-                  maxBytes = 64 << 20, authHost = null, authSecure = null) {
+                  maxBytes = 64 << 20, authHost = null, authSecure = null,
+                  deadlineAt = 0) {
+    // 总时限（慢滴供给有界结束），重定向共用同一 deadline。
+    if (!deadlineAt) deadlineAt = Date.now() + 60000;
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
     // MODULE_TOKEN 只发给包源主机：异主机不转发，同主机
@@ -1536,7 +1619,8 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(download(new URL(res.headers.location, url).toString(),
-                    redirects - 1, timeoutMs, maxBytes, authHost, authSecure));
+                    redirects - 1, timeoutMs, maxBytes, authHost, authSecure,
+                    deadlineAt));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1569,7 +1653,11 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
             res.on('error', reject);
         });
         req.on('timeout', () => { req.destroy(new Error('timeout')); });
-        req.on('error', reject);
+        const totalTimer = setTimeout(() =>
+            req.destroy(new Error('download too slow')),
+            Math.max(1, deadlineAt - Date.now()));
+        req.on('error', (e) => { clearTimeout(totalTimer); reject(e); });
+        req.on('close', () => clearTimeout(totalTimer));
     });
 }
 
@@ -1579,7 +1667,7 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
 // 错误的形状和 download() 一致（err.status）。
 function downloadToFile(url, dest, redirects = 5,
                         timeoutMs = DOWNLOAD_TIMEOUT_MS, authHost = null,
-                        authSecure = null) {
+                        authSecure = null, deadlineAt = 0) {
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
     let host = '';
@@ -1596,7 +1684,8 @@ function downloadToFile(url, dest, redirects = 5,
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(downloadToFile(new URL(res.headers.location, url).toString(),
-                    dest, redirects - 1, timeoutMs, authHost, authSecure));
+                    dest, redirects - 1, timeoutMs, authHost, authSecure,
+                    deadlineAt));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1607,8 +1696,22 @@ function downloadToFile(url, dest, redirects = 5,
                 return;
             }
             const hash = crypto.createHash('sha256');
-            // 创建时定 0644：公开分发的内容包，不要 group-write。
-            const out = fs.createWriteStream(dest, { mode: 0o644 });
+            // wx 唯一名由调用方给：预置符号链接不跟随覆盖。
+            const out = fs.createWriteStream(dest,
+                { mode: 0o644, flags: 'wx' });
+            // 总时限按声明大小（64KiB/s 地板）：慢滴有界结束。
+            const declared0 = /^\d+$/.test(
+                res.headers['content-length'] || '')
+                ? +res.headers['content-length'] : 0;
+            if (!deadlineAt) {
+                deadlineAt = Date.now() + (declared0
+                    ? Math.min(900, 180 + declared0 / 65536) * 1000
+                    : 300000);
+            }
+            const totalTimer = setTimeout(() =>
+                req.destroy(new Error('download too slow')),
+                Math.max(1, deadlineAt - Date.now()));
+            req.on('close', () => clearTimeout(totalTimer));
             let total = 0;
             let settled = false;
             const fail = (err) => {
@@ -1839,7 +1942,9 @@ async function ensureLocked(name) {
     let last = null;
     let hashFailures = 0;
     for (let attempt = 0; attempt < FETCH_TRIES; attempt++) {
-        const tmp = dest + '.part';
+        // .part 唯一名：预置符号链接不跟随、双进程不互踩。
+        const tmp = dest + '.part-' + process.pid + '-' +
+            crypto.randomBytes(4).toString('hex');
         try {
             // 流式下到 .part 并边下边算哈希；校验不过删 .part，
             // dest 从头到尾没出现过，和以前整包校验再落盘一致。
@@ -2027,6 +2132,23 @@ function stateOf(lib) {
 // 写 LINK_FAIL=stopped 摘死入口但继续守，恢复时清掉；域名
 // 消失但连接器还在跑（断连重连）先宽限 graceMs，超过才摘。
 // opts 只为测试留口子。
+
+// 连接器报回的域名形状校验（与核心 normalizeRelayHost
+// 同口径）：非法值当没拿到域名，绝不清 LINK_FAIL 把死
+// 入口重新公布（watch 恢复路径此前无校验）。
+function validRelayHost(v) {
+    v = (v || '').trim().replace(/\.+$/, '');
+    if (!v || v.length > 253 || v.toLowerCase() === 'localhost') return '';
+    if (/[ \t\r\n\\@,;:/\?#\[\]]/.test(v)) return '';
+    const labels = v.split('.');
+    if (labels.every((l) => /^\d+$/.test(l))) return '';
+    for (const l of labels) {
+        if (!l || l.length > 63 || l[0] === '-' ||
+            l[l.length - 1] === '-') return '';
+        if (!/^[A-Za-z0-9-]+$/.test(l)) return '';
+    }
+    return v;
+}
 function watchHost(lib, published, opts) {
     const o = opts || {};
     const pollMs = o.pollMs === undefined ? 2000 : o.pollMs;
@@ -2042,7 +2164,7 @@ function watchHost(lib, published, opts) {
         let got = '';
         let state = '';
         try {
-            got = takeCStr(lib, 'cf_host').trim().replace(/\.+$/, '');
+            got = validRelayHost(takeCStr(lib, 'cf_host'));
             state = stateOf(lib);
             errors = 0;
         } catch (e) {
@@ -2259,8 +2381,8 @@ async function main() {
         }
         state.connector = connector;
         state.host = host;
-        if (host) {
-            process.env.PUBLIC_HOST = host.trim().replace(/\.+$/, '');
+        if (validRelayHost(host)) {
+            process.env.PUBLIC_HOST = validRelayHost(host);
             process.env.LINK_FAIL = '';
         } else if (failure) {
             clearPublished();
@@ -2598,7 +2720,7 @@ async function doctor() {
             const staged = stageModule(fpath, 'fetch');
             let reason = '';
             try {
-                reason = probeModule(staged);
+                reason = await probeModule(staged);
             } finally {
                 releaseStaged(staged);
             }

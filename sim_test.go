@@ -281,12 +281,18 @@ func TestSimStateDeletion(t *testing.T) {
 	sa := bootNoEnv()
 	_ = os.RemoveAll(stateDir)
 	sb := bootNoEnv()
-	t.Logf("no-UUID-env derived uuid: bootA=%s bootB=%s (same SERVER_IP=%s)", sa.uuid, sb.uuid, simIP)
-	if sa.uuid != sb.uuid {
-		t.Fatalf("derived UUID not deterministic across wipe with same panel IP")
+	t.Logf("no-UUID-env uuid: bootA=%s bootB=%s (same SERVER_IP=%s)", sa.uuid, sb.uuid, simIP)
+	// fix6 (hunt7 P1-13): wiping state mints a NEW random
+	// identity; same IP must not reproduce the old UUID
+	// (it doubled as the HY2 password).
+	if sa.uuid == sb.uuid {
+		t.Fatalf("UUID deterministic across wipe with same panel IP: %q", sa.uuid)
 	}
-	if sa.uuid == simUUID {
-		t.Fatalf("derived UUID equals the fake env UUID (should differ)")
+	if !isValidUUIDv4(sa.uuid) || !isValidUUIDv4(sb.uuid) {
+		t.Fatalf("wiped-state uuids not valid v4: %q %q", sa.uuid, sb.uuid)
+	}
+	if sa.uuid == simUUID || sb.uuid == simUUID {
+		t.Fatalf("random UUID equals the fake env UUID (should differ)")
 	}
 	// restore env UUID for any later test in this package run
 	t.Setenv("UUID", simUUID)

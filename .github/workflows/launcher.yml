@@ -18,7 +18,7 @@ concurrency:
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
     paths:
       - 'launcher/**'
       # 所有检查脚本，再去掉那几个必须加载产物才能跑的。它们由 main.yml 负责，
@@ -180,7 +180,7 @@ jobs:
           python3 tools/check_workflow_secrets.py
           python3 tools/check_dependency_pins.py
           python3 tools/check_source_credentials.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files
 
       - name: Probe face checklist (fallback routes/assets)
         run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher
@@ -192,25 +192,25 @@ jobs:
         # tools/check_*.js and fails if any of them is not actually invoked
         # in main.yml or launcher.yml. A new check script that is not wired
         # into a step fails here instead of rotting. Stdlib only, no pip.
-        run: python3 tools/ci_check_coverage.py
+        run: python3 tools/check_tracked_files.py && python3 tools/ci_check_coverage.py
 
   release:
     name: Publish launcher bundle
     # 启动器改动不触发 main 全量构建；没有自己的发布 job，
     # 启动器修复就滞后到下次引擎发布（bug-hunt4 第14队）。
-    # 只认 push 到 main/master（门禁精确白名单），手动/PR
+    # 只认 push 到 main（门禁精确白名单），手动/PR
     # 构建绝不覆盖 latest。包内含每种 Node 形态的
     # package-lock.json：部署随行锁文件，npm 不再现场解析
     # 未钉传递依赖（check_dependency_pins 盯住随行清单）。
     needs: [launcher]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
       # 与 main.yml release 同组互斥（同抢 latest）。
-      group: latest-release-${{ github.ref }}
+      group: latest-release-launcher
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -221,8 +221,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/release_freshness.py launcher.yml
+      - name: Release freshness recheck (TOCTOU before publish)
+        id: fresh2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_freshness.py launcher.yml
+
       - name: Bundle launchers with lockfiles and publish to latest
-        if: steps.fresh.outputs.fresh == 'true'
+        if: steps.fresh.outputs.fresh == 'true' && steps.fresh2.outputs.fresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -229,8 +229,13 @@ Telegram 两个输入框默认就是空的，留空使用内置默认；直接�
   * 非代理 HTTP 请求回落到内置的 *Driftline* 纵版射击游戏：单人 canvas 游戏（`/`，战斗机打无人机波次与每五波一艘的主力舰，含强化道具、粒子与星空视差；玩法改编自 izag8216 的 pimenta，MIT 许可，署名在页面脚本与关于页）、排行榜（`/leaderboard`）、关于页（`/about`），JSON API（`/api/status`、`/api/rooms`、`/api/leaderboard`、`/api/assets`（资产包清单）、`POST /api/score`），公开健康检查（`/health`、`/healthz`、`/ping` 返回 JSON），以及 `/favicon.ico`、`/robots.txt`。响应头 `Server: Driftline/1.0`，没有 ETag / Last-Modified / Range / Alt-Svc 这类静态站痕迹；未知路由是游戏自己的 404 页，`OPTIONS` 返回 200，其余不支持的方法 405。
   * 分数提交有 6 次/分钟限流、名字转义防 XSS、分数钳制在 0–1,000,000、排行榜保留前 100 名并持久化到 `.local/state/driftline.json`；新部署排行榜是空的，没有种子分数。
   * 启动器退役后磁盘上留下的就是同一套游戏的独立服务器（Python / Node 版），重启后跑起来的仍是 Driftline，覆盖文件不回拨 mtime。
-* **持久化派生身份**
-  * UUID 基于容器特征派生或从 `config.env` 读取，持久化在运行目录，重启后节点配置不变。
+* **持久化身份（随机生成，不可由地址推算）**
+  * UUID 首次启动时随机生成（或用面板变量 `UUID` 固定），持久化在运行目录，
+    重启后节点配置不变。它不再由服务器 IP/域名派生——旧版派生值同时是
+    HY2 密码，知道 IP:端口就能离线算出直连。升级后旧的 IP 派生身份会在
+    首次启动时自动轮换成随机值：订阅与节点里的 UUID 随之变化，客户端需
+    重新导入订阅；面板变量里显式填的 `UUID` 不受影响。删掉状态文件同样
+    会生成新身份，旧订阅随即失效。
 
 ---
 

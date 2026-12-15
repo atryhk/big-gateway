@@ -107,3 +107,13 @@ _rollback_counter
 session.dat
 reach.dat
 media.dat
+
+# 原子写临时名（CreateTemp/.tmp-<pid>-<rand>/.part-<pid>-<rand>/
+# .<name>.s-* 密封临时）：崩溃残留永不入仓
+.*.tmp-*
+*.tmp-*
+.*.s-*
+.driftline-*.tmp
+net-manifest-record.tmp-*
+*.part-*
+*.part

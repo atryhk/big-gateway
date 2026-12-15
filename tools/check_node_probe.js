@@ -71,11 +71,16 @@ check('HostIncompatible is an Error', err instanceof Error, true);
 // 5. probeModule 在没有任何可加载目标时不该抛，只返回空串或原因。
 delete process.env.DEBUG_LOG;
 delete process.env.CPU_COMPAT;
-const result = launcher.probeModule({ fd: -1, path: '/nonexistent/x.so', buf: Buffer.alloc(0) });
-check('probeModule returns a string', typeof result, 'string');
-check('probeModule does not claim cpu for a missing file', result === 'cpu', false);
-
-delete process.env.GODEBUG;
-delete process.env.CPU_COMPAT;
-console.log('\n%d failed', failed);
-process.exit(failed ? 1 : 0);
+// probeModule 是 async（fix6 D组分块读 fd）：await 后才是原因串。
+launcher.probeModule({ fd: -1, path: '/nonexistent/x.so', buf: Buffer.alloc(0) })
+    .then((result) => {
+        check('probeModule returns a string', typeof result, 'string');
+        check('probeModule does not claim cpu for a missing file', result === 'cpu', false);
+    })
+    .catch((e) => { check('probeModule does not throw', String(e), ''); })
+    .finally(() => {
+        delete process.env.GODEBUG;
+        delete process.env.CPU_COMPAT;
+        console.log('\n%d failed', failed);
+        process.exit(failed ? 1 : 0);
+    });

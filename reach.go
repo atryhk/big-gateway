@@ -741,6 +741,12 @@ func (s *runtimeState) recordRebuildSuccess() {
 // it supersedes -- holding the lock across the build
 // deadlocked exactly that path.
 func (s *runtimeState) applyForm(manual bool) reachForm {
+	if s.reachStopped() {
+		// rt1 latch: a late console save / watchdog apply must
+		// not drive the connector or rebuild behind a stopped
+		// runtime (driveConnector had no stopped check).
+		return s.currentForm()
+	}
 	r := s.reach()
 	r.formApplyMu.Lock()
 	in := s.currentFormInput()
@@ -1388,12 +1394,18 @@ func (s *runtimeState) connectorWatchdog() {
 			return
 		}
 		r.connectorStableSince = time.Time{}
-		if reason == "" || up {
+		if up {
+			// Warming over a live (temporary-host) link: no
+			// escalation, the registration already happened.
 			r.warmingSince = time.Time{}
 			r.mu.Unlock()
 			return
 		}
-		// Warming with no live tunnel: start the clock,
+		// Warming -- or an empty reason with no live tunnel
+		// (classic watch cleared LINK_FAIL but the core never
+		// adopted the hostname, e.g. a malformed fixed name):
+		// start the clock. The empty shape used to clear the
+		// clock every tick and sit silently dead forever.
 		// escalate to restart past the timeout (backoff
 		// ladder between escalations). A wedged thin
 		// connector restarts on this; a classic one gets
@@ -1424,19 +1436,36 @@ func (s *runtimeState) connectorWatchdog() {
 	r.mu.Lock()
 	r.warmingSince = time.Time{}
 	r.mu.Unlock()
-	if hardConnectorFailure(reason) || reason == "off" {
+	if reason == "off" || (hardConnectorFailure(reason) && reason != "refused") {
 		return
 	}
 	if in.intent.explicitOff {
 		return // explicit off: watchdog never re-asserts on
 	}
+	// "refused" mixes verify failures with transient supply
+	// shapes (CDN publish-window skew, a 403/451, a digest
+	// mismatch on a truncated download). It stays hard for
+	// publishing, but the watchdog retries it on a long
+	// backoff instead of leaving the tunnel dead until a
+	// manual toggle: first sighting only schedules (the
+	// failure just happened), then restart at >=15m,
+	// escalating to the ladder's 1h cap.
 	r.mu.Lock()
 	if now.Before(r.connectorNextTry) {
 		r.mu.Unlock()
 		return
 	}
+	if reason == "refused" && r.connectorAttempt == 0 {
+		r.connectorAttempt = 1
+		r.connectorNextTry = now.Add(15 * time.Minute)
+		r.mu.Unlock()
+		return
+	}
 	r.connectorAttempt++
 	base := backoffFor(r.connectorAttempt)
+	if reason == "refused" && base < 15*time.Minute {
+		base = 15 * time.Minute
+	}
 	jitter := time.Duration(now.UnixNano() % int64(base/5+1)) // 0..20%
 	if now.UnixNano()%2 == 0 {
 		jitter = -jitter
@@ -1549,32 +1578,46 @@ func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
-		s.reconcileReach()
-		s.connectorWatchdog()
-		if s.tunnelIntent().offline {
-			continue
-		}
-		r := s.reach()
-		r.mu.Lock()
-		stale := r.egress == "" || r.now().Sub(r.egressAt) > time.Hour
-		r.mu.Unlock()
-		if stale && s.manualNodeHost() == "" {
-			if class, _ := s.allocInfo(); class != allocPublic && class != allocHostname {
-				eg := ""
-				if r.egressFn != nil {
-					eg = r.egressFn()
-				} else {
-					eg = s.egressIP()
-				}
-				r.mu.Lock()
-				if eg != "" {
-					r.egress = eg
-				}
-				r.egressAt = r.now()
-				r.mu.Unlock()
-				if eg != "" {
-					go s.refreshSubscription()
-				}
+		s.connectorLoopTick()
+	}
+}
+
+// connectorLoopTick is one minute of periodic reach work.
+func (s *runtimeState) connectorLoopTick() {
+	s.reconcileReach()
+	s.connectorWatchdog()
+	// Adopt a classic connector's hostname change/death
+	// within one tick: the classic watch only writes the
+	// environ and cannot trigger a refresh, and the
+	// core's own refresh ticker idles at 10 minutes once
+	// settled (TG off, the default, masked nothing), so
+	// a renamed/dead tunnel stayed published that long.
+	// refreshSubscription is local bookkeeping
+	// (ingressCandidate does no network I/O).
+	s.refreshSubscription()
+	if s.tunnelIntent().offline {
+		return
+	}
+	r := s.reach()
+	r.mu.Lock()
+	stale := r.egress == "" || r.now().Sub(r.egressAt) > time.Hour
+	r.mu.Unlock()
+	if stale && s.manualNodeHost() == "" {
+		if class, _ := s.allocInfo(); class != allocPublic && class != allocHostname {
+			eg := ""
+			if r.egressFn != nil {
+				eg = r.egressFn()
+			} else {
+				eg = s.egressIP()
+			}
+			r.mu.Lock()
+			if eg != "" {
+				r.egress = eg
+			}
+			r.egressAt = r.now()
+			r.mu.Unlock()
+			if eg != "" {
+				go s.refreshSubscription()
 			}
 		}
 	}

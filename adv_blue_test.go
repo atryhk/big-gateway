@@ -58,10 +58,14 @@ func TestDerivedSubPathNotDerivableFromIP(t *testing.T) {
 	t.Setenv("API_PATH_SEED", "")
 
 	first := boot()
-	// The UUID is the IP-derived one (no env pin, no state file yet).
-	wantUUID := uuidFromSeed("ip|" + simIP)
-	if first.uuid != wantUUID {
-		t.Fatalf("uuid = %q, want IP-derived %q", first.uuid, wantUUID)
+	// fix6: identity is random per deployment, never derived
+	// from the public IP (hunt7 P1-13: IP-derived UUID doubled
+	// as the HY2 password, computable offline from IP:port).
+	if !isValidUUIDv4(first.uuid) {
+		t.Fatalf("uuid = %q, want valid v4", first.uuid)
+	}
+	if first.uuid == uuidFromSeed("ip|"+simIP) {
+		t.Fatalf("uuid is IP-derived: %q", first.uuid)
 	}
 	if first.subPath != "zhkarc" {
 		t.Fatalf("default subPath = %q, want fixed default", first.subPath)
@@ -70,6 +74,9 @@ func TestDerivedSubPathNotDerivableFromIP(t *testing.T) {
 		t.Fatalf("default subPath is empty")
 	}
 	second := boot()
+	if second.uuid != first.uuid {
+		t.Fatalf("uuid moved across restart: %q -> %q", first.uuid, second.uuid)
+	}
 	if second.subPath != first.subPath {
 		t.Fatalf("subPath moved across restart: %q -> %q", first.subPath, second.subPath)
 	}

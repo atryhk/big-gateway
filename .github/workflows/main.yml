@@ -5,7 +5,7 @@ name: Build runtime
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
     # Build only when something that ends up inside the artifacts changes.
     #
     # The launchers are deliberately absent: app.py and index.js are uploaded by
@@ -46,6 +46,11 @@ on:
       - 'tools/check_workflow_paths.py'
       - 'tools/check_workflow_secrets.py'
       - 'tools/check_source_credentials.py'
+      - 'tools/check_tracked_files.py'
+      - 'tools/check_dependency_pins.py'
+      - 'tools/check_probe_face.py'
+      - 'tools/shadow_ledger.py'
+      - 'tools/golden/**'
       - 'tools/check_tls_not_rate_limited.py'
       - 'tools/check_woff2.py'
       - 'tools/check_woff2_boot.py'
@@ -219,10 +224,15 @@ jobs:
           node tools/check_node_probe.js
           python3 tools/check_no_backdate.py
           python3 tools/check_comments_zh.py
+          # 跨 workflow 红灯拦发布（hunt7 第14队）：launcher
+          # 独有门在 main gate 同跑，launcher 红 main 不照发。
+          python3 tools/check_dependency_pins.py
+          python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden
+          python3 tools/check_tracked_files.py
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
           python3 tools/check_source_credentials.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -1555,7 +1565,7 @@ jobs:
     concurrency:
       # 与 launcher.yml 的 release 同组互斥：两边同抢 latest
       # 时串行，绝不交错上传。
-      group: latest-release-${{ github.ref }}
+      group: latest-release-main
       cancel-in-progress: false
     # Every variant publishes on main.
     #
@@ -1567,9 +1577,7 @@ jobs:
     # gating the release on it would mean nothing ever shipped.
     # 只发布 push 构建：手动 dispatch 是定制构建，产物只留 artifact，
     # 绝不覆盖公开 latest/pack（秘密输入已删，这里再加一道事件门）。
-    if: >-
-      github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     runs-on: ubuntu-22.04
@@ -1608,8 +1616,14 @@ jobs:
           name: helpers
           path: artifacts
 
+      - name: Release freshness recheck (TOCTOU before latest)
+        id: fresh2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_freshness.py main.yml
+
       - name: Publish Release
-        if: steps.fresh.outputs.fresh == 'true'
+        if: steps.fresh.outputs.fresh == 'true' && steps.fresh2.outputs.fresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1696,7 +1710,8 @@ jobs:
           else
             # First run ever: create the (empty) release, assets follow below.
             gh release create latest --title "runtime latest" \
-              --notes "obfuscated runtime artifacts; default.c7 carries the container key."
+              --notes "obfuscated runtime artifacts; default.c7 carries the container key." \
+              || gh release view latest >/dev/null
           fi
           # Upload one file at a time, with retries. --clobber deletes the
           # old asset before uploading the new one, so a failed upload would
@@ -1744,8 +1759,14 @@ jobs:
       # by tools/signing_policy.json (declared empty-key period
       # publishes unsigned with a summary warning; required or a
       # previously signed pack refuses).
+      - name: Release freshness recheck (TOCTOU before pack)
+        id: fresh3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_freshness.py main.yml
+
       - name: Publish to the pack repository
-        if: steps.fresh.outputs.fresh == 'true'
+        if: steps.fresh.outputs.fresh == 'true' && steps.fresh3.outputs.fresh == 'true'
         env:
           EDGE_TOKEN: ${{ secrets.EDGE_TOKEN }}
           MANIFEST_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY }}

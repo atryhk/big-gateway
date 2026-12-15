@@ -184,7 +184,9 @@ func TestAuditPersistFailureRollsBack(t *testing.T) {
 // P1-7: legacy sentinel keys are noticed and stripped on persist.
 func TestAuditLegacyKeysMigrated(t *testing.T) {
 	s := reachTestState(t)
+	s.mu.Lock()
 	s.envOverrides["DIRECT_MODE"] = "relay"
+	s.mu.Unlock()
 	_, _, status := s.reachConsoleParts("/x", "csrf")
 	if !strings.Contains(status, "旧设置") || !strings.Contains(status, "已废弃") {
 		t.Fatalf("legacy notice missing: %s", status)

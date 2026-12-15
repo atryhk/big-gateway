@@ -26,27 +26,31 @@ func TestUUIDEnvOverride(t *testing.T) {
 	}
 	t.Logf("case1 env-override: uuid=%s, both nodes carry it", s1.uuid)
 
-	// Case 2: UUID env unset -> UUID is derived from the (fake) panel IP,
-	// stable across boots, and different from the override.
+	// Case 2 (fix6): UUID env unset -> fresh random v4 identity,
+	// NOT derived from the panel IP (hunt7 P1-13), different
+	// from the override and from the old IP derivation.
 	s2 := simBoot(t, map[string]string{"UUID": "", "SERVER_IP": otherIP})
 	s2.serverIP = otherIP
-	want := uuidFromSeed("ip|" + otherIP)
-	if s2.uuid != want {
-		t.Fatalf("no env UUID: got uuid %q, want derived %q", s2.uuid, want)
+	if !isValidUUIDv4(s2.uuid) {
+		t.Fatalf("no env UUID: got uuid %q, want valid v4", s2.uuid)
+	}
+	if s2.uuid == uuidFromSeed("ip|"+otherIP) {
+		t.Fatalf("no env UUID: uuid is IP-derived %q", s2.uuid)
 	}
 	if s2.uuid == override {
-		t.Fatalf("no env UUID: derived uuid equals the override (override leaked)")
+		t.Fatalf("no env UUID: uuid equals the override (override leaked)")
 	}
 	nodes2 := simDecode(t, s2)
-	if !strings.Contains(nodes2[0], want) || !strings.Contains(nodes2[1], want) {
-		t.Fatalf("no env UUID: subscription nodes do not carry derived uuid:\n%s", strings.Join(nodes2, "\n"))
+	if !strings.Contains(nodes2[0], s2.uuid) || !strings.Contains(nodes2[1], s2.uuid) {
+		t.Fatalf("no env UUID: subscription nodes do not carry uuid:\n%s", strings.Join(nodes2, "\n"))
 	}
-	// Re-boot with the same IP: derived UUID must be identical.
+	// A fresh state (simBoot uses a fresh dir) mints a fresh
+	// identity even with the same IP: no offline recomputation.
 	s3 := simBoot(t, map[string]string{"UUID": "", "SERVER_IP": otherIP})
 	s3.serverIP = otherIP
-	if s3.uuid != want {
-		t.Fatalf("no env UUID: second boot uuid %q != first %q", s3.uuid, want)
+	if s3.uuid == s2.uuid {
+		t.Fatalf("no env UUID: fresh-state boot reused uuid %q (deterministic?)", s3.uuid)
 	}
-	t.Logf("case2 ip-derived: uuid=%s stable across boots, differs from override", s2.uuid)
+	t.Logf("case2 random identity: uuid=%s, fresh state differs, differs from override", s2.uuid)
 	_ = base64.StdEncoding
 }

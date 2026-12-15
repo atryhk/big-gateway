@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -92,6 +93,22 @@ type driftlineState struct {
 	presenceKeys map[string]int
 	presenceIPs  map[string]int
 	presenceAnon int
+	// presenceIPKeys refcounts distinct presence keys per
+	// client address, and presenceAnonIPs keyless sockets per
+	// address: one source holding 24 distinct keys (or keyless
+	// sockets) used to spend the whole non-reserve room and
+	// refuse every later legitimate session. Distinct pilots
+	// per address are capped like homepage creation is.
+	presenceIPKeys  map[string]map[string]int
+	presenceAnonIPs map[string]int
+	// scorePersistMu serialises board file writes, which now
+	// happen outside mu (a double fsync under mu stalled
+	// sessions, presence and relay admission on a slow panel
+	// disk). scoreGen/scorePersistedGen stop an older snapshot
+	// landing after a newer one and regressing the file.
+	scorePersistMu    sync.Mutex
+	scoreGen          int64
+	scorePersistedGen int64
 	// loadedDirs remembers directories already merged, so
 	// switching state dir back and forth cannot re-merge (and
 	// duplicate) the same board.
@@ -148,6 +165,13 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	if dir == "" {
 		return
 	}
+	// scorePersistMu before mu, the one lock order every
+	// board writer follows: addScoreState snapshots under mu,
+	// releases it, then writes under scorePersistMu, so the
+	// load-time persist here cannot interleave with (or be
+	// overwritten by) an older in-flight snapshot.
+	st.scorePersistMu.Lock()
+	defer st.scorePersistMu.Unlock()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.loadedDir == dir {
@@ -204,8 +228,12 @@ func (st *driftlineState) ensureLoaded(dir string) {
 			_ = os.Chmod(bad, 0600)
 		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	raw, err := readScoreFile(path)
+	if err == errScoreBoardTooLarge {
+		// Oversize is corrupt, not transient: fall through to
+		// the quarantine + .bak path below with no rows.
+		raw, err = nil, nil
+	} else if err != nil {
 		if !os.IsNotExist(err) {
 			markPending() // transient: retry, never overwrite
 			return
@@ -217,7 +245,7 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		// recovery copy before anyone looked at it. A .bak
 		// that exists but cannot be read right now is
 		// transient, not corrupt: keep it and retry.
-		bak, berr := os.ReadFile(path + ".bak")
+		bak, berr := readScoreFile(path + ".bak")
 		switch {
 		case berr == nil:
 			if rows, ok := parseScoreBoard(bak); ok {
@@ -226,6 +254,8 @@ func (st *driftlineState) ensureLoaded(dir string) {
 				_ = st.persistLocked(dir)
 				return
 			}
+			quarantine(path + ".bak")
+		case berr == errScoreBoardTooLarge:
 			quarantine(path + ".bak")
 		case !os.IsNotExist(berr):
 			markPending()
@@ -244,7 +274,7 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		// and overwrite the evidence. A corrupt .bak gets the
 		// same treatment, not a silent overwrite on first save.
 		quarantine(path)
-		bak, berr := os.ReadFile(path + ".bak")
+		bak, berr := readScoreFile(path + ".bak")
 		switch {
 		case berr == nil:
 			if brows, bok := parseScoreBoard(bak); bok {
@@ -253,6 +283,8 @@ func (st *driftlineState) ensureLoaded(dir string) {
 				_ = st.persistLocked(dir)
 				return
 			}
+			quarantine(path + ".bak")
+		case berr == errScoreBoardTooLarge:
 			quarantine(path + ".bak")
 		case !os.IsNotExist(berr):
 			markPending()
@@ -265,11 +297,44 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	markLoaded()
 }
 
+// driftlineBoardMaxBytes bounds a board file read: 100 kept
+// rows marshal to a few KiB, so 256 KiB is generous headroom
+// for hand-edited boards while a pre-placed multi-MB file
+// cannot be read whole (and parsed row by row, holding mu)
+// at startup on a 128 MB box. Oversize reads as corrupt:
+// quarantined, .bak tried, evidence kept.
+const driftlineBoardMaxBytes = 256 << 10
+
+var errScoreBoardTooLarge = &scoreBoardTooLargeError{}
+
+type scoreBoardTooLargeError struct{}
+
+func (*scoreBoardTooLargeError) Error() string { return "score board too large" }
+
+func readScoreFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, driftlineBoardMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > driftlineBoardMaxBytes {
+		return nil, errScoreBoardTooLarge
+	}
+	return raw, nil
+}
+
 // parseScoreBoard parses driftline.json tolerantly per row: a
 // float score, a string score or one malformed row must not
 // discard the whole board (a single 123.5 used to zero it).
 // ok=false only when the document shape itself is unusable.
 func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
+	if len(raw) > driftlineBoardMaxBytes {
+		return nil, false
+	}
 	var doc struct {
 		Scores []json.RawMessage `json:"scores"`
 	}
@@ -310,6 +375,19 @@ func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
 			Score: clampScore(score),
 			At:    int64(at),
 		})
+		// Bounded selection: a hand-amplified board must not
+		// materialise every row before the 100-row trim.
+		// Periodically keep only the current top rows; the
+		// final merge sorts and trims exactly.
+		if len(rows) >= 1024 {
+			sort.SliceStable(rows, func(i, j int) bool {
+				if rows[i].Score != rows[j].Score {
+					return rows[i].Score > rows[j].Score
+				}
+				return rows[i].At < rows[j].At
+			})
+			rows = rows[:driftlineScoreKeep]
+		}
 	}
 	return rows, true
 }
@@ -336,19 +414,23 @@ func scoreNumber(v interface{}) (int, bool) {
 	return 0, false
 }
 
-// mergeScoresLocked adds rows not already present (exact
-// name/score/at), so a directory switch or a .bak restore can
-// never duplicate entries. Caller holds st.mu.
+// mergeScoresLocked adds rows beyond the copies already held
+// (exact name/score/at, counted with multiplicity), so a
+// directory switch or a .bak restore can never duplicate
+// entries -- while legitimate duplicate rows (same pilot,
+// same score, same second, submitted twice) survive a
+// restart instead of collapsing to one. Caller holds st.mu.
 func (st *driftlineState) mergeScoresLocked(rows []scoreEntry) {
-	seen := make(map[scoreEntry]bool, len(st.scores))
+	held := make(map[scoreEntry]int, len(st.scores))
 	for _, e := range st.scores {
-		seen[e] = true
+		held[e]++
 	}
 	for _, e := range rows {
-		if !seen[e] {
-			st.scores = append(st.scores, e)
-			seen[e] = true
+		if held[e] > 0 {
+			held[e]--
+			continue
 		}
+		st.scores = append(st.scores, e)
 	}
 	st.sortScoresLocked()
 }
@@ -430,29 +512,54 @@ func (st *driftlineState) addScoreState(dir, name string, score int, at int64) (
 			after++
 		}
 	}
-	persisted := st.persistLocked(dir)
-	st.mu.Unlock()
-	// Trimmed straight off a full board is not saved, however
-	// well the (entry-less) board reached disk.
 	saved := after > before
-	return entry, saved, persisted && saved
-}
-
-// persistLocked writes the board atomically: a sibling temp file renamed
-// over driftline.json, so a crash mid-write leaves the previous board.
-// It reports whether the board is on disk afterwards; an empty dir
-// counts as persisted (in-memory operation, see addScore). Caller holds
-// st.mu.
-func (st *driftlineState) persistLocked(dir string) bool {
+	if !saved {
+		// Trimmed straight off a full board: the board is
+		// byte-identical to before, so there is nothing to
+		// write. The old shape rewrote and double-fsynced
+		// the whole board (under mu) for a no-op, and the
+		// caller then logged a store failure for it.
+		st.mu.Unlock()
+		return entry, false, false
+	}
 	if dir == "" {
-		return true
+		st.mu.Unlock()
+		return entry, true, true // in-memory by design
 	}
 	if st.loadPending[dir] {
-		return false // never overwrite a board we failed to read
+		st.mu.Unlock()
+		return entry, true, false // never overwrite an unread board
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return false
+	raw := st.marshalScoresLocked()
+	st.scoreGen++
+	gen := st.scoreGen
+	st.mu.Unlock()
+	if raw == nil {
+		return entry, true, false
 	}
+	// File IO outside mu: sessions, presence and relay
+	// admission no longer queue behind a slow disk's fsyncs.
+	// scorePersistMu + the generation check keep snapshots
+	// landing in order.
+	st.scorePersistMu.Lock()
+	defer st.scorePersistMu.Unlock()
+	if gen <= st.scorePersistedGen {
+		return entry, true, true // a newer board already landed
+	}
+	if !writeScoreBoard(dir, raw) {
+		return entry, true, false
+	}
+	st.scorePersistedGen = gen
+	st.mu.Lock()
+	st.notePersistedLocked(dir)
+	st.mu.Unlock()
+	return entry, true, true
+}
+
+// marshalScoresLocked renders the board file bytes. Caller
+// holds st.mu; nil on marshal failure (unreachable for this
+// shape, but never write a partial board).
+func (st *driftlineState) marshalScoresLocked() []byte {
 	scores := st.scores
 	if scores == nil {
 		scores = []scoreEntry{}
@@ -461,22 +568,73 @@ func (st *driftlineState) persistLocked(dir string) bool {
 		Scores []scoreEntry `json:"scores"`
 	}{Scores: scores})
 	if err != nil {
+		return nil
+	}
+	return append(raw, '\n')
+}
+
+// notePersistedLocked records a successful board write.
+// Caller holds st.mu.
+func (st *driftlineState) notePersistedLocked(dir string) {
+	st.loadedPath = filepath.Join(dir, driftlineStateFile)
+	st.loadedDir = dir
+	if st.loadedDirs == nil {
+		st.loadedDirs = map[string]bool{}
+	}
+	st.loadedDirs[dir] = true
+}
+
+// persistLocked writes the board atomically: a sibling temp file renamed
+// over driftline.json, so a crash mid-write leaves the previous board.
+// It reports whether the board is on disk afterwards; an empty dir
+// counts as persisted (in-memory operation, see addScore). Caller holds
+// st.mu and scorePersistMu (the ensureLoaded load path; submissions
+// write outside mu via addScoreState).
+func (st *driftlineState) persistLocked(dir string) bool {
+	if dir == "" {
+		return true
+	}
+	if st.loadPending[dir] {
+		return false // never overwrite a board we failed to read
+	}
+	raw := st.marshalScoresLocked()
+	if raw == nil || !writeScoreBoard(dir, raw) {
+		return false
+	}
+	st.scoreGen++
+	st.scorePersistedGen = st.scoreGen
+	st.notePersistedLocked(dir)
+	return true
+}
+
+// writeScoreBoard lands raw as driftline.json plus its .bak
+// mirror, each via a unique O_EXCL temp file renamed over the
+// target (a fixed .tmp-<pid> name followed a pre-planted
+// symlink and collided between writers). fsync before rename:
+// without it a power loss could rename an empty/partial file
+// over the good board. A failed .bak does not un-save the
+// main file. No st.mu is held here.
+func writeScoreBoard(dir string, raw []byte) bool {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
 	}
 	path := filepath.Join(dir, driftlineStateFile)
 	write := func(target string) bool {
-		tmp := target + ".tmp-" + strconv.Itoa(os.Getpid())
-		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		f, err := os.CreateTemp(dir, ".driftline-*.tmp")
 		if err != nil {
 			return false
 		}
-		if _, err := f.Write(append(raw, '\n')); err != nil {
+		tmp := f.Name()
+		if _, err := f.Write(raw); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return false
 		}
-		// fsync before rename: without it a power loss could
-		// rename an empty/partial file over the good board.
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return false
+		}
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
@@ -495,19 +653,11 @@ func (st *driftlineState) persistLocked(dir string) bool {
 	if !write(path) {
 		return false
 	}
-	// .bak mirrors the last good board (the About page promises
-	// it); a failed backup does not un-save the main file.
 	_ = write(path + ".bak")
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
-	st.loadedPath = path
-	st.loadedDir = dir
-	if st.loadedDirs == nil {
-		st.loadedDirs = map[string]bool{}
-	}
-	st.loadedDirs[dir] = true
 	return true
 }
 
@@ -725,6 +875,51 @@ func (st *driftlineState) countLocked(now time.Time, includePresence bool) int {
 		n = driftlineCapacity
 	}
 	return n
+}
+
+// countForAdmissionLocked is countLocked for new-session
+// admission, with the UDP contribution capped at the relay
+// reserve size: UDP sources are spoofable and a join costs
+// one packet per TTL, so 24 forged joins used to refuse
+// every legitimate new web session while the room sat empty.
+// The displayed count stays the honest union; admission
+// simply refuses to let the cheapest signal spend the room.
+func (st *driftlineState) countForAdmissionLocked(now time.Time) int {
+	sessions := 0
+	for k, seen := range st.sessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.sessions, k)
+			continue
+		}
+		sessions++
+	}
+	udp := 0
+	for k, seen := range st.udpSessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.udpSessions, k)
+			continue
+		}
+		udp++
+	}
+	if udp > relayReserveSlots {
+		udp = relayReserveSlots
+	}
+	n := sessions
+	if presence := len(st.presenceKeys) + st.presenceAnon; presence > n {
+		n = presence
+	}
+	n += udp + st.relaySockets
+	if n > driftlineCapacity {
+		n = driftlineCapacity
+	}
+	return n
+}
+
+// sessionLiveLocked reports a live lobby session for key.
+// Caller holds st.mu.
+func (st *driftlineState) sessionLiveLocked(key string, now time.Time) bool {
+	seen, ok := st.sessions[key]
+	return ok && now.Sub(seen) <= driftlineSessionTTL
 }
 
 // udpJoin registers (or refreshes) one UDP game client in the

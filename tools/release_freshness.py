@@ -12,6 +12,12 @@ max(pack+1, run_id*100+attempt) 仍铸新高计数，但内容是旧
 产物内容不变，仍可发布；改了触发面文件则已被新 run
 取代，跳过发布（fresh=false，workflow 写 summary）；
 compare 失败/分叉/文件数截断一律 fail-closed 跳过。
+rename 取 filename+previous_filename 双名判定（中间提交把
+触发文件改名走不能误判 fresh，bug-hunt7 第14队）；空文件名
+条目 fail-closed。路径表解析认单/双/无引号、尾注释、流式
+列表与任意缩进，且 check_workflow_secrets 把解析结果与
+YAML push.paths 逐项对账，部分丢失即红。发布 job 在 pack
+步前以 fresh2 复查一次，堵 TOCTOU 窗口。
 
 用法（workflow release/publish job 内，GH_TOKEN 只在该
 job 出现）：
@@ -30,29 +36,63 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _unquote(item):
+    item = item.strip().rstrip(",").strip()
+    if len(item) >= 2 and item[0] == item[-1] and item[0] in "'\"":
+        return item[1:-1]
+    return item
+
+
 def load_patterns(workflow, root=ROOT):
     """push.paths 清单（极简文本解析：release job 在 pip 安装
-    前就要跑本门，不依赖 PyYAML）。只认本仓 workflow 的
-    固定缩进形态，解析不出返回空表（decide 侧 fail-closed
-    由调用方查空）。"""
+    前就要跑本门，不依赖 PyYAML）。
+
+    认本仓形态的合理变体：单/双/无引号、行尾注释、任意缩进、
+    流式 paths: [...]。旧版只认 6 空格+单引号+无注释，改个
+    引号或加注释 pattern 就静默消失、旧 run 误判 fresh
+    （hunt7 P2-1）。解析结果另由 check_workflow_secrets 与
+    YAML 真 paths 对账，漂移即红；解析不出返回空表，
+    decide 侧 fail-closed 由调用方查空。"""
     path = os.path.join(root, ".github", "workflows", workflow)
     patterns = []
     in_push = in_paths = False
+    push_indent = paths_indent = None
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            if re.match(r"^  push:\s*$", line):
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+            if re.match(r"^push:\s*(#.*)?$", stripped) and indent <= 2:
                 in_push, in_paths = True, False
+                push_indent = indent
                 continue
-            if in_push and re.match(r"^    paths:\s*$", line):
-                in_paths = True
+            if in_push and stripped and indent <= push_indent \
+                    and not stripped.startswith("-"):
+                in_push = in_paths = False
+            if not in_push:
+                continue
+            flow = re.match(r"^paths:\s*\[(.*)\]\s*(#.*)?$",
+                            stripped)
+            if flow:
+                for item in flow.group(1).split(","):
+                    value = _unquote(item)
+                    if value:
+                        patterns.append(value)
+                in_paths = False
+                continue
+            if re.match(r"^paths:\s*(#.*)?$", stripped):
+                in_paths, paths_indent = True, indent
                 continue
             if in_paths:
-                match = re.match(r"^      -\s+'([^']+)'\s*$", line)
-                if match:
-                    patterns.append(match.group(1))
+                if stripped.startswith("-"):
+                    item = stripped[1:].strip()
+                    # 尾注释：引号外 " #..."（pattern 本身不含 #）。
+                    item = re.split(r"\s+#", item, maxsplit=1)[0]
+                    value = _unquote(item)
+                    if value:
+                        patterns.append(value)
                     continue
-                if line.strip() and not line.startswith("      "):
-                    break
+                if stripped and indent <= paths_indent:
+                    in_paths = False
     return patterns
 
 
@@ -82,11 +122,28 @@ def decide(sha, head, compare_status, changed_files, patterns):
         return False, "compare status %s" % compare_status
     if changed_files is None or len(changed_files) >= 300:
         return False, "compare file list truncated/unknown"
+    if any(not f for f in changed_files):
+        # 空文件名条目无法判定是否触发，fail-closed（旧版按
+        # 非触发放行）。
+        return False, "compare entry with empty filename"
     triggering = [f for f in changed_files if _matches(patterns, f)]
     if triggering:
         return False, "superseded by newer triggering change: %s" % (
             ", ".join(triggering[:3]))
     return True, "head moved only in non-triggering files"
+
+
+def changed_files(compare):
+    """compare 文件清单双名：rename 的 previous_filename 是
+    旧名（触发面文件改名走时 filename 是新名、不触发，旧
+    run 会误判 fresh 继续发布旧内容，hunt7 P2-1）。"""
+    files = []
+    for entry in compare.get("files") or []:
+        files.append(entry.get("filename", ""))
+        previous = entry.get("previous_filename")
+        if previous:
+            files.append(previous)
+    return files
 
 
 def _api(path, token):
@@ -121,8 +178,7 @@ def main(argv):
             compare = _api(
                 "/repos/%s/compare/%s...%s" % (repo, sha, head),
                 token)
-            files = [entry.get("filename", "")
-                     for entry in compare.get("files") or []]
+            files = changed_files(compare)
             fresh, reason = decide(
                 sha, head, compare.get("status", ""), files,
                 load_patterns(workflow))

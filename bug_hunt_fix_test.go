@@ -151,8 +151,10 @@ func TestBugHuntHeartbeatWaitsForSettle(t *testing.T) {
 func TestBugHuntHotTunnelRecomputesForm(t *testing.T) {
 	s := reachTestState(t)
 	// Boot form with tunnel off.
+	s.mu.Lock()
 	s.envOverrides["TUNNEL_ENABLE"] = "0"
 	s.envOverrides["RELAY_CONSOLE"] = "1"
+	s.mu.Unlock()
 	before := s.applyForm(false)
 	if before.wantConnector {
 		t.Fatal("premise: connector wanted while tunnel off")

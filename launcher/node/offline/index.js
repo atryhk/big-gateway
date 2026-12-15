@@ -1,6 +1,8 @@
 'use strict';
 const fs = require('fs');
+const crypto = require('crypto');
 const http = require('http');
+const net = require('net');
 const path = require('path');
 const PORT = [process.env.SERVER_PORT, process.env.PORT].map((v) => /^\d{1,5}$/.test((v || '').trim()) ? +(v || '').trim() : 0).find((v) => v >= 1 && v <= 65535) || 3000;
 const STATE_BASE = path.resolve((process.env.APP_BASE_DIR || '').trim() || __dirname); // 状态目录与引擎对齐
@@ -116,22 +118,31 @@ function readScores(file) {
       typeof r.score === 'number' && Number.isFinite(r.score))
     .map((r) => ({ name: sanitizeName(r.name),
       score: Math.max(0, Math.min(Math.trunc(r.score), 1000000)),
-      at: typeof r.at === 'number' ? Math.trunc(r.at) : 0 }))
+      // at 钳到 [0, now]：Infinity/极端值曾落盘变 null 失真。
+      at: Number.isFinite(r.at) && r.at > 0
+        ? Math.min(Math.trunc(r.at), Math.floor(Date.now() / 1000)) : 0 }))
     .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
 }
 function quarantine(file) {
   try { fs.renameSync(file, file + '.bad-' +
     Math.floor(Date.now() / 1000) + '-' + process.pid); } catch (e) {}
 }
+let scoresPending = false;
 function loadScores() {
-  try {
-    fs.chmodSync(SCORE_FILE, 0o600);
-    return readScores(SCORE_FILE);
-  } catch (e) {
-    if (e.code !== 'ENOENT') quarantine(SCORE_FILE);
+  // 瞬时读错（权限/目录占位）不隔离原件、不回滚旧 .bak：
+  // 原件可能完好。此时空榜服务且禁止落盘覆盖，修好重启
+  // 即恢复。真损坏（解析/形状错）才隔离并用 .bak。
+  scoresPending = false;
+  for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
+    try { fs.chmodSync(file, 0o600); } catch (e) {}
+    try { return readScores(file); } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      if (e instanceof SyntaxError || e.message === 'scores shape') {
+        quarantine(file); continue;
+      }
+      scoresPending = true; return [];
+    }
   }
-  try { return readScores(SCORE_FILE + '.bak'); }
-  catch (e) { if (e.code !== 'ENOENT') quarantine(SCORE_FILE + '.bak'); }
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     const fd = fs.openSync(SCORE_FILE, 'wx', 0o600);
@@ -150,19 +161,22 @@ let scores = loadScores();
     Math.max(START, ...bots.map((r) => r.at * 1000), 0)];
 }
 function saveScores() {
-  if (engineLive) return false;
+  if (engineLive || scoresPending) return false;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
     for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
-      const fd = fs.openSync(file + '.tmp', 'w', 0o600);
+      // tmp 唯一名 wx：预置符号链接不跟随覆盖。
+      const tmp = file + '.tmp-' + process.pid + '-' +
+        [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const fd = fs.openSync(tmp, 'wx', 0o600);
       const buf = new TextEncoder().encode(data);
       for (let off = 0; off < buf.length;) {
         off += fs.writeSync(fd, buf, off, buf.length - off);
       }
       fs.fsyncSync(fd); fs.closeSync(fd);
-      fs.chmodSync(file + '.tmp', 0o600);
-      fs.renameSync(file + '.tmp', file);
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, file);
     }
     return true;
   } catch (e) { return false; }
@@ -376,7 +390,7 @@ async function drawGalleryPNG(item) {
   const rects = Array.from({ length: 320 },
     () => [rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40)]);
   const stars = new Map();
-  for (let i = 0; i < w * h / 180; i++) {
+  for (let i = 0; i < Math.floor(w * h / 180); i++) {
     const x = rnd(w), y = rnd(h);
     if (!stars.has(y)) stars.set(y, []);
     stars.get(y).push([x, 140 + rnd(115)]);
@@ -443,26 +457,65 @@ async function drawGalleryPNG(item) {
     chunk('IDAT', await new Promise((resolve, reject) =>
       zlib.deflate(raw, { level: 6 }, (e, d) => e ? reject(e) : resolve(d)))),
     chunk('IEND', Buffer.alloc(0))]);
-  galleryCache[slug] = png;
+  return png;
+}
+// 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出十几 MB
+// 画布中间态（Buffer 在 V8 帽外）；低内存 1 路/留 2 张。
+const galleryDrawLimit = process.env.LOW_MEM === '1' ? 1 : 2;
+const galleryKeep = process.env.LOW_MEM === '1' ? 2 : 12;
+let galleryDrawActive = 0;
+const galleryDrawWaiters = [];
+function galleryDrawAcquire() {
+  if (galleryDrawActive < galleryDrawLimit) {
+    galleryDrawActive++; return Promise.resolve();
+  }
+  return new Promise((r) => galleryDrawWaiters.push(r));
+}
+function galleryDrawRelease() {
+  const next = galleryDrawWaiters.shift();
+  if (next) next(); else galleryDrawActive--;
+}
+function galleryDisk(slug, data) {
+  // 落盘只补缺、绝不覆写：引擎落盘的同名图是正本，启动器
+  // 晚到覆写会让磁盘与服务不一致、下轮全量重画。tmp 唯一
+  // 名 wx + link 原子占位，已有文件/符号链接不动。
   try {
     const folder = path.join(__dirname, 'assets', 'gallery');
     fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(path.join(folder, slug + '.png'), png);
+    const dest = path.join(folder, slug + '.png');
+    try { fs.lstatSync(dest); return; } catch (e) {}
+    const tmp = dest + '.tmp-' + process.pid + '-' +
+      [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    fs.writeFileSync(tmp, data, { flag: 'wx', mode: 0o644 });
+    try { fs.linkSync(tmp, dest); } catch (e) {}
+    fs.unlinkSync(tmp);
   } catch (e) {}
-  return png;
 }
 function galleryPNG(item) {
   if (galleryCache[item[0]]) return Promise.resolve(galleryCache[item[0]]);
   if (!galleryPending[item[0]]) {
-    galleryPending[item[0]] = drawGalleryPNG(item)
-      .finally(() => { delete galleryPending[item[0]]; });
+    galleryPending[item[0]] = (async () => {
+      await galleryDrawAcquire();
+      try {
+        const data = await drawGalleryPNG(item);
+        galleryCache[item[0]] = data;
+        while (Object.keys(galleryCache).length > galleryKeep) {
+          delete galleryCache[Object.keys(galleryCache)[0]];
+        }
+        galleryDisk(item[0], data);
+        return data;
+      } finally { galleryDrawRelease(); }
+    })().finally(() => { delete galleryPending[item[0]]; });
   }
   return galleryPending[item[0]];
 }
 function galleryPrewarm() {
+  // 只在降级面预热（引擎活着时图库归引擎）；低内存不预热。
+  if (process.env.LOW_MEM === '1' || engineLive) return;
   (async () => {
     await new Promise((r) => setTimeout(r, 2000));
     for (const it of GALLERY_ITEMS) {
+      if (engineLive) break;
       try { await galleryPNG(it); } catch (e) {}
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -646,8 +699,12 @@ function serveGame() {
       send(await galleryPage(page), 'text/html; charset=utf-8');
     } else if (urlPath.startsWith('/gallery/img/') ||
         urlPath.startsWith('/gallery/download/')) {
-      const item = galleryFind(
-        urlPath.split('/').pop().replace(/\.png$/, ''));
+      // 只认单段 <slug>.png，与引擎/退役面同答案。
+      const prefix = urlPath.startsWith('/gallery/img/')
+        ? '/gallery/img/' : '/gallery/download/';
+      const rest = urlPath.slice(prefix.length);
+      const item = rest.endsWith('.png') && !rest.includes('/')
+        ? galleryFind(rest.slice(0, -4)) : null;
       if (!item) { notFound(); }
       else {
         const data = await galleryPNG(item);
@@ -687,6 +744,42 @@ function checkEngine() {
   return ENGINE;
 }
 let engineWorker = null;
+let bootWorkerPending = null;
+function engineAnswering(waitMs) {
+  // boot 返回成功不等于在服务：真连一次候选端口，有 HTTP
+  // 应答才算活，不监听的引擎文件不假报 loaded。
+  const ports = [];
+  for (const raw of [String(PORT), process.env.P_SERVER_PORT || '',
+      process.env.PROT || '', process.env.WEBSITES_PORT || '']) {
+    const v = raw.trim();
+    if (/^\d{1,5}$/.test(v) && +v >= 1 && +v <= 65535 &&
+        !ports.includes(+v)) ports.push(+v);
+  }
+  const deadline = Date.now() + waitMs;
+  return new Promise((resolve) => {
+    const attempt = (i) => {
+      if (i >= ports.length) {
+        if (Date.now() >= deadline) resolve(false);
+        else setTimeout(() => attempt(0), 250);
+        return;
+      }
+      const sock = net.connect(ports[i], '127.0.0.1');
+      let settled = false;
+      const next = (ok) => {
+        if (settled) return;
+        settled = true; sock.destroy();
+        if (ok) resolve(true); else attempt(i + 1);
+      };
+      sock.setTimeout(2000, () => next(false));
+      sock.on('connect', () => sock.write(
+        'GET /api/status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n'));
+      sock.on('data', (d) =>
+        next(d.toString('latin1').startsWith('HTTP/')));
+      sock.on('error', () => next(false));
+    };
+    attempt(0);
+  });
+}
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'offline';
   const archName = arch();
@@ -723,15 +816,28 @@ function loadEngine(p) {
       profile: process.env.DRIFTLINE_PROFILE ||
         process.env.SERVICE_PROFILE || '' } });
     engineWorker = worker;
+    let settled = false;
     const bootTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      // 超时不 terminate：在途 FFI 杀不干净。记 pending，
+      // 降级面先服务，迟到结果回来记一行、不无声丢失。
+      bootWorkerPending = { worker, done: false };
       console.log('Driftline engine boot timed out after 60s; ' +
         'serving game only');
-      if (engineWorker === worker) engineWorker = null;
-      worker.terminate().catch(() => {});
       reject(new Error('engine boot timed out'));
     }, 60000);
     worker.once('message', (msg) => {
       clearTimeout(bootTimer);
+      if (bootWorkerPending && bootWorkerPending.worker === worker) {
+        bootWorkerPending.done = true;
+        console.log('Driftline engine late boot result: ' +
+          (msg.ok ? 'started' : msg.message));
+        if (!msg.ok) worker.terminate().catch(() => {});
+        return;
+      }
+      if (settled) return;
+      settled = true;
       if (!msg.ok) {
         engineWorker = null;
         worker.terminate().catch(() => {});
@@ -746,31 +852,55 @@ function loadEngine(p) {
     });
     worker.once('error', (e) => {
       clearTimeout(bootTimer);
+      if (bootWorkerPending && bootWorkerPending.worker === worker) {
+        bootWorkerPending.done = true;
+        console.log('Driftline engine late boot result: ' +
+          String(e && e.message || e));
+        return;
+      }
+      if (settled) return;
+      settled = true;
       if (engineWorker === worker) engineWorker = null;
       reject(e);
     });
   });
 }
 async function main() {
-  ensureAssets(); galleryPrewarm();
+  ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
-  if (process.env.LOW_MEM === '1' && !(process.execArgv.join(' ') +
-      (process.env.NODE_OPTIONS || '')).includes('max-old-space-size')) {
+  // V8 帽值真解析（大帽冒充不算）；自动档无 env 信号时
+  // 启动器看不见限额，核心/隧道仍自动定档，声明残留。
+  const capMatch = /--max-old-space-size=(\d+)/
+    .exec(process.execArgv.join(' ') + ' ' +
+      (process.env.NODE_OPTIONS || ''));
+  if (process.env.LOW_MEM === '1' && (!capMatch || +capMatch[1] > 64)) {
     console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32 (cap covers JS heap only; buffers/native memory are outside it)');
   }
   try {
     engineLive = true;
     await loadEngine(checkEngine());
+    if (!await engineAnswering(10000)) {
+      throw new Error('engine started but its port is not answering');
+    }
+    for (const k of Object.keys(galleryCache)) delete galleryCache[k];
     console.log('Driftline engine loaded; arena-1 open');
     setInterval(() => {}, 3600000);
   } catch (e) {
     engineLive = false;
     console.log('Driftline engine unavailable (' + e.message + '); serving game only');
+    galleryPrewarm();
     tickPlayers();
     // 半启动引擎暂占端口：重绑重试对齐 thin，不整站退出。
     let delay = 1000;
     for (;;) {
+      if (await engineAnswering(1000)) {
+        // 迟到 boot 其实已绑端口在服务：认活，不抢绑。
+        engineLive = true;
+        console.log('Driftline engine loaded; arena-1 open');
+        setInterval(() => {}, 3600000);
+        return;
+      }
       srvRebuilding = true;
       const srv = serveGame();
       const ok = await new Promise((r) => {

@@ -341,7 +341,10 @@ func TestBugfix3CPresenceDedupeCapacity(t *testing.T) {
 	// a new key is refused, and the relay gate is not blocked
 	// by presence.
 	for i := 0; i < driftlineCapacity-relayReserveSlots-1; i++ {
-		if !st.presenceReserveKey(fmt.Sprintf("c:k%d", i), "2.2.2.2") {
+		// Distinct addresses: one address may no longer hold
+		// every distinct key (fix6 cheap-admission cap).
+		if !st.presenceReserveKey(fmt.Sprintf("c:k%d", i),
+			fmt.Sprintf("2.2.2.%d", i+1)) {
 			t.Fatalf("distinct key %d refused below capacity", i)
 		}
 	}

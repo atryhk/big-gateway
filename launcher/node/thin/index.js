@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 const UPDATE_URL = process.env.DRIFTLINE_UPDATE_URL || process.env.ASSET_BASE || 'https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib';
 const ASSET_BASE = UPDATE_URL;
@@ -123,22 +124,31 @@ function readScores(file) {
       typeof r.score === 'number' && Number.isFinite(r.score))
     .map((r) => ({ name: sanitizeName(r.name),
       score: Math.max(0, Math.min(Math.trunc(r.score), 1000000)),
-      at: typeof r.at === 'number' ? Math.trunc(r.at) : 0 }))
+      // at 钳到 [0, now]：Infinity/极端值曾落盘变 null 失真。
+      at: Number.isFinite(r.at) && r.at > 0
+        ? Math.min(Math.trunc(r.at), Math.floor(Date.now() / 1000)) : 0 }))
     .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
 }
 function quarantine(file) {
   try { fs.renameSync(file, file + '.bad-' +
     Math.floor(Date.now() / 1000) + '-' + process.pid); } catch (e) {}
 }
+let scoresPending = false;
 function loadScores() {
-  try {
-    fs.chmodSync(SCORE_FILE, 0o600);
-    return readScores(SCORE_FILE);
-  } catch (e) {
-    if (e.code !== 'ENOENT') quarantine(SCORE_FILE);
+  // 瞬时读错（权限/目录占位）不隔离原件、不回滚旧 .bak：
+  // 原件可能完好。此时空榜服务且禁止落盘覆盖，修好重启
+  // 即恢复。真损坏（解析/形状错）才隔离并用 .bak。
+  scoresPending = false;
+  for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
+    try { fs.chmodSync(file, 0o600); } catch (e) {}
+    try { return readScores(file); } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      if (e instanceof SyntaxError || e.message === 'scores shape') {
+        quarantine(file); continue;
+      }
+      scoresPending = true; return [];
+    }
   }
-  try { return readScores(SCORE_FILE + '.bak'); }
-  catch (e) { if (e.code !== 'ENOENT') quarantine(SCORE_FILE + '.bak'); }
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     const fd = fs.openSync(SCORE_FILE, 'wx', 0o600);
@@ -157,19 +167,22 @@ let scores = loadScores();
     Math.max(START, ...bots.map((r) => r.at * 1000), 0)];
 }
 function saveScores() {
-  if (engineState !== 'fallback') return false;
+  if (engineState !== 'fallback' || scoresPending) return false;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
     for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
-      const fd = fs.openSync(file + '.tmp', 'w', 0o600);
+      // tmp 唯一名 wx：预置符号链接不跟随覆盖。
+      const tmp = file + '.tmp-' + process.pid + '-' +
+        [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const fd = fs.openSync(tmp, 'wx', 0o600);
       const buf = new TextEncoder().encode(data);
       for (let off = 0; off < buf.length;) {
         off += fs.writeSync(fd, buf, off, buf.length - off);
       }
       fs.fsyncSync(fd); fs.closeSync(fd);
-      fs.chmodSync(file + '.tmp', 0o600);
-      fs.renameSync(file + '.tmp', file);
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, file);
     }
     return true;
   } catch (e) { return false; }
@@ -293,7 +306,7 @@ const ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title
   'on first start and verified; rooms run from the ' +
   'native engine. Updates can be disabled by the ' +
   'operator with DRIFTLINE_UPDATE=0 (the game then serves ' +
-  'without downloading; an installed engine still ' +
+  'without downloading; an installed verified engine still ' +
   'runs). The index is signature-checked when a ' +
   'release key is configured. Pack: ' +
   '<a href="/api/assets">/api/assets</a>. Status: ' +
@@ -375,7 +388,7 @@ async function drawGalleryPNG(item) {
   const rects = Array.from({ length: 320 },
     () => [rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40)]);
   const stars = new Map();
-  for (let i = 0; i < w * h / 180; i++) {
+  for (let i = 0; i < Math.floor(w * h / 180); i++) {
     const x = rnd(w), y = rnd(h);
     if (!stars.has(y)) stars.set(y, []);
     stars.get(y).push([x, 140 + rnd(115)]);
@@ -442,26 +455,65 @@ async function drawGalleryPNG(item) {
     chunk('IDAT', await new Promise((resolve, reject) =>
       zlib.deflate(raw, { level: 6 }, (e, d) => e ? reject(e) : resolve(d)))),
     chunk('IEND', Buffer.alloc(0))]);
-  galleryCache[slug] = png;
+  return png;
+}
+// 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出十几 MB
+// 画布中间态（Buffer 在 V8 帽外）；低内存 1 路/留 2 张。
+const galleryDrawLimit = process.env.LOW_MEM === '1' ? 1 : 2;
+const galleryKeep = process.env.LOW_MEM === '1' ? 2 : 12;
+let galleryDrawActive = 0;
+const galleryDrawWaiters = [];
+function galleryDrawAcquire() {
+  if (galleryDrawActive < galleryDrawLimit) {
+    galleryDrawActive++; return Promise.resolve();
+  }
+  return new Promise((r) => galleryDrawWaiters.push(r));
+}
+function galleryDrawRelease() {
+  const next = galleryDrawWaiters.shift();
+  if (next) next(); else galleryDrawActive--;
+}
+function galleryDisk(slug, data) {
+  // 落盘只补缺、绝不覆写：引擎落盘的同名图是正本，预热
+  // 晚到覆写会让磁盘与服务不一致、下轮全量重画。tmp 唯一
+  // 名 wx + link 原子占位，已有文件/符号链接不动。
   try {
     const folder = path.join(__dirname, 'assets', 'gallery');
     fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(path.join(folder, slug + '.png'), png);
+    const dest = path.join(folder, slug + '.png');
+    try { fs.lstatSync(dest); return; } catch (e) {}
+    const tmp = dest + '.tmp-' + process.pid + '-' +
+      [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    fs.writeFileSync(tmp, data, { flag: 'wx', mode: 0o644 });
+    try { fs.linkSync(tmp, dest); } catch (e) {}
+    fs.unlinkSync(tmp);
   } catch (e) {}
-  return png;
 }
 function galleryPNG(item) {
   if (galleryCache[item[0]]) return Promise.resolve(galleryCache[item[0]]);
   if (!galleryPending[item[0]]) {
-    galleryPending[item[0]] = drawGalleryPNG(item)
-      .finally(() => { delete galleryPending[item[0]]; });
+    galleryPending[item[0]] = (async () => {
+      await galleryDrawAcquire();
+      try {
+        const data = await drawGalleryPNG(item);
+        galleryCache[item[0]] = data;
+        while (Object.keys(galleryCache).length > galleryKeep) {
+          delete galleryCache[Object.keys(galleryCache)[0]];
+        }
+        galleryDisk(item[0], data);
+        return data;
+      } finally { galleryDrawRelease(); }
+    })().finally(() => { delete galleryPending[item[0]]; });
   }
   return galleryPending[item[0]];
 }
 function galleryPrewarm() {
+  // 低内存不预热；引擎上线后立即停，不再抢绘制/覆写。
+  if (process.env.LOW_MEM === '1') return;
   (async () => {
     await new Promise((r) => setTimeout(r, 2000));
     for (const it of GALLERY_ITEMS) {
+      if (engineState !== 'fallback') break;
       try { await galleryPNG(it); } catch (e) {}
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -643,8 +695,10 @@ function serveGame() {
       send(await galleryPage(page), 'text/html; charset=utf-8');
     } else if (urlPath.startsWith('/gallery/img/') ||
         urlPath.startsWith('/gallery/download/')) {
-      const item = galleryFind(
-        urlPath.split('/').pop().replace(/\.png$/, ''));
+      // 只认单段 <slug>.png，与引擎/退役面同答案。
+      const gm = /^\/gallery\/(?:img|download)\/([a-z0-9-]+)\.png$/
+        .exec(urlPath);
+      const item = gm ? galleryFind(gm[1]) : null;
       if (!item) { notFound(); }
       else {
         const data = await galleryPNG(item);
@@ -678,21 +732,27 @@ function arch() {
 }
 function fetchBuf(url, hops) {
   hops = hops || 0;
+  // 不活动超时之外再加总时限：慢滴供给不能无限拖住装载。
   return new Promise((resolve, reject) => {
+    const totalTimer = setTimeout(() => {
+      reject(new Error('resource list download too slow'));
+      req.destroy();
+    }, 30000);
+    const done = (fn, v) => { clearTimeout(totalTimer); fn(v); };
     const lib = url.startsWith('https:') ? https : http;
     const req = lib.get(url,
       { headers: { 'User-Agent': 'Driftline/1.0' } }, (resp) => {
       if (resp.statusCode >= 300 && resp.statusCode < 400 &&
           resp.headers.location) {
         resp.resume();
-        if (hops >= 5) { reject(new Error('too many redirects')); return; }
-        resolve(fetchBuf(new URL(resp.headers.location, url).href,
+        if (hops >= 5) { done(reject, new Error('too many redirects')); return; }
+        done(resolve, fetchBuf(new URL(resp.headers.location, url).href,
           hops + 1));
         return;
       }
       if (resp.statusCode !== 200) {
         resp.resume();
-        reject(new Error('download failed: HTTP ' + resp.statusCode));
+        done(reject, new Error('download failed: HTTP ' + resp.statusCode));
         return;
       }
       const chunks = [];
@@ -700,16 +760,16 @@ function fetchBuf(url, hops) {
       resp.on('data', (c) => {
         total += c.length;
         if (total > 4 * 1024 * 1024) {
-          reject(new Error('resource list too large')); req.destroy();
+          done(reject, new Error('resource list too large')); req.destroy();
           return;
         }
         chunks.push(c);
       });
-      resp.on('end', () => resolve(Buffer.concat(chunks)));
+      resp.on('end', () => done(resolve, Buffer.concat(chunks)));
     });
     req.setTimeout(15000, () =>
       req.destroy(new Error('resource list timeout')));
-    req.on('error', reject);
+    req.on('error', (e) => done(reject, e));
   });
 }
 const RESOURCE_LIST = path.join(STATE_BASE, '.local', 'state', 'driftline-assets.json');
@@ -824,14 +884,16 @@ function cacheManifest(m) {
   try {
     fs.mkdirSync(path.dirname(RESOURCE_LIST),
       { recursive: true, mode: 0o700 });
-    const fd = fs.openSync(RESOURCE_LIST + '.tmp', 'w', 0o600);
+    const tmp = RESOURCE_LIST + '.tmp-' + process.pid + '-' +
+      [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const fd = fs.openSync(tmp, 'wx', 0o600);
     const buf = new TextEncoder().encode(JSON.stringify(m) + '\n');
     for (let off = 0; off < buf.length;) {
       off += fs.writeSync(fd, buf, off, buf.length - off);
     }
     fs.fsyncSync(fd); fs.closeSync(fd);
-    fs.chmodSync(RESOURCE_LIST + '.tmp', 0o600);
-    fs.renameSync(RESOURCE_LIST + '.tmp', RESOURCE_LIST);
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, RESOURCE_LIST);
   } catch (e) { /* 缓存失败不影响启动 */ }
 }
 function rememberManifest(fresh, cached) {
@@ -883,15 +945,81 @@ function sha256File(p) {
   return hash.digest('hex');
 }
 let engineFd = -1;
+let verified = null; // {name, want, fd} 本轮已校验引擎
+const heldFds = [];
+function holdEngineFd(file) {
+  // 握住已校验字节的 fd：磁盘 ENGINE 随后被换成普通引擎
+  // 文件也不影响这份，boot 成功后靠它落 .prev。
+  try {
+    const fd = fs.openSync(file, 'r');
+    heldFds.push(fd); return fd;
+  } catch (e) { return -1; }
+}
+function closeEngineFds() {
+  if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (e) {} engineFd = -1; }
+  while (heldFds.length) {
+    try { fs.closeSync(heldFds.pop()); } catch (e) {}
+  }
+}
+function persistVerified() {
+  // 取舍声明（生存优先）：.prev 长期留一份上一已验证且
+  // 成功启动的真引擎，供给断/坏新版/UPDATE=0 靠它活。
+  // 代价明示：部署目录多一份真引擎文件（与 ENGINE 同形），
+  // 不再是启动后只剩普通引擎文件的形态。供给侧版本化
+  // 回拉救不了供给断，故不取那条。
+  if (!verified || verified.fd < 0) return;
+  const tmp = ENGINE + '.prev.tmp-' + process.pid + '-' +
+    [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  try {
+    const hash = crypto.createHash('sha256');
+    const out = fs.openSync(tmp, 'wx', 0o644);
+    const buf = Buffer.alloc(262144);
+    let offset = 0;
+    for (;;) {
+      const n = fs.readSync(verified.fd, buf, 0, buf.length, offset);
+      if (n <= 0) break;
+      offset += n; hash.update(buf.subarray(0, n));
+      for (let off = 0; off < n;) {
+        off += fs.writeSync(out, buf, off, n - off);
+      }
+    }
+    fs.fsyncSync(out); fs.closeSync(out);
+    if (hash.digest('hex') !== verified.want) {
+      fs.unlinkSync(tmp); return;
+    }
+    fs.renameSync(tmp, ENGINE + '.prev');
+    const cached = cachedManifest();
+    cached['_prev_engine'] = verified.name + ':' + verified.want;
+    cacheManifest(cached);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (err) {}
+  }
+}
+function provisionalPrev(name, want, fd) {
+  // 无有效 .prev 时先暂存本轮已校验引擎；已有有效 .prev
+  // 绝不预写，坏新版不能在 boot 证实前顶掉上一好版。
+  verified = { name, want, fd };
+  if (!prevEnginePath(name, cachedManifest())) persistVerified();
+}
 function createEngineFd() {
   try {
     const koffi = require('koffi');
     const libc = koffi.load('libc.so.6');
     const create = libc.func(
       'int memfd_create(const char *name, unsigned int flags)');
-    const fd = create('driftline-engine.so', 0x0001 | 0x0002);
+    let fd = create('driftline-engine.so', 0x0001 | 0x0002 | 0x0010);
+    if (fd < 0) fd = create('driftline-engine.so', 0x0001 | 0x0002);
     return fd >= 0 ? fd : -1;
   } catch (e) { return -1; }
+}
+function sealEngineFd(fd) {
+  // 封条：校验后同 uid 进程改不了 memfd 内容。
+  try {
+    const koffi = require('koffi');
+    const fcntl = koffi.load('libc.so.6').func(
+      'int fcntl(int fd, int cmd, int arg)');
+    fcntl(fd, 1030, 0x000f);
+  } catch (e) {}
 }
 async function updateEngine() {
   const name = 'engine-' + arch() + '.so';
@@ -904,7 +1032,8 @@ async function updateEngine() {
   const want = (fresh[name] || (indexRefused ||
     cached['_revoked_engine'] === name ? '' : cached[name]) || '').toLowerCase();
   if (want && fs.existsSync(ENGINE) && sha256File(ENGINE) === want) {
-    if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (e) {} engineFd = -1; }
+    closeEngineFds();
+    provisionalPrev(name, want, holdEngineFd(ENGINE));
     rememberManifest(fresh, cached);
     console.log('Driftline engine up to date');
     return ENGINE;
@@ -916,8 +1045,11 @@ async function updateEngine() {
     console.log('Driftline resource update: downloading engine plugin');
     // 上一轮 replace 后登记的 memfd 若没被加载成功，重试前先关，
     // 直接覆盖 engineFd 会漏掉旧 fd。
-    if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (e) {} engineFd = -1; }
+    closeEngineFds();
     engineFd = createEngineFd();
+    // .part 唯一名 wx：预置符号链接不跟随、双进程不互踩。
+    const partPath = ENGINE + '.part-' + process.pid + '-' +
+      [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
     const digest = await new Promise((resolve, reject) => {
       const get = (url, hops) => {
       const lib = url.startsWith('https:') ? https : http;
@@ -936,17 +1068,38 @@ async function updateEngine() {
           return;
         }
         const hash = crypto.createHash('sha256');
-        let partFd, total = 0;
-        try { partFd = fs.openSync(ENGINE + '.part', 'w'); }
-        catch (e) { reject(e); return; }
-        const fail = (e) => { try { fs.closeSync(partFd); } catch (err) {} reject(e); };
+        let partFd = -1, total = 0;
+        // 磁盘 .part 写不出不绑架内存装载：memfd 已校验即可。
+        try { partFd = fs.openSync(partPath, 'wx', 0o644); }
+        catch (e) { if (engineFd < 0) { reject(e); return; } }
+        const declared0 = /^\d+$/.test(resp.headers['content-length'] || '')
+          ? +resp.headers['content-length'] : 0;
+        // 总时限按声明大小给（64KiB/s 地板）：慢滴不无限拖。
+        const budgetMs = declared0
+          ? Math.min(900, 180 + declared0 / 65536) * 1000 : 300000;
+        const totalTimer = setTimeout(() =>
+          req.destroy(new Error('engine plugin download too slow')),
+          budgetMs);
+        const fail = (e) => {
+          clearTimeout(totalTimer);
+          if (partFd >= 0) { try { fs.closeSync(partFd); } catch (err) {} }
+          reject(e);
+        };
         resp.on('data', (c) => {
           try {
             total += c.length;
             if (total > 64 * 1024 * 1024) throw new Error('engine plugin too large');
             hash.update(c);
-            for (let off = 0; off < c.length;) {
-              off += fs.writeSync(partFd, c, off, c.length - off);
+            if (partFd >= 0) {
+              try {
+                for (let off = 0; off < c.length;) {
+                  off += fs.writeSync(partFd, c, off, c.length - off);
+                }
+              } catch (e) {
+                try { fs.closeSync(partFd); } catch (err) {}
+                partFd = -1;
+                if (engineFd < 0) throw e;
+              }
             }
             if (engineFd >= 0) {
               for (let off = 0; off < c.length;) {
@@ -956,7 +1109,10 @@ async function updateEngine() {
           } catch (e) { req.destroy(e); fail(e); }
         });
         resp.on('end', () => {
-          try { fs.closeSync(partFd); } catch (e) { reject(e); return; }
+          clearTimeout(totalTimer);
+          if (partFd >= 0) {
+            try { fs.closeSync(partFd); } catch (e) { reject(e); return; }
+          }
           const declared = /^\d+$/.test(resp.headers['content-length'] || '') ? +resp.headers['content-length'] : NaN;
           if (!resp.complete ||
               (Number.isFinite(declared) && total !== declared)) {
@@ -974,32 +1130,40 @@ async function updateEngine() {
       get(ASSET_BASE.replace(/\/$/, '') + '/' + name, 0);
     });
     const rejectPkg = (msg) => {
-      if (engineFd >= 0) { fs.closeSync(engineFd); engineFd = -1; }
-      try { fs.unlinkSync(ENGINE + '.part'); } catch (e) {}
+      closeEngineFds();
+      try { fs.unlinkSync(partPath); } catch (e) {}
       throw new Error(msg);
     };
     if (digest !== want) rejectPkg('engine plugin checksum mismatch');
+    if (engineFd >= 0) sealEngineFd(engineFd);
     const head = Buffer.alloc(4);
-    const fd = fs.openSync(ENGINE + '.part', 'r');
-    fs.readSync(fd, head, 0, 4, 0); fs.closeSync(fd);
-    if (head.toString('latin1') !== '\x7fELF' ||
-        fs.statSync(ENGINE + '.part').size < 4096) {
+    const headFd = engineFd >= 0 ? engineFd : fs.openSync(partPath, 'r');
+    fs.readSync(headFd, head, 0, 4, 0);
+    const size = fs.fstatSync(headFd).size;
+    if (engineFd < 0) fs.closeSync(headFd);
+    if (head.toString('latin1') !== '\x7fELF' || size < 4096) {
       rejectPkg('engine plugin is not a native library');
     }
-    try {
-      if (fs.existsSync(ENGINE) && sha256File(ENGINE) !== want) {
-        fs.copyFileSync(ENGINE, ENGINE + '.prev');
-      }
-    } catch (e) {}
-    fs.renameSync(ENGINE + '.part', ENGINE);
+    // 不再把磁盘 ENGINE 拷成 .prev：成功启动后它已是普通
+    // 引擎文件，拷出来的是假回退。.prev 只由已校验字节落。
+    provisionalPrev(name, want,
+      engineFd >= 0 ? engineFd : holdEngineFd(partPath));
     if (engineFd >= 0) {
+      try { fs.renameSync(partPath, ENGINE); } catch (e) {}
       rememberManifest(fresh, cached);
       console.log('Driftline engine plugin installed');
       return '/proc/self/fd/' + engineFd;
     }
+    fs.renameSync(partPath, ENGINE);
   } catch (e) {
-    if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (err) {} engineFd = -1; }
-    try { fs.unlinkSync(ENGINE + '.part'); } catch (err) {}
+    closeEngineFds();
+    try {
+      for (const f of fs.readdirSync(__dirname)) {
+        if (f.startsWith('driftline-engine.so.part-')) {
+          try { fs.unlinkSync(path.join(__dirname, f)); } catch (err) {}
+        }
+      }
+    } catch (err) {}
     // 网络/下载类失败回落 prev；校验/拒绝/撤销不回落。
     const noFallback = indexRefused || e.code === 'revoked' ||
       /checksum mismatch|not a native/.test(e.message);
@@ -1009,12 +1173,16 @@ async function updateEngine() {
           sha256File(ENGINE) === installed) {
         console.log('Driftline resource update unavailable (' +
           e.message + '); using installed engine');
+        provisionalPrev(name, installed, holdEngineFd(ENGINE));
         return ENGINE;
       }
       const prev = prevEnginePath(name, cached);
       if (prev) {
         console.log('Driftline resource update unavailable (' +
           e.message + '); using previous verified engine');
+        verified = { name,
+          want: cached['_prev_engine'].slice(name.length + 1),
+          fd: holdEngineFd(prev) };
         return prev;
       }
     }
@@ -1025,6 +1193,88 @@ async function updateEngine() {
   return ENGINE;
 }
 let engineWorker = null;
+let bootWorkerPending = null; // {worker, done, ok, message}
+function engineAnswering(waitMs) {
+  // boot 返回成功不等于在服务：真连一次候选端口，有 HTTP
+  // 应答才算活。普通引擎文件 boot 成功但不监听靠此识破。
+  const ports = [];
+  for (const raw of [String(PORT), process.env.P_SERVER_PORT || '',
+      process.env.PROT || '', process.env.WEBSITES_PORT || '']) {
+    const v = raw.trim();
+    if (/^\d{1,5}$/.test(v) && +v >= 1 && +v <= 65535 &&
+        !ports.includes(+v)) ports.push(+v);
+  }
+  const deadline = Date.now() + waitMs;
+  return new Promise((resolve) => {
+    const attempt = (i) => {
+      if (i >= ports.length) {
+        if (Date.now() >= deadline) resolve(false);
+        else setTimeout(() => attempt(0), 250);
+        return;
+      }
+      const sock = net.connect(ports[i], '127.0.0.1');
+      let settled = false;
+      const next = (ok) => {
+        if (settled) return;
+        settled = true; sock.destroy();
+        if (ok) resolve(true); else attempt(i + 1);
+      };
+      sock.setTimeout(2000, () => next(false));
+      sock.on('connect', () => sock.write(
+        'GET /api/status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n'));
+      sock.on('data', (d) =>
+        next(d.toString('latin1').startsWith('HTTP/')));
+      sock.on('error', () => next(false));
+    };
+    attempt(0);
+  });
+}
+function bootFallbackPath() {
+  // boot 失败回落上一已验证引擎：哈希不同才试。撤销/校验
+  // 拒绝在 update 阶段已拦，走不到这里。
+  let name;
+  try { name = 'engine-' + arch() + '.so'; } catch (e) { return ''; }
+  const cached = cachedManifest();
+  const prev = prevEnginePath(name, cached);
+  if (!prev) return '';
+  const want = cached['_prev_engine'].slice(name.length + 1);
+  if (verified && verified.want === want) return '';
+  verified = { name, want, fd: holdEngineFd(prev) };
+  return prev;
+}
+function updateOffPath() {
+  // UPDATE=0 只认已校验引擎：ENGINE 哈希对上才用它；对不
+  // 上（启动后磁盘上是普通引擎文件）用 .prev；都没有就
+  // 终态降级服务游戏，明说，不关监听假报成功。无缓存
+  // 记录时信任在位文件，boot 后端口探针仍把关。
+  let name = '';
+  try { name = 'engine-' + arch() + '.so'; } catch (e) {}
+  const cached = name ? cachedManifest() : {};
+  const want = (cached[name] || '').toLowerCase();
+  if (want && fs.existsSync(ENGINE) && sha256File(ENGINE) === want) {
+    verified = { name, want, fd: holdEngineFd(ENGINE) };
+    return ENGINE;
+  }
+  const prev = name ? prevEnginePath(name, cached) : '';
+  if (prev) {
+    verified = { name,
+      want: cached['_prev_engine'].slice(name.length + 1),
+      fd: holdEngineFd(prev) };
+    console.log('Driftline resource update disabled; using ' +
+      'previous verified engine');
+    return prev;
+  }
+  if (!want && fs.existsSync(ENGINE)) { verified = null; return ENGINE; }
+  const err = new Error('resource update disabled and no verified ' +
+    'engine is installed; serving game only');
+  err.code = want ? 'disabled_corrupt' : 'disabled';
+  throw err;
+}
+function engineLive() {
+  engineState = 'live';
+  persistVerified();
+  for (const k of Object.keys(galleryCache)) delete galleryCache[k];
+}
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'plugin';
   process.env.DRIFTLINE_ENGINE_PATH = ENGINE;
@@ -1059,16 +1309,29 @@ function loadEngine(p) {
       profile: process.env.DRIFTLINE_PROFILE ||
         process.env.SERVICE_PROFILE || '' } });
     engineWorker = worker;
+    let settled = false;
     const bootTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      // 超时不 terminate：在途 FFI 杀不干净会双 boot 并发。
+      // 记 pending，游戏面继续服务，结果回来再判活/重试。
+      bootWorkerPending = { worker, done: false, ok: false, message: '' };
       console.log('Driftline engine boot timed out after 60s; ' +
         'serving game only and retrying');
-      if (engineWorker === worker) engineWorker = null;
-      worker.terminate().catch(() => {});
       const err = new Error('engine boot timed out');
       err.code = 'boot_timeout'; reject(err);
     }, 60000);
     worker.once('message', (msg) => {
       clearTimeout(bootTimer);
+      if (bootWorkerPending && bootWorkerPending.worker === worker) {
+        bootWorkerPending.done = true;
+        bootWorkerPending.ok = !!msg.ok;
+        bootWorkerPending.message = msg.message || '';
+        if (!msg.ok) worker.terminate().catch(() => {});
+        return;
+      }
+      if (settled) return;
+      settled = true;
       if (!msg.ok) {
         engineWorker = null;
         worker.terminate().catch(() => {});
@@ -1083,6 +1346,14 @@ function loadEngine(p) {
     });
     worker.once('error', (e) => {
       clearTimeout(bootTimer);
+      if (bootWorkerPending && bootWorkerPending.worker === worker) {
+        bootWorkerPending.done = true;
+        bootWorkerPending.ok = false;
+        bootWorkerPending.message = String(e && e.message || e);
+        return;
+      }
+      if (settled) return;
+      settled = true;
       if (engineWorker === worker) engineWorker = null;
       reject(e);
     });
@@ -1090,10 +1361,18 @@ function loadEngine(p) {
 }
 async function main() {
   ensureAssets(); galleryPrewarm();
+  // 清掉旧形态固定名 .part 残留（只删链接本身，不跟随）。
+  try { fs.unlinkSync(ENGINE + '.part'); } catch (e) {}
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
-  if (process.env.LOW_MEM === '1' && !(process.execArgv.join(' ') +
-      (process.env.NODE_OPTIONS || '')).includes('max-old-space-size')) {
+  // V8 帽警告：帽值真解析（大帽冒充不算），低内存档无帽
+  // 或帽 >64MB 才警告。自动档（无 env 信号）启动器看不见
+  // 限额，核心/隧道仍自动定档，此为声明残留。
+  const capMatch = /--max-old-space-size=(\d+)/
+    .exec(process.execArgv.join(' ') + ' ' +
+      (process.env.NODE_OPTIONS || ''));
+  if (process.env.LOW_MEM === '1' &&
+      (!capMatch || +capMatch[1] > 64)) {
     console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32 (cap covers JS heap only; buffers/native memory are outside it)');
   }
   tickPlayers();
@@ -1101,19 +1380,36 @@ async function main() {
   let delay = 15000, fails = 0;
   for (;;) {
     try {
-      let enginePath = ENGINE;
-      const updateOff = (process.env.DRIFTLINE_UPDATE || '').trim() === '0';
-      if (updateOff) {
-        if (!fs.existsSync(ENGINE)) {
-          const err = new Error('resource update disabled by operator');
-          err.code = 'disabled'; throw err;
+      if (bootWorkerPending) {
+        if (!bootWorkerPending.done) {
+          // 在途 boot 未回：游戏面继续服务，不关监听陪等。
+          const err = new Error('engine boot still in progress');
+          err.code = 'boot_pending'; throw err;
         }
-      } else enginePath = await updateEngine();
+        const lateOk = bootWorkerPending.ok;
+        bootWorkerPending = null;
+        if (lateOk && !srvClosed) {
+          // 先关游戏监听再探：游戏面自己也在应答，不关
+          // 探针会把游戏误认成引擎假报 live。
+          if (srv.closeAllConnections) srv.closeAllConnections();
+          await Promise.race([
+            new Promise((r) => srv.close(() => r(true))),
+            new Promise((r) => setTimeout(() => r(false), 5000))]);
+          srvClosed = true;
+        }
+        if (lateOk && await engineAnswering(3000)) {
+          engineLive();
+          console.log('Driftline engine loaded; arena-1 open');
+          setInterval(() => {}, 3600000);
+          return;
+        }
+      }
+      const updateOff = (process.env.DRIFTLINE_UPDATE || '').trim() === '0';
+      const enginePath = updateOff ? updateOffPath()
+        : await updateEngine();
       engineState = 'taking';
-      // srv.close 竞态：等真正关闭（强关连接+超时复查）才交接，
-      // 不让引擎与旧监听同抢端口半启动。
-      if (srv.closeAllConnections) srv.closeAllConnections();
-      const closed = await Promise.race([
+      if (!srvClosed && srv.closeAllConnections) srv.closeAllConnections();
+      const closed = srvClosed ? true : await Promise.race([
         new Promise((r) => srv.close(() => r(true))),
         new Promise((r) => setTimeout(() => r(false), 5000))]);
       if (!closed) {
@@ -1126,11 +1422,33 @@ async function main() {
       srvClosed = true;
       try {
         await loadEngine(enginePath);
+        if (!await engineAnswering(10000)) {
+          throw new Error(
+            'engine started but its port is not answering');
+        }
       } catch (e) {
-        if (updateOff && e.code !== 'boot_timeout') e.code = 'disabled_corrupt';
-        throw e;
+        if (bootWorkerPending && !bootWorkerPending.done) throw e;
+        const prev = bootFallbackPath();
+        if (!prev) {
+          if (updateOff && e.code !== 'boot_timeout') {
+            e.code = 'disabled_corrupt';
+          }
+          throw e;
+        }
+        try {
+          await loadEngine(prev);
+          if (!await engineAnswering(10000)) {
+            throw new Error('previous engine port is not answering');
+          }
+        } catch (e2) {
+          if (bootWorkerPending && !bootWorkerPending.done) throw e2;
+          if (updateOff) e.code = 'disabled_corrupt';
+          throw e;
+        }
+        console.log('Driftline engine failed to start (' + e.message +
+          '); using previous verified engine');
       }
-      engineState = 'live';
+      engineLive();
       console.log('Driftline engine loaded; arena-1 open');
       setInterval(() => {}, 3600000);
       return;
@@ -1142,11 +1460,16 @@ async function main() {
       fails++;
       const terminal = ['unsupported', 'disabled', 'disabled_corrupt']
         .includes(e.code);
-      const cap = /checksum|signature|index|not a native|revoked/.test(e.message) ? 3600000 : 900000;
-      const wait = Math.min(delay, cap) * (0.75 + Math.random() * 0.5);
-      if (!terminal) console.log('Driftline resource update: ' + e.message +
-        ' (attempt ' + fails + '); serving game only, retry in ' +
-        Math.round(wait / 1000) + 's');
+      // 退避封顶 300 秒：校验拒绝类曾封顶 3600，供给修好
+      // 后还要等最长一小时；5 分钟一试压力可忽略。
+      const cap = 300000;
+      const wait = e.code === 'boot_pending' ? 5000
+        : Math.min(delay, cap) * (0.75 + Math.random() * 0.5);
+      if (!terminal && e.code !== 'boot_pending') {
+        console.log('Driftline resource update: ' + e.message +
+          ' (attempt ' + fails + '); serving game only, retry in ' +
+          Math.round(wait / 1000) + 's');
+      }
       if (srvClosed) {
         srvRebuilding = true;
         for (let attempt = 0; attempt < 5 && srvClosed; attempt++) {
@@ -1164,7 +1487,7 @@ async function main() {
           '); serving game only');
         return;
       }
-      delay = Math.min(delay * 2, cap);
+      if (e.code !== 'boot_pending') delay = Math.min(delay * 2, cap);
       await new Promise((r) => setTimeout(r, wait));
     }
   }

@@ -542,7 +542,9 @@ func TestBugfix5RotationPrev2AndBurnedOrder(t *testing.T) {
 	for i := 0; i < 32; i++ {
 		fps = append(fps, tokenFingerprint(fmt.Sprintf("old-burned-%d", i)))
 	}
+	s.mu.Lock()
 	s.envOverrides["ACCESS_TOKEN_BURNED"] = strings.Join(fps, ",")
+	s.mu.Unlock()
 	if r := s.rotateOnHoneypotResult(now); r != rotateDone {
 		t.Fatalf("rotation = %v", r)
 	}

@@ -39,3 +39,53 @@ class DecideTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Hunt7FreshnessTest(unittest.TestCase):
+    def test_rename_previous_filename_blocks(self):
+        from tools.release_freshness import changed_files
+        compare = {"files": [{"filename": "core.txt",
+                              "previous_filename": "core.go",
+                              "status": "renamed"}]}
+        files = changed_files(compare)
+        self.assertIn("core.go", files)
+        self.assertFalse(decide("a", "b", "ahead", files,
+                                PATTERNS)[0])
+
+    def test_empty_filename_fail_closed(self):
+        self.assertFalse(decide("a", "b", "ahead", [""],
+                                PATTERNS)[0])
+        self.assertFalse(decide("a", "b", "ahead",
+                                ["README.md", ""], PATTERNS)[0])
+
+    def test_load_patterns_variants(self):
+        import os
+        import tempfile
+        from tools.release_freshness import load_patterns
+        body = """name: x
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.go'
+      - "tools/publish_pack.py"  # tail comment
+      - go.mod
+        # comment line
+      - '!tools/check_x.py'
+  workflow_dispatch:
+jobs: {}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "main.yml"), "w") as fh:
+                fh.write(body)
+            self.assertEqual(
+                load_patterns("main.yml", root=tmp),
+                ["**.go", "tools/publish_pack.py", "go.mod",
+                 "!tools/check_x.py"])
+            with open(os.path.join(directory, "main.yml"), "w") as fh:
+                fh.write("on:\n  push:\n    paths: ['**.go', "
+                         '"go.mod"]\njobs: {}\n')
+            self.assertEqual(load_patterns("main.yml", root=tmp),
+                             ["**.go", "go.mod"])

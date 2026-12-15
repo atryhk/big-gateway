@@ -182,18 +182,37 @@ type runtimeState struct {
 	// still current (see startEmbeddedEngine).
 	engineBuildMu sync.Mutex
 	runGen        uint64
+	// booting distinguishes "rt0 claimed, boot still in
+	// flight" from "running and serving" (hunt7 team19
+	// P2-3): running is set at claim time, so a concurrent
+	// second rt0 used to return instant success while the
+	// first boot had not listened yet -- and might still
+	// fail. Node thin/offline boot-timeout retry reaches
+	// exactly that shape. A second rt0 now waits on the
+	// in-flight boot's bootWait and returns its real
+	// result. The result lives in the per-boot bootWait,
+	// not a state field: a waiter waking late must not
+	// read a newer claim's cleared/overwritten error.
+	booting bool
+	boot    *bootWait
 	// homeSessHits bounds distinct homepage session
 	// creations per client address (see admitHomeSession).
 	homeSessMu   sync.Mutex
 	homeSessHits map[string][]time.Time
 
 	// Driftline cover frontend
-	driftMu            sync.Mutex
-	drift              *driftlineState
-	coverLog           *coverLogger
-	limiter            *rateLimiter
-	connSem            chan struct{}
-	overflowSem        chan struct{}
+	driftMu     sync.Mutex
+	drift       *driftlineState
+	coverLog    *coverLogger
+	limiter     *rateLimiter
+	connSem     chan struct{}
+	overflowSem chan struct{}
+	// overflowLive refcounts overflow-pool slots per client
+	// key (guarded by connLiveMu): the pool used to be one
+	// global bucket, so one address holding silent overflow
+	// connections could fill it and lock the tunnel's
+	// loopback rescue out while connSem sat mostly empty.
+	overflowLive       map[string]int
 	connLive           map[string]*ipLiveConn
 	connLiveMu         sync.Mutex
 	connLiveGC         time.Time
@@ -206,6 +225,7 @@ type runtimeState struct {
 	tgForceAt          time.Time
 	tgPartSig          string
 	tgPartDone         int
+	tgWake             chan struct{}
 	honeypotMu         sync.Mutex
 	portAllocated      bool
 	reachSt            *reachState
@@ -905,6 +925,13 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			}
 		}
 	}
+	// Settings-layer decisions, for the profile merge below:
+	// profile is launcher defaults and ranks BELOW settings
+	// (environment > console settings > launcher file), so it
+	// may only fill keys settings did not decide -- tombstones
+	// and ownership markers included.
+	settingsPresent := map[string]bool{}
+	settingsVals := map[string]string{}
 	if readErr == nil {
 		// The file may already be sealed from a previous boot.
 		if restoredPlain {
@@ -987,6 +1014,8 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			// console's clear decision.
 			if v != "" || tombstoneSettingsKey(k) || k == "RELAY_CONSOLE" {
 				s.envOverrides[k] = v
+				settingsPresent[k] = true
+				settingsVals[k] = v
 			}
 		}
 		if len(dropped) > 0 {
@@ -1003,18 +1032,73 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 
 	if jsonBytes := decryptProfileBlob(profileStr); len(jsonBytes) > 0 {
 		var kv map[string]interface{}
-		if json.Unmarshal(jsonBytes, &kv) == nil {
+		dec := json.NewDecoder(strings.NewReader(string(jsonBytes)))
+		dec.UseNumber()
+		if dec.Decode(&kv) == nil {
 			profileMap := make(map[string]string, len(kv))
-			for k, v := range kv {
-				// Same rule as the env-file loop above: an empty (or
-				// JSON-null, which formats as "<nil>") value must not
-				// overwrite a value an earlier source already holds.
-				sv := fmt.Sprintf("%v", v)
-				if k != "" && sv != "" && sv != "<nil>" &&
-					validSettingsKey(k) && !neverPersistSettingsKey(k) {
-					s.envOverrides[k] = sv
-					profileMap[k] = sv
+			for rawK, v := range kv {
+				// Scalars only, in the settings line shape:
+				// nested maps/arrays used to format as
+				// "map[...]" into the merged view, and a
+				// lowercase spelling landed where no reader
+				// looks yet persisted forever.
+				var sv string
+				switch tv := v.(type) {
+				case string:
+					sv = strings.TrimSpace(tv)
+				case bool:
+					sv = fmt.Sprintf("%v", tv)
+				case json.Number:
+					sv = tv.String()
+				default:
+					continue
 				}
+				k := strings.ToUpper(strings.TrimSpace(rawK))
+				if k == "" || sv == "" || !validSettingsKey(k) ||
+					!validSettingsValue(sv) ||
+					neverPersistSettingsKey(k) {
+					continue
+				}
+				// Provenance records every profile entry, even
+				// one not applied below, so heal/filter can
+				// still recognise a stock copy on disk.
+				profileMap[k] = sv
+				// Internal keys are console state, never
+				// launcher configuration: profile must not mint
+				// or kill ownership, replace the password hash,
+				// or rewrite the burned set / panel record.
+				switch k {
+				case "ADMIN_PASSWORD_HASH", "RELAY_CONSOLE",
+					"NOTIFY_CONSOLE", "ACCESS_TOKEN_ROTATED",
+					"ACCESS_TOKEN_BURNED", "ACCESS_TOKEN_PANEL_FP":
+					continue
+				}
+				// Console-owned families: once the marker is in
+				// settings, profile values for the family are
+				// stock pressing a console decision (rotated
+				// token, tombstoned grace/decoy, relay/notify
+				// values) even for a key settings left absent.
+				if (relayConsoleKey(k) && settingsVals["RELAY_CONSOLE"] == "1") ||
+					(notifyConsoleKey(k) && settingsVals["NOTIFY_CONSOLE"] == "1") ||
+					(rotationKey(k) && settingsVals["ACCESS_TOKEN_ROTATED"] == "1") {
+					continue
+				}
+				// Fill only: a key settings decided (any
+				// spelling, empty tombstone included) or the
+				// environ snapshot carries outranks profile.
+				// Overwriting the snapshot copy also corrupted
+				// the environ layer lookupEnv reads back.
+				decided := false
+				for _, name := range settingsKeyNames(k) {
+					if settingsPresent[name] || s.environSnapshotHas(name) {
+						decided = true
+						break
+					}
+				}
+				if decided {
+					continue
+				}
+				s.envOverrides[k] = sv
 			}
 			// Provenance for heal/filter: profile-layer copies
 			// are stock, never console-owned (bug-hunt6 team1).
@@ -1310,10 +1394,11 @@ func (s *runtimeState) initConfig() error {
 		s.subPath = sDefSub
 	} else {
 		// Default: a per-deployment path seeded from the REALITY private
-		// key, not from the UUID. The UUID is derived from the public IP
-		// (uuidFromSeed("ip|"+IP)), so a path derived from it can be
-		// recomputed offline by anyone who can see the port -- which is
-		// anyone who can probe it. The private key is minted with
+		// key, not from the UUID. The UUID used to be derived from the
+		// public IP (uuidFromSeed("ip|"+IP)), so a path derived from it
+		// could be recomputed offline by anyone who can see the port --
+		// which is anyone who can probe it; the identity itself is now
+		// private-key HMAC too (resolveStableUUID). The private key is minted with
 		// crypto/rand on first boot, sealed into .c5, and never leaves the
 		// machine (only its public half is published, in the subscription),
 		// so the path is unguessable from outside. Deleting .c5 mints a new
@@ -1329,9 +1414,9 @@ func (s *runtimeState) initConfig() error {
 	obfsFlag := strings.ToLower(s.getEnv("UDP_MASK", "false"))
 	s.hy2Obfs = obfsFlag == "1" || obfsFlag == "true" || obfsFlag == "yes" || obfsFlag == "on"
 	// The salamander password is derived from the REALITY private key, the
-	// way the subscription path is -- not from the UUID. The UUID is
-	// SHA-256("ip|"+public IP), so the old derivation (SHA-256(uuid|obfs))
-	// let anyone who knows the IP compute the obfs password offline, without
+	// way the subscription path is -- not from the UUID. The UUID used to
+	// be SHA-256("ip|"+public IP), so the old derivation (SHA-256(uuid|obfs))
+	// let anyone who knew the IP compute the obfs password offline, without
 	// ever seeing the subscription. UDP_MASK_KEY still overrides it
 	// explicitly. Note the one-time cost: a deployment that already runs
 	// with UDP_MASK=1 gets a new obfs password on the next boot after this
@@ -1428,28 +1513,46 @@ func (s *runtimeState) initConfig() error {
 	return nil
 }
 
-// resolveStableUUID returns the node identity.
+// resolveStableUUID returns the node identity. The UUID is
+// also the HY2 password and the VMess id, so it must be a
+// secret: the old derivation, SHA-256("ip|"+public address)
+// with no salt, let anyone who knew the public IP:port
+// recompute it offline and connect without the subscription
+// (hunt7 team 20, P1).
 //
 // Order, highest priority first:
 //
 //  1. UUID / UID / TUUID / PASSWORD / PROXY_PASSWORD from the environment.
 //     An operator who sets one has decided the value; nothing overrides it.
 //
-//  2. The file on disk (.c4). Whatever is in it wins, unconditionally -- it
-//     was written by a boot that already worked out the identity, and a later
-//     boot has nothing better to say about it.
+//  2. The file on disk (.c4), unless it holds a legacy
+//     predictable value (below): an operator-chosen or
+//     already-rotated identity is kept verbatim, so stock
+//     deployments that already run a random UUID never churn.
 //
-//  3. Derived from the address, for a host that has never run before. This is
-//     what makes two deployments of the same image differ: identical software,
-//     different addresses, different UUIDs.
+//  3. Minted from the REALITY private key (HMAC, label
+//     "node-uuid"): the key is crypto/rand per deployment,
+//     sealed in .c5 and never published, so the identity is
+//     unguessable from outside yet stable -- losing the
+//     identity entry re-derives the same value, and only losing .c5 (which
+//     already changes pbk/sid/spx and breaks every imported
+//     client anyway) moves it. With no keypair available
+//     (unit-test states, key minting failure) an independent
+//     crypto/rand UUID is minted and persisted instead; the
+//     predictable legacy seed is the last resort only when
+//     even crypto/rand fails, because a predictable identity
+//     still serves nodes while no identity bricks them.
 //
-//  4. Derived from machine-id + hostname, for a host with no usable address
-//     (offline, loopback only, no interface).
-//
-// The read is deliberately not conditional on the address still matching. A
-// deployment that changes its address, or a container that is rebuilt with a
-// new one, keeps the identity it already has: rotating it would invalidate
-// every client configuration for no benefit. Delete .c4 to force a new one.
+// Stock migration, declared: a disk value equal to a legacy
+// derivation for the current address/host is rotated once
+// to the minted value and persisted. The server never
+// bricks -- it boots and publishes a fresh subscription --
+// but already-imported clients carry the old UUID (HY2
+// password included) and must re-import once, the same
+// one-time cost the obfs-password re-derivation charged. A
+// legacy value derived from an address the deployment no
+// longer has cannot be recognised and is kept; setting an
+// env UUID forces rotation there.
 func (s *runtimeState) resolveStableUUID() string {
 	idPath := s.statePath("machine.id")
 
@@ -1484,40 +1587,108 @@ func (s *runtimeState) resolveStableUUID() string {
 	// the next boot on.
 	if raw, ok := readStateFile(idPath); ok {
 		if txt := strings.TrimSpace(string(raw)); isValidUUIDv4(txt) {
-			return txt
+			if !s.isLegacyPredictableUUID(txt) {
+				return txt
+			}
+			// Stock rotation: this value is recomputable
+			// from the public address, and it is the HY2
+			// password. Rotate once to a secret-derived
+			// identity; the subscription republishes with
+			// the new value, imported clients re-import
+			// once. The minted value is stable (private-key
+			// HMAC), so even if persisting it fails the
+			// next boot rotates to the same value instead
+			// of churning.
+			uid := s.mintNodeUUID()
+			if err := writeSealedState(idPath, []byte(uid+"\n")); err != nil {
+				operatorWarnf("identity file could not be written (%v); the rotated identity is in use for this run but will not be remembered", err)
+			}
+			operatorWarnf("node identity was derivable from the public address and has been rotated once; re-import the subscription on clients")
+			return uid
 		} else if txt != "" {
 			operatorWarnf("stored node identity is not a valid UUID; deriving a fresh identity")
 		}
 	}
 
-	seed := ""
-	if ip := s.primaryIP(); ip != "" {
-		seed = "ip|" + ip
-	} else {
-		var parts []string
-		for _, p := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
-			if b, err := os.ReadFile(p); err == nil {
-				if t := strings.TrimSpace(string(b)); t != "" {
-					parts = append(parts, t)
-					break
-				}
-			}
-		}
-		if host, err := os.Hostname(); err == nil && host != "" {
-			parts = append(parts, host)
-		}
-		seed = strings.Join(parts, "|")
-		if seed == "" {
-			seed = "app-runtime-stable-seed"
-		}
-		seed = "host|" + seed
-	}
-
-	uid := uuidFromSeed(seed)
+	uid := s.mintNodeUUID()
 	if err := writeSealedState(idPath, []byte(uid+"\n")); err != nil {
 		operatorWarnf("identity file could not be written (%v); a fresh identity will be derived next start and imported clients will break", err)
 	}
 	return uid
+}
+
+// legacyIdentitySeed reproduces the pre-fix identity seed for
+// the current address/host, for recognising stock values
+// that are computable offline. It must never mint a new
+// identity again except as the crypto/rand-failure last
+// resort in mintNodeUUID.
+func (s *runtimeState) legacyIdentitySeed() string {
+	if ip := s.primaryIP(); ip != "" {
+		return "ip|" + ip
+	}
+	var parts []string
+	for _, p := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if b, err := os.ReadFile(p); err == nil {
+			if t := strings.TrimSpace(string(b)); t != "" {
+				parts = append(parts, t)
+				break
+			}
+		}
+	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		parts = append(parts, host)
+	}
+	seed := strings.Join(parts, "|")
+	if seed == "" {
+		seed = "app-runtime-stable-seed"
+	}
+	return "host|" + seed
+}
+
+// isLegacyPredictableUUID reports whether txt is a value the
+// old unsalted derivation would have produced for this
+// deployment (address spelling case aside for hostnames).
+func (s *runtimeState) isLegacyPredictableUUID(txt string) bool {
+	seed := s.legacyIdentitySeed()
+	if txt == uuidFromSeed(seed) {
+		return true
+	}
+	if lowered := strings.ToLower(seed); lowered != seed {
+		return txt == uuidFromSeed(lowered)
+	}
+	return false
+}
+
+// mintNodeUUID creates a secret node identity: HMAC of the
+// REALITY private key when a keypair is available (loading
+// or minting it here, before initConfig's own call, which
+// then no-ops), else an independent crypto/rand UUID. The
+// legacy seed is reached only if crypto/rand itself fails.
+func (s *runtimeState) mintNodeUUID() string {
+	if s.privateKey == "" && s.runtimeDir != "" {
+		// A minting failure here is not fatal to identity:
+		// initConfig retries ensureRealityKeypair and aborts
+		// there if the keypair truly cannot be made.
+		_ = s.ensureRealityKeypair()
+	}
+	if s.privateKey != "" {
+		return uuidFromBytes(s.keyHMAC("node-uuid"))
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return uuidFromBytes(raw[:])
+	}
+	return uuidFromSeed(s.legacyIdentitySeed())
+}
+
+// uuidFromBytes shapes the first 16 bytes as a v4 UUID.
+func uuidFromBytes(raw []byte) string {
+	var b [16]byte
+	copy(b[:], raw)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // isValidUUIDv4 reports whether v is a well-formed version-4 UUID:
@@ -1560,7 +1731,10 @@ func (s *runtimeState) primaryIP() string {
 	return hostIP()
 }
 
-// uuidFromSeed builds a UUID-shaped string from a seed.
+// uuidFromSeed builds a UUID-shaped string from a seed. It
+// survives only to recognise legacy predictable identities
+// (and as the crypto/rand-failure last resort); new
+// identities come from mintNodeUUID.
 //
 // The version and variant bits are set so the result is a well-formed v4 UUID:
 // clients validate the shape, and a string that merely looks like one is
@@ -1616,9 +1790,9 @@ func validSpxValue(v string) bool {
 // ensureRealityKeypair loads the REALITY keypair from sealed state, or mints
 // one with crypto/rand and seals it.
 //
-// It runs twice on a normal boot: once from initConfig, so the subscription
-// path and the site identity can be seeded from the private key instead of
-// the IP-derived UUID, and once from ensureKeysAndCerts, which adds the
+// It runs on a normal boot from resolveStableUUID/initConfig, so the
+// node identity and subscription path can be seeded from the private
+// key, and again from ensureKeysAndCerts, which adds the
 // short id, the spider path and the certificate. The second call is a no-op
 // when the first already filled the fields. A failure to generate (crypto/rand
 // failing) is an error, not a fallback: without a keypair there is no REALITY
@@ -1727,6 +1901,13 @@ func (s *runtimeState) validManualSubPath(p string) bool {
 			strings.HasPrefix(sp, p+"/")) {
 		return false
 	}
+	// Webhook receiver path too (console validation already
+	// checked it; env-direct API_PATH skipped it and could
+	// shadow the receiver route).
+	if hook := reachHookPath(s); hook != "" &&
+		adminPathCollides("/"+p, hook) {
+		return false
+	}
 	return true
 }
 
@@ -1752,9 +1933,9 @@ func subPathSeeded(raw string) (seeded, explicit bool) {
 // HMAC-SHA-256 keyed by the REALITY private key.
 //
 // The key matters, not the construction. The old construction keyed the HMAC
-// with the UUID, and the UUID is SHA-256("ip|"+public IP) -- anyone who can
-// reach the port already knows the IP, so they could recompute the UUID and
-// then the path offline, no request needed. The private key is minted per
+// with the UUID, and the UUID was SHA-256("ip|"+public IP) -- anyone who
+// could reach the port already knew the IP, so they could recompute the
+// UUID and then the path offline, no request needed. The private key is minted per
 // deployment with crypto/rand, sealed into .c5, and only its public half ever
 // leaves the machine, so the path is unguessable from outside -- a capability
 // URL, not a public one. That is what lets the subscription stay
@@ -1763,9 +1944,9 @@ func subPathSeeded(raw string) (seeded, explicit bool) {
 // Fallback: if the keypair is empty -- a runtimeState that never ran
 // initConfig, which is what the unit tests build -- there is no
 // per-deployment secret to key with, and the old UUID-keyed derivation is
-// used so the service still answers. That path is guessable from the IP, and
-// the debug line says so; in production initConfig always mints the keypair
-// before the path is derived, so this branch never runs there.
+// used so the service still answers; in production initConfig always
+// mints the keypair before the path is derived, so this branch never
+// runs there.
 func (s *runtimeState) derivedSubPath() string {
 	if s.privateKey != "" {
 		key, err := base64.RawURLEncoding.DecodeString(s.privateKey)
@@ -1776,7 +1957,7 @@ func (s *runtimeState) derivedSubPath() string {
 		mac.Write([]byte("sub-path"))
 		return hex.EncodeToString(mac.Sum(nil))[:16]
 	}
-	debugf("no reality keypair; deriving subscription path from UUID (guessable from IP)")
+	debugf("no reality keypair; deriving subscription path from UUID")
 	mac := hmac.New(sha256.New, []byte(s.uuid+"|r|manifest"))
 	mac.Write([]byte("p"))
 	return hex.EncodeToString(mac.Sum(nil))[:16]
@@ -1845,7 +2026,8 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 	// Values already sealed in .c5 keep winning (below), so an existing
 	// deployment keeps its sid/spx -- only a fresh keypair gets the new
 	// derivation, which is the same no-rotation property the subscription
-	// path has. The UUID itself is untouched (deliberate design).
+	// path has. The UUID is private-key HMAC as well
+	// (resolveStableUUID); it is no longer IP-derivable.
 	if len(s.shortID) != 16 || !isLowerHex(s.shortID) {
 		s.shortID = s.derivedShortID()
 	}
@@ -2039,22 +2221,131 @@ func (s *runtimeState) stopChan() <-chan struct{} {
 // failed start reports an error and can be retried instead of leaving the
 // process marked "running" with nothing listening.
 func (s *runtimeState) abortStart() {
+	s.mu.RLock()
+	gen := s.runGen
+	s.mu.RUnlock()
+	s.abortStartGen(gen)
+}
+
+// abortStartGen is abortStart scoped to one boot generation
+// (hunt7 team19 P2-1): a stale boot that fails after rt1 and
+// a fresh rt0 claim must not tear down the new generation's
+// stopCh/running/engine -- the unconditional abort did
+// exactly that, leaving the new boot to listen behind a nil
+// stopCh with immortal goroutines. Returns false when the
+// generation is no longer current (nothing was touched).
+func (s *runtimeState) abortStartGen(gen uint64) bool {
 	s.mu.Lock()
+	if gen != s.runGen {
+		s.mu.Unlock()
+		return false
+	}
 	ch := s.stopCh
 	s.stopCh = nil
 	s.running = false
 	s.runGen++
 	s.tunnelUp = false
+	s.linkGen++
 	inst := s.boxInst
 	s.boxInst = nil
+	ln := s.tcpLn
+	s.tcpLn = nil
 	s.mu.Unlock()
 
 	if ch != nil {
 		close(ch)
 	}
+	if ln != nil {
+		_ = ln.Close()
+	}
 	if inst != nil {
 		_ = inst.Close()
 	}
+	return true
+}
+
+// claimBoot is rt0's claim gate. Exactly one caller wins the
+// boot (gen returned, wait nil); a caller that arrives while
+// that boot is in flight gets its bootDone channel to wait
+// on instead of a false success; a caller that arrives once
+// serving gets alreadyRunning. running is claimed with the
+// boot (the engine install gate keys off it), booting is
+// what tells the two apart.
+// bootWait carries one boot's outcome to concurrent rt0
+// callers: err is written before done closes, and the
+// struct is never reused, so late waiters cannot observe
+// a newer boot's result.
+type bootWait struct {
+	done chan struct{}
+	err  string
+}
+
+func (s *runtimeState) claimBoot() (gen uint64, wait *bootWait, alreadyRunning bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.booting {
+		return s.runGen, s.boot, false
+	}
+	if s.running {
+		return s.runGen, nil, true
+	}
+	s.running = true
+	s.booting = true
+	s.runGen++
+	s.stopCh = make(chan struct{})
+	s.boot = &bootWait{done: make(chan struct{})}
+	return s.runGen, nil, false
+}
+
+// finishBoot publishes a boot's result to any rt0 waiting on
+// it and clears the booting latch. Generation-scoped like
+// abortStartGen: a stale boot finishing late must not clear
+// a newer boot's latch or overwrite its result.
+func (s *runtimeState) finishBoot(gen uint64, errStr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.booting || s.boot == nil {
+		return
+	}
+	// The boot that owns the latch is the one whose claim
+	// created s.boot; rt1 bumps runGen without clearing
+	// booting, so ownership is "booting still set", and a
+	// newer claim cannot exist until this latch clears.
+	_ = gen
+	s.boot.err = errStr
+	s.booting = false
+	close(s.boot.done)
+	s.boot = nil
+}
+
+// bootWaitResult reads one boot's outcome after its done
+// closed: its recorded error wins; a clean boot is success
+// while serving (or while a newer boot is already in
+// flight -- the waiter must not be failed by a successor
+// claim overwriting shared state); clean boot + stopped
+// with nothing newer is the rt1-after-boot note.
+func (s *runtimeState) bootWaitResult(w *bootWait) string {
+	if w != nil && w.err != "" {
+		return w.err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.running || s.booting {
+		return ""
+	}
+	return "runtime stopped during boot"
+}
+
+// genCurrent reports whether gen is still the live
+// generation with a stop channel: the rt0 tail gate before
+// installing listeners/goroutines (hunt7 team19 P2-1).
+func (s *runtimeState) genCurrent(gen uint64) (stopCh <-chan struct{}, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if gen != s.runGen || !s.running || s.stopCh == nil {
+		return nil, false
+	}
+	return s.stopCh, true
 }
 
 // startEmbeddedEngine builds the in-process engine and starts its listeners.
@@ -2582,8 +2873,35 @@ func notifyOnValue(raw string) bool {
 	return false
 }
 
+// notifyDoubleOffInEnv reports the tool/CI double-off in the
+// process environment: NOTIFY_ON and TG_NOTIFY both explicitly
+// off. That pair is how selftest/audit tooling silences an
+// instance, and it must win over console-owned settings --
+// reusing a production settings directory locally otherwise
+// resurrected notifications the tool had switched off (the
+// settings NOTIFY_ON=1 outranked both environ switches). A
+// single environ off stays subject to console ownership.
+func notifyDoubleOffInEnv() bool {
+	for _, name := range []string{"NOTIFY_ON", "TG_NOTIFY"} {
+		v := environValueOf(name)
+		if v == "" || notifyOnValue(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// notifySwitchOn is the NOTIFY_ON verdict alone (no credential
+// check), honouring the environ double-off kill switch.
+func (s *runtimeState) notifySwitchOn() bool {
+	if notifyDoubleOffInEnv() {
+		return false
+	}
+	return notifyOnValue(s.getEnv("NOTIFY_ON", "1"))
+}
+
 func (s *runtimeState) tgNotifyEnabled() bool {
-	if !notifyOnValue(s.getEnv("NOTIFY_ON", "1")) {
+	if !s.notifySwitchOn() {
 		return false
 	}
 	chat, token := s.tgCreds()
@@ -2600,14 +2918,37 @@ func (s *runtimeState) tgNotifyEnabled() bool {
 func (s *runtimeState) startTelegramNotify() {
 	stop := s.stopChan()
 	s.mu.Lock()
+	if s.tgWake == nil {
+		s.tgWake = make(chan struct{}, 1)
+	}
 	if s.tgWatcherRunning && s.tgWatcherStop == stop {
 		s.mu.Unlock()
+		// Already running: wake it. A console save (new
+		// credentials / switch / force) used to wait out
+		// the watcher's current sleep -- up to the 30m
+		// permanent cadence, past the force expiry.
+		s.wakeTelegramNotify()
 		return
 	}
 	s.tgWatcherRunning = true
 	s.tgWatcherStop = stop
 	s.mu.Unlock()
 	go s.notifyTelegramWhenReady(stop)
+}
+
+// wakeTelegramNotify interrupts the watcher's sleep so the
+// next step runs now (console save, force). Non-blocking.
+func (s *runtimeState) wakeTelegramNotify() {
+	s.mu.RLock()
+	wake := s.tgWake
+	s.mu.RUnlock()
+	if wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 // subNodeLines decodes a base64 subscription to its node lines; a
@@ -2721,6 +3062,62 @@ type tgWatcherState struct {
 	readySig          string
 	warnedEmpty       bool
 	warnedHalf        bool
+	// lastSentAt + recentSigs bound change-card rate: a
+	// flapping signature (tunnel down/up, candidate address
+	// oscillation) used to send a full secret card every
+	// ~40s. Novel cards are at most one per
+	// tgChangeMinInterval; a signature already sent inside
+	// tgRepeatSigWindow is adopted silently instead of
+	// re-sent (the operator already holds that card).
+	lastSentAt time.Time
+	recentSigs map[string]time.Time
+}
+
+// tgChangeMinInterval is the minimum spacing between
+// non-forced notification cards.
+const tgChangeMinInterval = 2 * time.Minute
+
+// tgRepeatSigWindow suppresses re-sending a card signature
+// that was already delivered inside the window.
+const tgRepeatSigWindow = 30 * time.Minute
+
+// tgRestartDebounce suppresses the boot card when the same
+// signature was sent this recently before a restart
+// (crash-loop / redeploy spam: tgSentSig is memory-only).
+const tgRestartDebounce = 10 * time.Minute
+
+// tgPersistedLastSend reads the sealed-settings record of
+// the last delivered card (NOTIFY_LAST_SIG/NOTIFY_LAST_AT,
+// written on every successful send). Settings-layer only:
+// an environ/profile value must not forge the record.
+func (s *runtimeState) tgPersistedLastSend() (string, time.Time) {
+	s.mu.RLock()
+	sig := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_SIG"])
+	atRaw := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_AT"])
+	s.mu.RUnlock()
+	sec, err := strconv.ParseInt(atRaw, 10, 64)
+	if sig == "" || err != nil || sec <= 0 {
+		return "", time.Time{}
+	}
+	return sig, time.Unix(sec, 0)
+}
+
+// tgRecordLastSend persists the delivered-card record for
+// the restart debounce. Best-effort: a failed write keeps
+// the in-memory rate limits and is not silent in debug.
+func (s *runtimeState) tgRecordLastSend(sig string, now time.Time) {
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		return
+	}
+	if err := s.persistAdminSettings(map[string]string{
+		"NOTIFY_LAST_SIG": sig,
+		"NOTIFY_LAST_AT":  strconv.FormatInt(now.Unix(), 10),
+	}); err != nil {
+		debugf("telegram last-send record not persisted: %v", err)
+	}
 }
 
 // tgWarmGrace bounds how long the watcher waits for a warming
@@ -2786,6 +3183,47 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	}
 	w.warnedEmpty = false
 	w.waitingEmptySince = time.Time{}
+	if !force {
+		if w.lastSentAt.IsZero() {
+			// First step of this process: seed the rate
+			// clock from the persisted last send, and
+			// adopt (do not re-send) the same card when
+			// it went out inside the restart debounce --
+			// a crash loop otherwise sends one full card
+			// per boot.
+			if psig, pat := s.tgPersistedLastSend(); !pat.IsZero() && !pat.After(now) {
+				w.lastSentAt = pat
+				if sentSig == "" && psig == facts.sig &&
+					now.Sub(pat) < tgRestartDebounce {
+					sentSig = facts.sig
+					s.mu.Lock()
+					s.tgSent = true
+					s.tgSentSig = facts.sig
+					s.mu.Unlock()
+					if w.recentSigs == nil {
+						w.recentSigs = map[string]time.Time{}
+					}
+					w.recentSigs[facts.sig] = pat
+				}
+			}
+		}
+		if sentSig != "" && facts.sig != sentSig {
+			if at, ok := w.recentSigs[facts.sig]; ok &&
+				!at.After(now) && now.Sub(at) < tgRepeatSigWindow {
+				// Flap back to a card already delivered
+				// inside the window (tunnel down/up,
+				// candidate oscillation): adopt it
+				// silently, the operator holds that card.
+				s.mu.Lock()
+				s.tgSentSig = facts.sig
+				s.mu.Unlock()
+				w.pendingSig = ""
+				w.waitingReadySince = time.Time{}
+				w.readySig = ""
+				return 30 * time.Second
+			}
+		}
+	}
 	if !force && facts.sig == sentSig {
 		w.pendingSig = ""
 		w.waitingReadySince = time.Time{}
@@ -2822,6 +3260,17 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			return 10 * time.Second
 		}
 	}
+	if !force && !w.lastSentAt.IsZero() {
+		// Change-card rate cap (also across a restart via
+		// the persisted clock): coalesce flapping into at
+		// most one novel card per interval; the latest
+		// signature sends when the window opens. Force
+		// (console save) and the first card are exempt.
+		if elapsed := now.Sub(w.lastSentAt); elapsed >= 0 &&
+			elapsed < tgChangeMinInterval {
+			return tgChangeMinInterval - elapsed
+		}
+	}
 	if w.failedSig != "" && w.failedSig != facts.sig {
 		w.failures = 0
 		w.failedSig = ""
@@ -2847,10 +3296,12 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			delay = 5 * time.Minute
 		}
 		if ra := tgRetryAfter(err); ra > delay {
+			// Honour retry_after in full: capping it at
+			// 10m retried inside Telegram's flood window
+			// and extended the ban. The watcher sleep is
+			// sliced/wakeable, so a long delay no longer
+			// parks credential fixes.
 			delay = ra
-		}
-		if delay > 10*time.Minute {
-			delay = 10 * time.Minute
 		}
 		if tgPermanent(err) {
 			// Permanent verdict (bad token/chat/card):
@@ -2868,12 +3319,23 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	w.waitingEmptySince = time.Time{}
 	w.waitingReadySince = time.Time{}
 	w.readySig = ""
+	w.lastSentAt = now
+	if w.recentSigs == nil {
+		w.recentSigs = map[string]time.Time{}
+	}
+	for sig, at := range w.recentSigs {
+		if now.Sub(at) >= tgRepeatSigWindow {
+			delete(w.recentSigs, sig)
+		}
+	}
+	w.recentSigs[facts.sig] = now
 	s.mu.Lock()
 	s.tgSent = true
 	s.tgSentSig = facts.sig
 	s.tgForceNotify = false
 	s.tgForceAt = time.Time{}
 	s.mu.Unlock()
+	s.tgRecordLastSend(facts.sig, now)
 	logf("INFO", "notify sent")
 	return 30 * time.Second
 }
@@ -2888,16 +3350,51 @@ func (s *runtimeState) notifyTelegramWhenReady(stop <-chan struct{}) {
 	w := &tgWatcherState{}
 	for {
 		delay := s.tgNotifyStep(w, time.Now(), s.sendTelegramNotification)
-		select {
-		case <-stop:
-			s.mu.Lock()
-			if s.tgWatcherStop == stop {
-				s.tgWatcherRunning = false
-				s.tgWatcherStop = nil
+		// Sleep in slices: a long delay (permanent 30m,
+		// retry_after, backoff) must not park a console
+		// save / force / queued honeypot alert. Wake
+		// re-steps at once; slice expiry only flushes the
+		// pending alert (self-gated on its nextTry) and
+		// checks the force flag, so failure backoff is
+		// never shortened by the slicing itself.
+		deadline := time.Now().Add(delay)
+		for {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
 			}
-			s.mu.Unlock()
-			return
-		case <-time.After(delay):
+			slice := remaining
+			if slice > 30*time.Second {
+				slice = 30 * time.Second
+			}
+			s.mu.RLock()
+			wake := s.tgWake
+			s.mu.RUnlock()
+			select {
+			case <-stop:
+				s.mu.Lock()
+				if s.tgWatcherStop == stop {
+					s.tgWatcherRunning = false
+					s.tgWatcherStop = nil
+				}
+				s.mu.Unlock()
+				return
+			case <-wake:
+				remaining = 0
+			case <-time.After(slice):
+				if slice < remaining {
+					s.flushPendingHoneypotAlert()
+					s.mu.RLock()
+					forced := s.tgForceNotify
+					s.mu.RUnlock()
+					if forced {
+						remaining = 0
+					}
+				}
+			}
+			if remaining <= 0 {
+				break
+			}
 		}
 	}
 }
@@ -3013,6 +3510,20 @@ func (s *runtimeState) subscriptionURL() string {
 	return link
 }
 
+// stripNotifyTimestamp removes the " · 时间: ..." tail of
+// the identity line (to end of line) for resume hashing.
+func stripNotifyTimestamp(part string) string {
+	idx := strings.Index(part, " · 时间: ")
+	if idx < 0 {
+		return part
+	}
+	rest := part[idx:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		return part[:idx] + rest[nl:]
+	}
+	return part[:idx]
+}
+
 func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	chatID, token := s.tgCreds()
 	if token == "" || chatID == "" {
@@ -3026,7 +3537,17 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	// card itself: a token change mid-card must not skip part 1
 	// for the new bot, and a changed card (entrances/identity)
 	// must not resume into differently-shaped parts.
-	cardSum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	// The identity line carries a second-resolution wall
+	// clock; hashing the rendered card verbatim made the
+	// resume signature change on every retry (watcher
+	// retries are >=15s apart), so part 1 re-sent each time.
+	// Strip the timestamp segment: name/form/host changes
+	// still restart the card, time alone does not.
+	normalized := make([]string, len(parts))
+	for i, part := range parts {
+		normalized[i] = stripNotifyTimestamp(part)
+	}
+	cardSum := sha256.Sum256([]byte(strings.Join(normalized, "\x00")))
 	sum := sha256.Sum256([]byte(subscription + "\x00" + chatID + "\x00" +
 		token + "\x00" + s.notifyAPIBase() + "\x00" + hex.EncodeToString(cardSum[:])))
 	sig := hex.EncodeToString(sum[:])
@@ -3081,12 +3602,23 @@ func (s *runtimeState) telegramCardParts(subscription string) []string {
 	parts := []string{first}
 	rest := subscription
 	for len(rest) > 0 {
+		// Chunk by escaped length: a plaintext subscription
+		// full of '&' escapes 5x, so a 3500-byte raw chunk
+		// could exceed Telegram's 4096 limit and 400-loop.
 		chunk := rest
-		if len(chunk) > 3500 {
-			chunk = chunk[:3500]
-			for len(chunk) > 0 && !utf8.ValidString(chunk) {
-				chunk = chunk[:len(chunk)-1]
+		if len(html.EscapeString(chunk)) > 3400 {
+			cut := 0
+			for cut < len(rest) {
+				_, size := utf8.DecodeRuneInString(rest[cut:])
+				if len(html.EscapeString(rest[:cut+size])) > 3400 {
+					break
+				}
+				cut += size
 			}
+			if cut == 0 {
+				cut = len(rest)
+			}
+			chunk = rest[:cut]
 		}
 		rest = rest[len(chunk):]
 		parts = append(parts, "节点:\n<pre>"+html.EscapeString(chunk)+"</pre>")
@@ -3181,6 +3713,15 @@ func tgRetryAfter(err error) time.Duration {
 // blind-retrying 400/429 (ignoring retry_after) both spams and
 // extends the rate limit.
 func (s *runtimeState) sendTelegramText(body string) error {
+	if !s.notifySwitchOn() {
+		// The send layer itself honours NOTIFY_ON (and
+		// the environ double-off): callers gate at entry,
+		// but a switch-off during the internal retries
+		// must not still deliver to the old destination.
+		// Non-permanent: a queued honeypot alert retries
+		// after re-enable instead of being dropped.
+		return &tgSendError{msg: "telegram notifications disabled"}
+	}
 	if !s.notifyEgressAllowed() {
 		// Single Telegram egress point: a test/CI form may
 		// only talk to a loopback capture server, never to
@@ -3214,6 +3755,19 @@ func (s *runtimeState) sendTelegramText(body string) error {
 		}}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// Re-check before every retry: notifications
+			// switched off, or credentials/API base edited
+			// (e.g. the card was going to the wrong chat),
+			// abort instead of delivering to the old
+			// destination; the watcher re-sends under the
+			// new signature.
+			chatNow, tokenNow := s.tgCreds()
+			if !s.notifySwitchOn() || chatNow != chatID ||
+				tokenNow != token || s.notifyAPIBase() != base {
+				return &tgSendError{msg: "telegram destination changed during send"}
+			}
+		}
 		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 		if err != nil {
 			return err
@@ -3245,6 +3799,11 @@ func (s *runtimeState) sendTelegramText(body string) error {
 			te := &tgSendError{msg: fmt.Sprintf("telegram HTTP %d", code)}
 			if verdict.Parameters.RetryAfter > 0 {
 				te.retryAfter = time.Duration(verdict.Parameters.RetryAfter) * time.Second
+			} else if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+				// 503/429 from a self-hosted NOTIFY_API
+				// proxy carries the delay in the header,
+				// not Telegram's JSON parameters.
+				te.retryAfter = time.Duration(secs) * time.Second
 			}
 			if code == 429 {
 				if te.retryAfter == 0 {
@@ -3256,10 +3815,16 @@ func (s *runtimeState) sendTelegramText(body string) error {
 				te.permanent = true
 				return te // redirect refused, see client above
 			}
-			if code >= 400 && code < 500 {
+			if code >= 400 && code < 500 &&
+				code != 408 && code != 409 && code != 425 {
 				te.permanent = true
 				return te
 			}
+			// 408/409/425 are retryable (proxy timeout /
+			// conflict / too-early): judging them permanent
+			// dropped honeypot alerts on one proxy hiccup.
+			// They fall through to the internal retries,
+			// then the watcher/pending backoff.
 			lastErr = te
 		} else {
 			lastErr = err
@@ -4279,6 +4844,18 @@ func (c *prefixConn) CloseWrite() error {
 // The old code called net.Listen inside a goroutine and returned on error, so
 // service_start reported success while nothing was listening.
 func (s *runtimeState) listenMultiplexer() error {
+	// gen 0 = unchecked direct install (tests, legacy
+	// callers); rt0 always passes its boot generation.
+	return s.listenMultiplexerGen(0)
+}
+
+// listenMultiplexerGen installs the listener only if gen is
+// still the live generation (hunt7 team19 P2-1): rt1 landing
+// between engine build and listen used to leave a resurrected
+// listener serving behind running=false, unstoppable because
+// rt1's early return saw nothing running. A stale install
+// closes the fresh listener and errors instead.
+func (s *runtimeState) listenMultiplexerGen(gen uint64) error {
 	var ln net.Listener
 	var err error
 	if s.listenFD > 0 {
@@ -4295,11 +4872,29 @@ func (s *runtimeState) listenMultiplexer() error {
 			return err
 		}
 	}
-	s.mu.Lock()
-	s.tcpLn = ln
-	s.mu.Unlock()
-	go s.serveMultiplexer(ln)
+	stopCh, ok := s.installListenerGen(gen, ln)
+	if !ok {
+		return fmt.Errorf("runtime stopped during boot")
+	}
+	go s.serveMultiplexerStop(ln, stopCh)
 	return nil
+}
+
+// installListenerGen is the shared install gate for both
+// listeners: gen must still be current and running, checked
+// under the same lock rt1/abortStart mutate under. On a
+// stale gen the listener is closed, never installed.
+func (s *runtimeState) installListenerGen(gen uint64, ln net.Listener) (<-chan struct{}, bool) {
+	s.mu.Lock()
+	if gen != 0 && (gen != s.runGen || !s.running || s.stopCh == nil) {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil, false
+	}
+	s.tcpLn = ln
+	stopCh := s.stopCh
+	s.mu.Unlock()
+	return stopCh, true
 }
 
 // recoverConn keeps one connection's panic from taking the process
@@ -4313,11 +4908,20 @@ func recoverConn() {
 }
 
 func (s *runtimeState) serveMultiplexer(ln net.Listener) {
+	s.serveMultiplexerStop(ln, s.stopChan())
+}
+
+// serveMultiplexerStop serves until ln fails and this
+// generation's stopCh is closed. The channel is captured at
+// install, not re-read per accept error: after rt1->rt0 the
+// field holds the NEW generation's channel, and an old loop
+// re-reading it would spin forever on its closed listener.
+func (s *runtimeState) serveMultiplexerStop(ln net.Listener, stopCh <-chan struct{}) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-s.stopChan():
+			case <-stopCh:
 				return
 			default:
 				time.Sleep(50 * time.Millisecond)
@@ -4358,17 +4962,40 @@ func rt0(profile *C.char) *C.char {
 	// would wipe values the first start already captured (and the
 	// loader has since scrubbed from the block). Claiming under the
 	// lock also closes the race where two concurrent rt0 calls both
-	// pass the check. abortStart clears the claim on failure, so a
-	// failed start can still be retried.
-	app.mu.Lock()
-	if app.running {
-		app.mu.Unlock()
+	// pass the check. abortStartGen clears the claim on failure,
+	// so a failed start can still be retried.
+	//
+	// Booting is not running (hunt7 team19 P2-3): a second rt0
+	// that arrives while the first boot is still in flight waits
+	// for its real result instead of returning instant success
+	// for a runtime that has not listened yet and may still
+	// fail -- the Node boot-timeout retry shape, where the
+	// false success closed the game fallback for good.
+	gen, wait, alreadyRunning := app.claimBoot()
+	if alreadyRunning {
 		return nil
 	}
-	app.running = true
-	app.runGen++
-	app.stopCh = make(chan struct{})
-	app.mu.Unlock()
+	if wait != nil {
+		<-wait.done
+		if errStr := app.bootWaitResult(wait); errStr != "" {
+			return C.CString(errStr)
+		}
+		return nil
+	}
+	result := rt0Boot(gen, profile)
+	errStr := ""
+	if result != nil {
+		errStr = C.GoString(result)
+	}
+	app.finishBoot(gen, errStr)
+	return result
+}
+
+// rt0Boot is the boot body for the claim winner. Every abort
+// and install below is scoped to gen, so an rt1 (and a fresh
+// claim behind it) landing mid-boot cannot be torn down or
+// resurrected over by this stale boot (hunt7 team19 P2-1).
+func rt0Boot(gen uint64, profile *C.char) *C.char {
 
 	// Apply the container's cgroup quota to the runtime before anything
 	// allocates. On a Pterodactyl server this is the difference between
@@ -4421,7 +5048,7 @@ func rt0(profile *C.char) *C.char {
 	// the start the same way a certificate failure aborts it, instead of
 	// running with a port that was never actually free.
 	if err := app.initConfig(); err != nil {
-		app.abortStart()
+		app.abortStartGen(gen)
 		return C.CString(err.Error())
 	}
 	// The cover state needs the runtime directory, which only exists once
@@ -4432,7 +5059,7 @@ func rt0(profile *C.char) *C.char {
 	// (guard.c gd_scrub_env): at that point every value has been read into
 	// envOverrides, so blanking the tokens cannot take a setting with it.
 	if err := app.ensureKeysAndCerts(); err != nil {
-		app.abortStart()
+		app.abortStartGen(gen)
 		return C.CString(err.Error())
 	}
 
@@ -4470,7 +5097,7 @@ func rt0(profile *C.char) *C.char {
 	}
 
 	if err := app.startEmbeddedEngine(); err != nil {
-		app.abortStart()
+		app.abortStartGen(gen)
 		return C.CString(err.Error())
 	}
 
@@ -4528,23 +5155,37 @@ func rt0(profile *C.char) *C.char {
 	// The site serves the same assets in both shapes, so the disk
 	// copies materialize in both: the realStand branch used to
 	// skip this and its listing disagreed with the served site.
-	materializeArenaAssets(app.baseDir)
+	// Off the listen path: a cold/stale gallery disk used to
+	// draw all twelve pictures synchronously before the port
+	// opened. Served bytes never depended on the disk copy;
+	// the listing converges moments after listen.
+	go materializeArenaAssets(app.baseDir)
 	if app.realStand {
 		// The transport owns its own port, so the site owns the public one.
-		if err := app.listenFrontend(fmt.Sprintf(":%d", app.port)); err != nil {
-			app.abortStart()
+		if err := app.listenFrontendGen(gen, fmt.Sprintf(":%d", app.port)); err != nil {
+			app.abortStartGen(gen)
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
 		}
 	} else {
 		// One port, one listener: the multiplexer serves both protocols and
 		// hands plain HTTP to the frontend in place.
-		if err := app.listenMultiplexer(); err != nil {
-			app.abortStart()
+		if err := app.listenMultiplexerGen(gen); err != nil {
+			app.abortStartGen(gen)
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
 		}
 	}
 
-	stopCh := app.stopChan()
+	// Tail gate (hunt7 team19 P2-1): rt1 may have landed
+	// while materialize/listen ran. Launching the loops
+	// below behind a nil stopCh made them immortal and
+	// resurrected the site behind running=false, where no
+	// later rt1 could stop it. A stale gen launches
+	// nothing and reports the stop honestly.
+	stopCh, genOK := app.genCurrent(gen)
+	if !genOK {
+		app.abortStartGen(gen)
+		return C.CString("runtime stopped during boot")
+	}
 	go app.connectorLoop(stopCh)
 	app.applyForm(false)
 	if app.subFilePath != "" {
@@ -4656,6 +5297,14 @@ func rt0(profile *C.char) *C.char {
 		}
 	}()
 	debugf("mode=%s", tunnelMode)
+	// Final generation check: an rt1 that landed during the
+	// launch segment above must not let this boot report
+	// success for a runtime that is already stopped. The
+	// goroutines launched hold this gen's stopCh, which rt1
+	// closed, so they exit on their own.
+	if _, genOK := app.genCurrent(gen); !genOK {
+		return C.CString("runtime stopped during boot")
+	}
 	return nil
 }
 
@@ -4668,6 +5317,12 @@ func rt1() C.int {
 	}
 	app.running = false
 	app.runGen++
+	// Bump linkGen with the stop (hunt7 team19 P2-1 tail):
+	// an in-flight refresh's adoptRelayHost must not write
+	// tunnelUp/argoDomain back after shutdown.
+	app.linkGen++
+	app.tunnelUp = false
+	app.tunnelHost = ""
 	if app.stopCh != nil {
 		close(app.stopCh)
 		app.stopCh = nil
@@ -4688,10 +5343,6 @@ func rt1() C.int {
 	// own shutdown path. Clearing the state here is all this side should do:
 	// stopping a module we never started would be acting on someone else's
 	// resource, and the launcher may still be running.
-	app.mu.Lock()
-	app.tunnelUp = false
-	app.tunnelHost = ""
-	app.mu.Unlock()
 	app.stopSubscriptionFile()
 	return 0
 }
@@ -6423,16 +7074,16 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 	if (req.method == "GET" || req.method == "HEAD") &&
 		(strings.HasPrefix(path, "/gallery/img/") ||
 			strings.HasPrefix(path, "/gallery/download/")) {
-		download := strings.HasPrefix(path, "/gallery/download/")
-		// Exact spelling first, generation second: a mangled
-		// or suffix-less name must 404 without drawing (and
-		// caching) a picture nobody legitimately asked for.
-		rest := path[strings.LastIndex(path, "/")+1:]
-		if req.exactPath() != path || !strings.HasSuffix(rest, ".png") {
+		// Exact spelling first, generation second: a mangled,
+		// suffix-less or multi-segment name must 404 without
+		// drawing (and caching) a picture nobody legitimately
+		// asked for. The old last-segment parse also served
+		// /gallery/img/x/<slug>.png.
+		slug, download, slugOK := gallerySlugFromPath(path)
+		if req.exactPath() != path || !slugOK {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		slug := strings.TrimSuffix(rest, ".png")
 		data, item := galleryPNG(slug)
 		if data == nil {
 			s.writeError(bw, req, 404, keep)
@@ -6680,9 +7331,11 @@ func (s *runtimeState) admitHomeSession(skey, addrKey string) bool {
 	if seen, ok := st.sessions[skey]; ok &&
 		now.Sub(seen) <= driftlineSessionTTL {
 		st.sessions[skey] = now
-		if skey != addrKey {
-			delete(st.sessions, addrKey)
-		}
+		// No address-entry delete on refresh: that entry may
+		// be a cookieless neighbour behind the same NAT, and
+		// deleting it on every page load kept erasing them.
+		// Handover (new cookie session) below still retires
+		// it; otherwise it expires on its own TTL.
 		return true
 	}
 	// New (or expired) session. Handover from a live address
@@ -6695,7 +7348,7 @@ func (s *runtimeState) admitHomeSession(skey, addrKey string) bool {
 		}
 	}
 	if !handover &&
-		st.countLocked(now, true) >= driftlineCapacity-relayReserveSlots {
+		st.countForAdmissionLocked(now) >= driftlineCapacity-relayReserveSlots {
 		return false
 	}
 	// Per-IP distinct rate (handover is not a new pilot).
@@ -6725,11 +7378,17 @@ func (s *runtimeState) admitHomeSession(skey, addrKey string) bool {
 			}
 		}
 	}
-	st.admitSessionLocked(now)
-	st.sessions[skey] = now
-	if skey != addrKey {
+	if handover {
+		// Net-zero swap first, so a full table cannot refuse
+		// a handover that frees its own slot.
 		delete(st.sessions, addrKey)
+		st.sessions[skey] = now
+		return true
 	}
+	if !st.admitSessionLocked(now) {
+		return false // table full of live sessions: refuse, never overflow it
+	}
+	st.sessions[skey] = now
 	return true
 }
 
@@ -6799,9 +7458,15 @@ func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body cov
 	}
 	entry, saved, persisted := st.addScoreState(
 		s.runtimeDir, name, score, 0)
-	if persisted {
+	switch {
+	case persisted:
 		s.logScore(entry.Score)
-	} else {
+	case saved:
+		// On the board but not on disk: the one failure the
+		// operator needs to see. A trimmed-off score is
+		// neither -- it used to log "store write failed"
+		// (unbudgeted) on a healthy disk, so a full board
+		// plus rotating sourcesspammed a false alarm forever.
 		s.logScoreStoreFailed()
 	}
 	// Split save state: saved = accepted onto the board
@@ -6989,8 +7654,19 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// CF-Connecting-IP, and a direct loopback request with no
 		// CF headers must still land in its own (peer) bucket or
 		// a local flood is unlimited. Non-loopback connections
-		// were already charged at the sniff/accept.
+		// were charged once at the sniff/accept -- for the
+		// first request. Keep-alive successors are charged
+		// here per request: charging only the connection made
+		// the nominal 30 req/s into 100x that on one socket.
 		if isLoopbackRemote(remote) && !s.allowLoopbackRequest(req) {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			_ = writeResponse(bw, req, 503, jsonContent,
+				[]byte(`{"error":"room full","capacity":32}`), nil, false)
+			_ = bw.Flush()
+			return
+		}
+		if served > 0 && !isLoopbackRemote(remote) &&
+			!s.limiter.allow(clientKeyAddr(remote)) {
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_ = writeResponse(bw, req, 503, jsonContent,
 				[]byte(`{"error":"room full","capacity":32}`), nil, false)
@@ -7818,23 +8494,34 @@ func (f *wsDownstreamFilter) failOpen() error {
 // listenFrontend binds synchronously so service_start can report the failure,
 // then serves in the background.
 func (s *runtimeState) listenFrontend(listenAddr string) error {
+	return s.listenFrontendGen(0, listenAddr)
+}
+
+// listenFrontendGen is listenFrontend with the rt0
+// generation install gate (see listenMultiplexerGen).
+func (s *runtimeState) listenFrontendGen(gen uint64, listenAddr string) error {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.tcpLn = ln
-	s.mu.Unlock()
-	go s.serveFrontendListener(ln)
+	stopCh, ok := s.installListenerGen(gen, ln)
+	if !ok {
+		return fmt.Errorf("runtime stopped during boot")
+	}
+	go s.serveFrontendListenerStop(ln, stopCh)
 	return nil
 }
 
 func (s *runtimeState) serveFrontendListener(ln net.Listener) {
+	s.serveFrontendListenerStop(ln, s.stopChan())
+}
+
+func (s *runtimeState) serveFrontendListenerStop(ln net.Listener, stopCh <-chan struct{}) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
-			case <-s.stopChan():
+			case <-stopCh:
 				return
 			default:
 				time.Sleep(50 * time.Millisecond)
@@ -8134,13 +8821,59 @@ func (s *runtimeState) admitConn(conn net.Conn) (admitted, over bool, key, remot
 			s.releaseIP(key)
 		}
 	}
+	// Overflow fairness: one key may hold at most a quarter
+	// of the pool (loopback exempt -- it aggregates every
+	// tunnel visitor, and its rescue path is what a filled
+	// pool used to lock out). Silent holders refresh every
+	// sniff deadline, so without this 64 cheap connections
+	// owned the pool indefinitely.
+	pool := s.overflowChan()
+	if key != "" && !isLoopbackRemote(remote) {
+		s.connLiveMu.Lock()
+		if s.overflowLive == nil {
+			s.overflowLive = map[string]int{}
+		}
+		capPerKey := cap(pool) / 4
+		if capPerKey < 2 {
+			capPerKey = 2
+		}
+		if s.overflowLive[key] >= capPerKey {
+			s.connLiveMu.Unlock()
+			_ = conn.Close()
+			return false, false, key, remote
+		}
+		s.overflowLive[key]++
+		s.connLiveMu.Unlock()
+		select {
+		case pool <- struct{}{}:
+			return true, true, key, remote
+		default:
+			s.releaseOverflowKey(key)
+			_ = conn.Close()
+			return false, false, key, remote
+		}
+	}
 	select {
-	case s.overflowChan() <- struct{}{}:
+	case pool <- struct{}{}:
 		return true, true, key, remote
 	default:
 		_ = conn.Close()
 		return false, false, key, remote
 	}
+}
+
+// releaseOverflowKey drops one overflow refcount for key.
+func (s *runtimeState) releaseOverflowKey(key string) {
+	if key == "" {
+		return
+	}
+	s.connLiveMu.Lock()
+	if s.overflowLive[key] <= 1 {
+		delete(s.overflowLive, key)
+	} else {
+		s.overflowLive[key]--
+	}
+	s.connLiveMu.Unlock()
 }
 
 // overflowChan is the bounded pool excess connections are classified
@@ -8198,7 +8931,13 @@ func (s *runtimeState) admitIP(key string) bool {
 	// address leaks one map entry per source.
 	if now.Sub(s.connLiveGC) > time.Minute {
 		for k, e := range s.connLive {
-			if now.Sub(e.last) > connLiveIdle {
+			// Only empty entries: last moves on admit/release,
+			// so a long-lived connection's entry looks idle
+			// while count > 0. Deleting it reset that key's
+			// per-IP ceiling every 30 minutes and one address
+			// could walk its live count up to the whole
+			// global semaphore.
+			if e.count == 0 && now.Sub(e.last) > connLiveIdle {
 				delete(s.connLive, k)
 			}
 		}
@@ -8242,6 +8981,7 @@ func (s *runtimeState) releaseIP(key string) {
 
 func (s *runtimeState) releaseConn(key string, over bool) {
 	if over {
+		s.releaseOverflowKey(key)
 		select {
 		case <-s.overflowChan():
 		default:
@@ -8576,11 +9316,35 @@ func tuneRuntime() {
 	tunedEffectiveLimit = effective
 
 	// --- memory ---
+	// Explicit knobs are read through bootEnvRaw, not
+	// os.Getenv (hunt7 team07 P1): the classic launcher
+	// setenvs its file-header GOMEMLIMIT/GOGC/GOMAXPROCS/
+	// CONN_LIMIT into libc environ before dlopen, which the
+	// Go runtime's exec-time snapshot never sees. Judging
+	// "explicit" by os.Getenv alone silently overwrote all
+	// four header knobs with tier values. A libc-only value
+	// also has to be applied by hand below -- the runtime
+	// never sized itself by it.
 	tunedMemLimit = 0
 	if cur := debug.SetMemoryLimit(-1); cur < 1<<62 {
 		tunedMemLimit = cur
 	}
-	if os.Getenv("GOMEMLIMIT") == "" && effective > 0 {
+	memApplied := false
+	if raw := bootEnvRaw("GOMEMLIMIT"); raw != "" {
+		if v, ok := parseGoMemLimit(raw); ok {
+			memApplied = true
+			if v < 0 { // off
+				debug.SetMemoryLimit(1 << 62)
+				tunedMemLimit = 0
+			} else {
+				debug.SetMemoryLimit(v)
+				tunedMemLimit = v
+			}
+		} else {
+			operatorWarnf("GOMEMLIMIT %q is not a size or off; using the tier value", raw)
+		}
+	}
+	if !memApplied && effective > 0 {
 		target := int64(float64(effective) * heapFraction(effective))
 		if target > minHeapTarget {
 			debug.SetMemoryLimit(target)
@@ -8606,12 +9370,20 @@ func tuneRuntime() {
 	if tunedGOGC == 0 {
 		tunedGOGC = 100
 	}
-	if raw := strings.TrimSpace(os.Getenv("GOGC")); raw != "" {
-		if strings.EqualFold(raw, "off") {
-			tunedGOGC = -1
-		} else if n, err := strconv.Atoi(raw); err == nil {
-			tunedGOGC = n
+	gogcApplied := false
+	if raw := bootEnvRaw("GOGC"); raw != "" {
+		if v, ok := parseGoGCPercent(raw); ok {
+			// Apply, don't just record: a file-header GOGC
+			// never reached the runtime (see memory above).
+			debug.SetGCPercent(v)
+			tunedGOGC = v
+			gogcApplied = true
+		} else {
+			operatorWarnf("GOGC %q is not a positive number or off; using the tier value", raw)
 		}
+	}
+	if gogcApplied {
+		// explicit value landed; tier does not override
 	} else if lowMemMode {
 		_, gogc, _ := lowMemTier(effective)
 		debug.SetGCPercent(gogc)
@@ -8626,7 +9398,8 @@ func tuneRuntime() {
 	// rt0 reads CONN_LIMIT into app.connSem; when the environment did not set
 	// one, adopt the value this function derived. Written as an environment
 	// variable so the operator's own setting still wins by simply existing.
-	raw := strings.TrimSpace(os.Getenv("CONN_LIMIT"))
+	raw := bootEnvRaw("CONN_LIMIT")
+	connFromEnv := raw != ""
 	if raw == "" {
 		// Console-saved CONN_LIMIT: tuneRuntime runs before the
 		// settings load, so read the sealed layer directly
@@ -8647,9 +9420,11 @@ func tuneRuntime() {
 		// Publish the effective value for rt0's environ read,
 		// recorded as self-published so the console field is
 		// not panel-locked by our own write. A genuine panel
-		// value already in the environ is left untouched and
-		// stays panel-managed.
-		if strings.TrimSpace(os.Getenv("CONN_LIMIT")) == "" {
+		// or classic file-header value already in the environ
+		// is left untouched and stays panel-managed (the
+		// header value lives only in libc environ, which is
+		// why this checks connFromEnv, not os.Getenv).
+		if !connFromEnv {
 			_ = envSet("CONN_LIMIT", strconv.Itoa(n))
 			noteSelfPublishedEnv("CONN_LIMIT", strconv.Itoa(n))
 		}
@@ -8684,7 +9459,17 @@ func tuneRuntime() {
 	// above argues for and the ceiling the memory budget allows; the
 	// second P's mcache costs a few MB and buys back the QUIC/TLS
 	// latency a single P spent in GC assist.
-	if os.Getenv("GOMAXPROCS") == "" {
+	procsApplied := false
+	if raw := bootEnvRaw("GOMAXPROCS"); raw != "" {
+		if v, ok := parseGoMaxProcs(raw); ok {
+			// File-header value: the runtime never saw it.
+			setMaxProcs(v)
+			procsApplied = true
+		} else {
+			operatorWarnf("GOMAXPROCS %q is not a positive number; using the tier value", raw)
+		}
+	}
+	if !procsApplied {
 		var cores int
 		if lowMemMode {
 			cores = 2
@@ -8705,6 +9490,25 @@ func tuneRuntime() {
 		}
 	}
 	tunedGOMAXPROCS = runtime.GOMAXPROCS(0)
+
+	// Node V8 cap, cgroup-auto tier included (hunt7 team07
+	// P2-3): the thin/offline Node launchers only warn on
+	// explicit LOW_MEM=1, so the default 128MB shape (cgroup
+	// auto) ran the Node host uncapped and unwarned, and a
+	// substring check let a 4096 cap pose as capped. The
+	// core knows the full lowMemMode decision; warn here
+	// with the cap value parsed, not substring-matched.
+	// tuneRuntime runs before stealthBoot blanks argv, so
+	// cmdline still carries any execArgv cap.
+	if lowMemMode {
+		exe, _ := os.Executable()
+		cmdline, _ := os.ReadFile("/proc/self/cmdline")
+		if nodeV8CapWarningNeeded(true, filepath.Base(exe),
+			bootEnvRaw("NODE_OPTIONS"),
+			strings.ReplaceAll(string(cmdline), "\x00", " ")) {
+			operatorWarnf("low-memory profile: Node host has no effective V8 heap cap; restart with NODE_OPTIONS=--max-old-space-size=32 (cap covers the JS heap only)")
+		}
+	}
 }
 func hostProcs() int {
 	n := 1

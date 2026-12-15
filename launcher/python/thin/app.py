@@ -10,6 +10,7 @@ import os
 import platform
 import random
 import re
+import socket
 import threading
 import time
 import urllib.request
@@ -146,8 +147,13 @@ def _read_scores(path):
             score, at = r["score"], r.get("at", 0)
             if isinstance(score, bool) or not isinstance(score, (int, float)): continue
             if isinstance(at, bool) or not isinstance(at, (int, float)): at = 0
+            # at 钳到 [0, now]：极端值曾让模块级 localtime 崩溃
+            # 循环；score 非有限值钳到边界，不丢整行。
+            now = int(time.time())
+            at = now if at == float("inf") else 0 if at != at or at < 0 \
+                else min(int(at), now)
             out.append({"name": _sanitize_name(r["name"]),
-                        "score": max(0, min(int(score), 1000000)), "at": int(at)})
+                        "score": int(max(0, min(score, 1000000))), "at": at})
         except Exception:
             continue
     return sorted(out, key=lambda r: (-r["score"], r["at"]))[:100]
@@ -157,20 +163,24 @@ def _quarantine(path):
         os.replace(path, path + ".bad-%d-%d" % (int(time.time()), os.getpid()))
     except OSError:
         pass
+_scores_pending = [False]
 def _load_scores():
-    try:
-        os.chmod(_SCORE_FILE, 0o600)
-        return _read_scores(_SCORE_FILE)
-    except FileNotFoundError:
-        pass
-    except Exception:
-        _quarantine(_SCORE_FILE)
-    try:
-        return _read_scores(_SCORE_FILE + ".bak")
-    except FileNotFoundError:
-        pass
-    except Exception:
-        _quarantine(_SCORE_FILE + ".bak")
+    # 瞬时读错（权限/目录占位）不隔离原件、不回滚旧 .bak：
+    # 原件可能完好，挪走再用旧榜顶上是数据回滚。此时空榜
+    # 服务且禁止落盘覆盖（_save_scores 把关），修好重启即
+    # 恢复。真损坏（解析/形状错）才隔离并用 .bak。
+    _scores_pending[0] = False
+    for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
+        try: os.chmod(path, 0o600)
+        except OSError: pass
+        try:
+            return _read_scores(path)
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            _quarantine(path); continue
+        except OSError:
+            _scores_pending[0] = True; return []
     try:
         os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -182,15 +192,16 @@ def _load_scores():
     return []
 def _save_scores():
     with _scores_lock:
-        if _engine_state[0] != "fallback":
+        if _engine_state[0] != "fallback" or _scores_pending[0]:
             return False
         try:
             os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
             data = (json.dumps({"scores": _scores[:100]},
                                ensure_ascii=False) + chr(10)).encode()
             for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
-                tmp = path + ".tmp"
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+                tmp = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data); handle.flush(); os.fsync(handle.fileno())
@@ -327,7 +338,7 @@ ABOUT = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>Abo
          'ambient bot pilots. UDP game datagrams on the same port get real replies; the browser uses the '
          'presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; '
          'rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an '
-         'already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a '
+         'already installed verified engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a '
          'href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>State is in .local/state/: driftline-store.json '
          '(server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, .bak backup), driftline-cache.db (engine cache), driftline-assets.json '
          '(resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Settings are in '
@@ -379,6 +390,11 @@ GALLERY_ITEMS = [
 ]
 _gallery_cache, _gallery_locks = {}, {}
 _gallery_lock = threading.Lock()
+# 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出几十 MB
+# 画布中间态；低内存 1 路绘制、只留 2 张，宽裕 2 路/12 张。
+_gallery_draw_cap = threading.Semaphore(
+    1 if os.environ.get("LOW_MEM") == "1" else 2)
+_gallery_keep = 2 if os.environ.get("LOW_MEM") == "1" else 12
 _GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
     ((16,10,40),(70,40,120),(255,158,94)),
     ((6,26,30),(16,90,92),(140,255,210)),
@@ -436,26 +452,49 @@ def _draw_gallery_png(item):
             + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
             + chunk(b"IEND", b""))
+def _gallery_disk(slug, data):
+    # 落盘只补缺、绝不覆写：引擎落盘的同名图是正本，启动器
+    # 预热晚到覆写会让磁盘与服务不一致、且下轮重启引擎因
+    # 哈希失配全量重画。tmp 唯一名 O_EXCL + link 原子占位，
+    # 已有文件/符号链接一律不动。
+    try:
+        folder = os.path.join(BASE, "assets", "gallery")
+        os.makedirs(folder, exist_ok=True)
+        dest = os.path.join(folder, slug + ".png")
+        if os.path.lexists(dest):
+            return
+        tmp = dest + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try: os.link(tmp, dest)
+        except OSError: pass
+        os.unlink(tmp)
+    except OSError:
+        pass
 def _gallery_png(item):
-    # 逐图锁：冷生成只挡本图请求，不再全库串行排队。
+    # 逐图锁+全局绘制帽：冷生成只挡本图，不同图并行也封顶。
     with _gallery_lock:
         lock = _gallery_locks.setdefault(item[0], threading.Lock())
     with lock:
         if item[0] not in _gallery_cache:
-            _gallery_cache[item[0]] = _draw_gallery_png(item)
-            try:  # 与引擎同落 assets/gallery/，交接后引擎覆盖同名
-                folder = os.path.join(BASE, "assets", "gallery")
-                os.makedirs(folder, exist_ok=True)
-                with open(os.path.join(folder, item[0] + ".png"), "wb") as fh:
-                    fh.write(_gallery_cache[item[0]])
-            except OSError:
-                pass
+            with _gallery_draw_cap:
+                data = _draw_gallery_png(item)
+            _gallery_cache[item[0]] = data
+            while len(_gallery_cache) > _gallery_keep:
+                _gallery_cache.pop(next(iter(_gallery_cache)))
+            _gallery_disk(item[0], data)
         return _gallery_cache[item[0]]
 def _gallery_prewarm():
-    # 启动后台逐张预热（让出 GIL 间隔），首访不冷生成。
+    # 后台预热：低内存不预热（首访按需画）；引擎上线后立即
+    # 停，启动器不再与引擎抢绘制/覆写落盘图。
+    if os.environ.get("LOW_MEM") == "1":
+        return
     def run():
         time.sleep(2)
         for it in GALLERY_ITEMS:
+            if _engine_state[0] != "fallback":
+                break
             try: _gallery_png(it)
             except Exception: pass
             time.sleep(.05)
@@ -682,7 +721,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_gallery_page(page), "text/html; charset=utf-8", head)
         elif path.startswith("/gallery/img/") or \
                 path.startswith("/gallery/download/"):
-            item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
+            _prefix = "/gallery/img/" if path.startswith(
+                "/gallery/img/") else "/gallery/download/"
+            _rest = path[len(_prefix):]
+            # 只认单段 <slug>.png，与引擎/退役面同答案。
+            item = _gallery_find(_rest[:-4]) if _rest.endswith(".png") \
+                and "/" not in _rest else None
             if item is None:
                 self._not_found(head)
             else:
@@ -796,11 +840,22 @@ def _arch():
     except Exception: pass
     raise RuntimeError("unsupported architecture: " + machine)
 def _fetch(url, timeout=30):
+    # 不活动超时之外再加总时限：慢滴供给（每几秒一字节）
+    # 能无限拖住装载与重试，滴速再慢也须在总时限内结束。
     req = urllib.request.Request(url, headers={"User-Agent": "Driftline/1.0"})
+    deadline = time.time() + timeout * 2
+    chunks, total = [], 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024: raise RuntimeError("resource list too large")
-        return data
+        while True:
+            if time.time() > deadline:
+                raise TimeoutError("resource list download too slow")
+            chunk = resp.read1(65536)
+            if not chunk:
+                break
+            total += len(chunk); chunks.append(chunk)
+            if total > 4 * 1024 * 1024:
+                raise RuntimeError("resource list too large")
+    return b"".join(chunks)
 _RESOURCE_LIST = os.path.join(STATE_BASE, ".local", "state",
                               "driftline-assets.json")
 def _cached_counter():
@@ -917,8 +972,9 @@ def _cache_manifest(manifest):
     try:
         os.makedirs(os.path.dirname(_RESOURCE_LIST), mode=0o700,
                     exist_ok=True)
-        tmp = _RESOURCE_LIST + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = _RESOURCE_LIST + ".tmp-%d-%s" % (os.getpid(),
+                                              os.urandom(4).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(manifest, handle)
@@ -961,6 +1017,51 @@ def _prev_engine_path(name, cached):
         except OSError:
             pass
     return ""
+_verified = []  # [name, sha256, fd] 本轮已校验引擎
+def _hold_engine_fd(path):
+    # 握住已校验字节的 fd：磁盘 ENGINE 随后被换成普通引擎
+    # 文件也不影响这份，boot 成功后靠它落 .prev。
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        _engine_fd.append(fd); return fd
+    except OSError:
+        return None
+def _persist_verified():
+    # 取舍声明（生存优先）：.prev 长期留一份上一已验证且
+    # 成功启动的真引擎，供给断/坏新版/UPDATE=0 靠它活。
+    # 代价明示：部署目录多一份真引擎文件（与 ENGINE 同形），
+    # 不再是启动后只剩普通引擎文件的形态。供给侧版本化
+    # 回拉救不了供给断，故不取那条。
+    if not _verified or _verified[0][2] is None:
+        return
+    name, want, fd = _verified[0]
+    tmp = ENGINE + ".prev.tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
+    try:
+        digest, offset = hashlib.sha256(), 0
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(out, "wb") as fh:
+            while True:
+                chunk = os.pread(fd, 256 << 10, offset)
+                if not chunk:
+                    break
+                offset += len(chunk); digest.update(chunk); fh.write(chunk)
+            fh.flush(); os.fsync(fh.fileno())
+        if digest.hexdigest() != want:
+            os.unlink(tmp); return
+        os.replace(tmp, ENGINE + ".prev")
+        cached = _cached_manifest()
+        cached["_prev_engine"] = name + ":" + want
+        _cache_manifest(cached)
+    except OSError:
+        try: os.unlink(tmp)
+        except OSError: pass
+def _provisional_prev(name, want, fd):
+    # 无有效 .prev 时先暂存本轮已校验引擎（boot 前被杀/
+    # 供给随即断，重启还有得用）；已有有效 .prev 绝不预写，
+    # 坏新版不能在 boot 证实前顶掉上一好版。
+    _verified[:] = [[name, want, fd]]
+    if not _prev_engine_path(name, _cached_manifest()):
+        _persist_verified()
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -987,30 +1088,65 @@ def update_engine():
         want = want.lower()
     if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
         _close_engine_fds()
+        _provisional_prev(name, want, _hold_engine_fd(ENGINE))
         _remember_manifest(manifest, cached)
         print("Driftline engine up to date", flush=True)
         return ENGINE
     if not want:
         raise RuntimeError("resource list unavailable; refusing unverified engine")
-    fd, tmp = None, ENGINE + ".part"
+    # .part 唯一名 O_EXCL：预置符号链接不跟随、双进程不互踩。
+    fd = None
+    tmp = ENGINE + ".part-%d-%s" % (os.getpid(), os.urandom(4).hex())
     try:
         print("Driftline resource update: downloading engine plugin", flush=True)
-        try: fd = os.memfd_create("driftline-engine.so", 0x0001 | 0x0002)
-        except (AttributeError, OSError): fd = None
-        digest, tmp = hashlib.sha256(), ENGINE + ".part"
+        for flags in (0x0001 | 0x0002 | 0x0010, 0x0001 | 0x0002):
+            try:
+                fd = os.memfd_create("driftline-engine.so", flags); break
+            except (AttributeError, OSError): fd = None
+        digest = hashlib.sha256()
         req = urllib.request.Request(ASSET_BASE.rstrip("/") + "/" + name,
                                      headers={"User-Agent": "Driftline/1.0"})
         handle = os.fdopen(fd, "wb", closefd=False) if fd is not None else None
-        total = 0
-        with urllib.request.urlopen(req, timeout=120) as resp, \
-                open(tmp, "wb") as disk:
+        # 磁盘 .part 写不出不绑架内存装载：memfd 已校验即可
+        # 启动，落盘只是重启复用，失败降级为纯内存形态。
+        disk = None
+        try:
+            disk = os.fdopen(os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb")
+        except OSError:
+            if fd is None: raise
+        total, started = 0, time.time()
+        with urllib.request.urlopen(req, timeout=120) as resp:
             declared = resp.headers.get("Content-Length")
-            for chunk in iter(lambda: resp.read(256 << 10), b""):
+            declared_n = int(declared.strip()) if declared and \
+                declared.strip().isascii() and declared.strip().isdigit() else 0
+            # 总时限按声明大小给（64KiB/s 地板）：慢滴供给
+            # 不能靠不活动超时无限拖住装载。
+            budget = min(900, 180 + declared_n // 65536) if declared_n else 300
+            while True:
+                if time.time() - started > budget:
+                    raise TimeoutError("engine plugin download too slow")
+                chunk = resp.read1(256 << 10)
+                if not chunk:
+                    break
                 total += len(chunk)
                 if total > 64 * 1024 * 1024: raise RuntimeError("engine plugin too large")
-                digest.update(chunk); disk.write(chunk)
+                digest.update(chunk)
+                if disk is not None:
+                    try: disk.write(chunk)
+                    except OSError:
+                        try: disk.close()
+                        except OSError: pass
+                        disk = None
+                        if fd is None: raise
                 if handle is not None: handle.write(chunk)
+            if disk is not None: disk.flush(); disk.close()
             if handle is not None: handle.flush(); handle.close()
+            if fd is not None:
+                try:  # 封条：校验后同 uid 进程改不了 memfd 内容
+                    import fcntl
+                    fcntl.fcntl(fd, 1030, 0x000f)
+                except Exception: pass
             if declared and not (declared.strip().isascii() and declared.strip().isdigit() and total == int(declared.strip())):
                 raise RuntimeError("engine plugin download truncated")
         def _reject(kind, msg):
@@ -1029,17 +1165,14 @@ def update_engine():
             size = os.path.getsize(tmp)
         if magic != b"\x7fELF" or size < 4096:
             _reject("bad_package", "engine plugin is not a native library")
-        # 换新引擎前备份上一已验证引擎，下载/加载失败可回落。
-        try:
-            if os.path.isfile(ENGINE) and _sha256(ENGINE) != want:
-                with open(ENGINE, "rb") as src, \
-                        open(ENGINE + ".prev", "wb") as dst:
-                    for chunk in iter(lambda: src.read(256 << 10), b""):
-                        dst.write(chunk)
-        except OSError:
-            pass
+        # 不再把磁盘 ENGINE 拷成 .prev：成功启动后它已是普通
+        # 引擎文件，拷出来的是假回退。.prev 只由已校验字节
+        # 落（暂存/成功后确认，见 _persist_verified）。
+        _provisional_prev(name, want,
+                          fd if fd is not None else _hold_engine_fd(tmp))
         if fd is not None:
-            os.replace(tmp, ENGINE)
+            try: os.replace(tmp, ENGINE)
+            except OSError: pass  # 内存形态已可启动，落盘失败不拦
             _engine_fd.append(fd)
             _remember_manifest(manifest, cached)
             print("Driftline engine plugin installed", flush=True)
@@ -1060,11 +1193,14 @@ def update_engine():
                     and _sha256(ENGINE) == installed:
                 print("Driftline resource update unavailable (%s); "
                       "using installed engine" % exc, flush=True)
+                _provisional_prev(name, installed, _hold_engine_fd(ENGINE))
                 return ENGINE
             prev = _prev_engine_path(name, cached)
             if prev:
                 print("Driftline resource update unavailable (%s); "
                       "using previous verified engine" % exc, flush=True)
+                _verified[:] = [[name, cached["_prev_engine"]
+                                  [len(name) + 1:], _hold_engine_fd(prev)]]
                 return prev
         raise
     _remember_manifest(manifest, cached)
@@ -1092,6 +1228,95 @@ def _boot_with_timeout(boot):
     _boot_pending.clear()
     if "exc" in box: raise box["exc"]
     return box.get("err")
+def _engine_answering(wait=10):
+    # boot 返回成功不等于在服务：真连一次候选端口，有 HTTP
+    # 应答才算活。普通引擎文件 boot 成功但不监听的形态靠
+    # 这一步识破，不假报 loaded 后整站 refused。
+    ports = []
+    for raw in (str(PORT), os.environ.get("P_SERVER_PORT", ""),
+                os.environ.get("PROT", ""),
+                os.environ.get("WEBSITES_PORT", "")):
+        raw = raw.strip()
+        if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 \
+                and int(raw) not in ports:
+            ports.append(int(raw))
+    deadline = time.time() + wait
+    while True:
+        for port in ports:
+            try:
+                with socket.create_connection(
+                        ("127.0.0.1", port), timeout=2) as conn:
+                    conn.sendall(b"GET /api/status HTTP/1.0\r\n"
+                                 b"Host: 127.0.0.1\r\n\r\n")
+                    if conn.recv(64).startswith(b"HTTP/"):
+                        return True
+            except OSError:
+                pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(.25)
+def _boot_pending_result():
+    # None=无在途 boot；"pending"=还在跑；""=迟到成功；
+    # 其余为迟到失败的异常/错误串。
+    if not _boot_pending:
+        return None
+    thread, box = _boot_pending[0]
+    if thread.is_alive():
+        return "pending"
+    _boot_pending.clear()
+    if "exc" in box:
+        return box["exc"]
+    return box.get("err") or ""
+def _boot_fallback_path():
+    # boot 失败回落上一已验证引擎：哈希与本轮尝试不同才
+    # 试（同一坏包不重试）。撤销/校验拒绝在 update 阶段
+    # 已拦，走不到这里，降级面不靠旧引擎掩盖坏发布。
+    try:
+        name = "engine-%s.so" % _arch()
+    except Exception:
+        return ""
+    cached = _cached_manifest()
+    prev = _prev_engine_path(name, cached)
+    if not prev:
+        return ""
+    want = cached["_prev_engine"][len(name) + 1:]
+    if _verified and _verified[0][1] == want:
+        return ""
+    _verified[:] = [[name, want, _hold_engine_fd(prev)]]
+    return prev
+def _update_off_path():
+    # UPDATE=0 只认已校验引擎：磁盘 ENGINE 与缓存哈希对上
+    # 才用它；对不上（成功启动后磁盘上是普通引擎文件）用
+    # .prev；都没有就终态降级服务游戏，明说，不关监听
+    # 假报成功。无缓存记录时信任在位文件，但 boot 后端口
+    # 探针仍把关。
+    try:
+        name = "engine-%s.so" % _arch()
+    except Exception:
+        name = ""
+    cached = _cached_manifest() if name else {}
+    want = (cached.get(name) or "").lower()
+    if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
+        _verified[:] = [[name, want, _hold_engine_fd(ENGINE)]]
+        return ENGINE
+    prev = _prev_engine_path(name, cached) if name else ""
+    if prev:
+        _verified[:] = [[name, cached["_prev_engine"][len(name) + 1:],
+                         _hold_engine_fd(prev)]]
+        print("Driftline resource update disabled; using previous "
+              "verified engine", flush=True)
+        return prev
+    if not want and os.path.isfile(ENGINE):
+        _verified[:] = []
+        return ENGINE
+    _supply_kind[0] = "disabled_corrupt" if want else "disabled"
+    raise RuntimeError("resource update disabled and no verified "
+                       "engine is installed; serving game only")
+def _engine_live():
+    with _scores_lock:
+        _engine_state[0] = "live"
+    _persist_verified()
+    _gallery_cache.clear()
 def load_engine(path):
     """普通加载引擎插件。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
@@ -1120,27 +1345,58 @@ def load_engine(path):
 def _try_engine(srv):
     """下载/加载引擎并交接监听。"""
     update_off = os.environ.get("DRIFTLINE_UPDATE", "").strip() == "0"
-    if update_off:
-        if not os.path.exists(ENGINE):
-            _supply_kind[0] = "disabled"
-            raise RuntimeError("resource update disabled by operator")
-        path = ENGINE
-    else:
-        path = update_engine()
+    pending = _boot_pending_result()
+    if pending == "pending":
+        # 在途 boot 未回：游戏面继续服务，不再周期性关监听
+        # 陪等抖动，也不重复 boot；回结果后再判活/重试。
+        _supply_kind[0] = "boot_pending"
+        raise RuntimeError("engine boot still in progress")
+    if pending == "":
+        # 迟到 boot 成功先关游戏监听再探：游戏面自己也在
+        # 应答，不关探针会把游戏误认成引擎假报 live。探不
+        # 到就走正常重试（监听已关，失败后主循环重绑）。
+        if srv._drift_serving:
+            srv.shutdown(); srv.server_close()
+            srv._drift_serving = False
+        if _engine_answering(3):
+            _engine_live()
+            return None
+    path = _update_off_path() if update_off else update_engine()
     with _scores_lock:
         _engine_state[0] = "taking"
-    srv.shutdown(); srv.server_close(); srv._drift_serving = False
+    if srv._drift_serving:
+        srv.shutdown(); srv.server_close(); srv._drift_serving = False
     try:
         engine = load_engine(path)
-    except Exception:
+        if not _engine_answering(10):
+            raise RuntimeError(
+                "engine started but its port is not answering")
+    except Exception as exc:
+        if _boot_pending:
+            _supply_kind[0] = "boot_pending"
+            raise
+        prev = _boot_fallback_path()
+        if prev:
+            try:
+                engine = load_engine(prev)
+                if not _engine_answering(10):
+                    raise RuntimeError(
+                        "previous engine port is not answering")
+                print("Driftline engine failed to start (%s); using "
+                      "previous verified engine" % exc, flush=True)
+                _engine_live()
+                return engine
+            except Exception:
+                if _boot_pending:
+                    _supply_kind[0] = "boot_pending"
+                    raise
         _close_engine_fds()
-        if update_off and not _boot_pending:
+        if update_off:
             # UPDATE=0 损坏引擎是确定性失败：终态降级面稳定
             # 服务游戏，不无限重试交接监听。
             _supply_kind[0] = "disabled_corrupt"
-        raise
-    with _scores_lock:
-        _engine_state[0] = "live"
+        raise exc
+    _engine_live()
     return engine
 def main():
     _ensure_assets(); _gallery_prewarm()
@@ -1170,10 +1426,14 @@ def main():
                     _engine_state[0] = "fallback"
             fails += 1
             kind = _supply_kind[0]
-            cap = 3600 if kind in ("index_refused", "checksum_mismatch",
-                                   "bad_package", "revoked") else 900
-            wait = min(delay, cap) * (0.75 + random.random() * 0.5)
-            if kind not in ("disabled", "unsupported", "disabled_corrupt"):
+            # 退避封顶 300 秒：校验拒绝类曾封顶 3600，供给
+            # 修好后还要等最长一小时才重试；5 分钟一试对
+            # 供给的压力可忽略，恢复滞后有界。
+            cap = 300
+            wait = 5 if kind == "boot_pending" else \
+                min(delay, cap) * (0.75 + random.random() * 0.5)
+            if kind not in ("disabled", "unsupported",
+                            "disabled_corrupt", "boot_pending"):
                 print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
                       % (exc, fails, wait), flush=True)
             if not srv._drift_serving:
@@ -1191,7 +1451,8 @@ def main():
                 print("Driftline engine unavailable (%s); serving game only" % exc, flush=True)
                 while True:
                     time.sleep(3600)
-            delay = min(delay * 2, cap)
+            if kind != "boot_pending":
+                delay = min(delay * 2, cap)
             time.sleep(wait)
 if __name__ == "__main__":
     main()
