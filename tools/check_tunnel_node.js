@@ -94,18 +94,39 @@ launcher.applyDefaults();
 check('applyDefaults leaves an existing variable alone',
     process.env.TUNNEL_ENABLE, '0');
 
-// watcher on 路径必经 hardOff 门（静态断言）。
+// watcher on 路径必经硬关门（静态断言）。
+// 门已从 tunnelHardOff 升级为 noEgressHard：后者是前者的超集
+// （另含 PYKIT_NO_EGRESS），只查 tunnelHardOff 会让控制台保存一次
+// 开启就绕过 PYKIT_NO_EGRESS。断言须跟上语义、且不许变弱：
+// watcher 在 startConnector 前查 noEgressHard，且该谓词体内仍查
+// tunnelHardOff，传递地保证 hard-off 必经。
 {
     const fs = require('fs');
     const src = fs.readFileSync(path.join(__dirname, '..', 'launcher',
         'node', 'classic', 'index.js'), 'utf8');
     const watcher = src.slice(src.indexOf('relayWantWatcher'));
-    check('watcher on gated by tunnelHardOff',
+    check('watcher on gated by noEgressHard (incl. hard off)',
         watcher.slice(0, watcher.indexOf('startConnector'))
-            .includes('tunnelHardOff()'), true);
-    clearEnv();
-    process.env.DISABLE_ARGO = '1';
-    check('tunnelHardOff sees DISABLE_ARGO', launcher.tunnelHardOff(), true);
+            .includes('noEgressHard()'), true);
+    const gateStart = src.indexOf('function noEgressHard');
+    const gate = src.slice(gateStart, src.indexOf('\nfunction ', gateStart));
+    check('noEgressHard still checks tunnelHardOff',
+        gate.includes('tunnelHardOff()'), true);
+    // 行为面：硬关任一拼写都须让 watcher 的门关上；PYKIT_NO_EGRESS
+    // 只关 noEgressHard（超集的增量部分），无硬关时门须放行。
+    for (const [label, envCfg, wantHard, wantGate] of [
+        ['DISABLE_ARGO', { DISABLE_ARGO: '1' }, true, true],
+        ['OFFLINE_MODE', { OFFLINE_MODE: '1' }, true, true],
+        ['PYKIT_NO_EGRESS', { PYKIT_NO_EGRESS: '1' }, false, true],
+        ['nothing', {}, false, false],
+    ]) {
+        clearEnv();
+        for (const [k, v] of Object.entries(envCfg)) process.env[k] = v;
+        check(`watcher gate: ${label} -> hardOff=${wantHard}`,
+            launcher.tunnelHardOff(), wantHard);
+        check(`watcher gate: ${label} -> gate=${wantGate}`,
+            launcher._internals.noEgressHard(), wantGate);
+    }
     clearEnv();
 }
 console.log('\n%d failed', failed);

@@ -37,7 +37,7 @@ def _sanitize_name(raw):
 _score_hits = {}
 _score_lock = threading.Lock()
 _scores_lock = threading.RLock()
-_engine_state = ["fallback"]  # fallback|taking|live
+_engine_state = ["fallback"]  # 降级|切换中|在线
 def _sim_players_on():
     raw = os.environ.get("SIM_PLAYERS", "").strip().lower()
     if raw:
@@ -240,7 +240,18 @@ always get priority and bots yield as humans join.</p>
 <a href="/admin">Admin</a></p>
 <script src="/assets/game.js"></script></body></html>"""
 
-ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small realtime browser game: an endless arena vertical shooter. Scores go to the local leaderboard and the lobby shows who is around on this small private server. The arena is kept warm by ambient bot pilots so it is not empty; human pilots always get priority and bots yield as humans join. The lobby count includes ambient bot pilots. Game clients can also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, .bak backup), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
+ABOUT = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small '
+         'realtime browser game: an endless arena vertical shooter. Scores go to the local leaderboard and the lobby shows who is around on this small private server. '
+         'The arena is kept warm by ambient bot pilots so it is not empty; human pilots always get priority and bots yield as humans join. The lobby count includes '
+         'ambient bot pilots. Game clients can also send UDP game datagrams on the same port (join, ping and heartbeat get real replies); the browser client uses the '
+         'presence socket instead. Joining the presence socket is silent.</p> <p>The native engine content pack is downloaded on first start and verified at startup; '
+         'rooms run from the native engine. Resource updates can be disabled by the operator with DRIFTLINE_UPDATE=0 (the game then serves without downloading; an '
+         'already installed engine still runs). The update index is signature-checked when a release key is configured. Pack status: <a '
+         'href="/api/assets">/api/assets</a>. Server status: <a href="/api/status">/api/status</a>.</p> <p>Server state is kept in .local/state/: driftline-store.json '
+         '(server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, .bak backup), driftline-cache.db (engine cache), driftline-assets.json '
+         '(resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db. Administrator settings are kept in '
+         'driftline-settings.dat in the server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p> <p><a '
+         'href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>')
 
 ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
          '<title>Driftline Admin</title></head><body>'

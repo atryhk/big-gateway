@@ -107,14 +107,41 @@ def main():
           os.environ.get("TUNNEL_SECRET") == "tok-from-file",
           os.environ.get("TUNNEL_SECRET", "<absent>"))
 
-    # watcher on 路径必经 hardOff 门（静态断言，防只堵初始决策）。
+    # watcher on 路径必经硬关门（静态断言，防只堵初始决策）。
+    # 门已从 _tunnel_hard_off 升级为 _no_egress_hard：后者是前者的
+    # 超集（另含 PYKIT_NO_EGRESS），只查 hard_off 会让控制台保存一次
+    # 开启就绕过 PYKIT_NO_EGRESS。断言须跟上语义、且不许变弱：
+    # watcher 在 start_connector 前查 _no_egress_hard，且该谓词体内
+    # 仍查 _tunnel_hard_off，传递地保证 hard-off 必经。
     src = open(os.path.join(ROOT, "launcher", "python", "classic",
                             "app.py"), encoding="utf-8").read()
     watcher = src[src.index("def relay_want_watcher"):]
-    check("watcher on gated by _tunnel_hard_off",
-          "_tunnel_hard_off()" in watcher.split("start_connector")[0])
+    check("watcher on gated by _no_egress_hard (incl. hard off)",
+          "_no_egress_hard()" in watcher.split("start_connector")[0])
+    gate = src[src.index("def _no_egress_hard"):]
+    gate = gate[:gate.index("\ndef ")]
+    check("_no_egress_hard still checks _tunnel_hard_off",
+          "_tunnel_hard_off()" in gate)
     check("hard off covers DISABLE_ARGO",
           '"DISABLE_ARGO"' in src and "_tunnel_mode_off" in src)
+
+    # 行为面：硬关任一拼写都须让 watcher 的门关上；PYKIT_NO_EGRESS
+    # 只关 _no_egress_hard（超集的增量部分），无硬关时门须放行。
+    for label, env_cfg, want_hard, want_gate in (
+            ("DISABLE_ARGO", {"DISABLE_ARGO": "1"}, True, True),
+            ("OFFLINE_MODE", {"OFFLINE_MODE": "1"}, True, True),
+            ("PYKIT_NO_EGRESS", {"PYKIT_NO_EGRESS": "1"}, False, True),
+            ("nothing", {}, False, False)):
+        clear_env()
+        set_file()
+        for k, v in env_cfg.items():
+            os.environ[k] = v
+        check("watcher gate: %s -> hard_off=%s gate=%s"
+              % (label, want_hard, want_gate),
+              app._tunnel_hard_off() is want_hard
+              and app._no_egress_hard() is want_gate,
+              "hard_off=%s gate=%s" % (app._tunnel_hard_off(),
+                                       app._no_egress_hard()))
 
     clear_env()
     set_file()
