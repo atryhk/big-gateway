@@ -10,7 +10,9 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"time"
@@ -58,8 +60,17 @@ func verifyManifest(raw, sigRaw []byte) bool {
 	for _, encoded := range releaseKeys {
 		pub, err := base64.StdEncoding.DecodeString(
 			strings.TrimSpace(encoded))
-		if err == nil && len(pub) == ed25519.PublicKeySize &&
-			ed25519.Verify(ed25519.PublicKey(pub), raw, signature) {
+		if err != nil || len(pub) != ed25519.PublicKeySize {
+			continue
+		}
+		// key_id binds the verifying key's fingerprint, same
+		// derivation as the launchers: a renamed/impersonated
+		// id refuses even with a valid signature.
+		sum := sha256.Sum256(pub)
+		if env.KeyID != "driftline-release-big-"+hex.EncodeToString(sum[:])[:12] {
+			continue
+		}
+		if ed25519.Verify(ed25519.PublicKey(pub), raw, signature) {
 			return true
 		}
 	}

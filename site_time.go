@@ -96,6 +96,11 @@ type driftlineState struct {
 	// switching state dir back and forth cannot re-merge (and
 	// duplicate) the same board.
 	loadedDirs map[string]bool
+	// loadPending marks directories whose board could not be
+	// read for a transient reason (not missing, not corrupt):
+	// ensureLoaded retries instead of marking them loaded, and
+	// persistLocked refuses to overwrite a board it never read.
+	loadPending map[string]bool
 	// sim is the ambient-pilot (bot warm-up) state, advanced
 	// lazily by snapshot(); nil until first read.
 	sim *simState
@@ -149,15 +154,35 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		return
 	}
 	path := filepath.Join(dir, driftlineStateFile)
-	st.loadedPath = path
-	st.loadedDir = dir
 	if st.loadedDirs == nil {
 		st.loadedDirs = map[string]bool{}
 	}
 	if st.loadedDirs[dir] {
+		st.loadedPath = path
+		st.loadedDir = dir
 		return // already merged once; never duplicate the board
 	}
-	st.loadedDirs[dir] = true
+	// Not marked loaded yet: a transient read error below must
+	// stay retryable. Marking first (the old shape) turned one
+	// failed read into an empty board that the next save then
+	// persisted over the unread original.
+	markLoaded := func() {
+		st.loadedPath = path
+		st.loadedDir = dir
+		st.loadedDirs[dir] = true
+		delete(st.loadPending, dir)
+	}
+	markPending := func() {
+		if st.loadPending == nil {
+			st.loadPending = map[string]bool{}
+		}
+		st.loadPending[dir] = true
+		// loadedDir stays unset/different so the next
+		// driftState call retries the read.
+		if st.loadedDir == dir {
+			st.loadedDir = ""
+		}
+	}
 	// State files are owner-only like their neighbours; an older
 	// install may have created the board group-writable.
 	_ = os.Chmod(path, 0600)
@@ -181,22 +206,33 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// A surviving .bak is the last saved board; only a
-			// truly fresh deployment writes the empty board. A
-			// corrupt .bak is quarantined first -- writing the
-			// empty board over it used to destroy the only
-			// recovery copy before anyone looked at it.
-			if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
-				if rows, ok := parseScoreBoard(bak); ok {
-					st.mergeScoresLocked(rows)
-					_ = st.persistLocked(dir)
-					return
-				}
-				quarantine(path + ".bak")
-			}
-			_ = st.persistLocked(dir)
+		if !os.IsNotExist(err) {
+			markPending() // transient: retry, never overwrite
+			return
 		}
+		// A surviving .bak is the last saved board; only a
+		// truly fresh deployment writes the empty board. A
+		// corrupt .bak is quarantined first -- writing the
+		// empty board over it used to destroy the only
+		// recovery copy before anyone looked at it. A .bak
+		// that exists but cannot be read right now is
+		// transient, not corrupt: keep it and retry.
+		bak, berr := os.ReadFile(path + ".bak")
+		switch {
+		case berr == nil:
+			if rows, ok := parseScoreBoard(bak); ok {
+				st.mergeScoresLocked(rows)
+				markLoaded()
+				_ = st.persistLocked(dir)
+				return
+			}
+			quarantine(path + ".bak")
+		case !os.IsNotExist(berr):
+			markPending()
+			return
+		}
+		markLoaded()
+		_ = st.persistLocked(dir)
 		return
 	}
 	rows, ok := parseScoreBoard(raw)
@@ -208,17 +244,25 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		// and overwrite the evidence. A corrupt .bak gets the
 		// same treatment, not a silent overwrite on first save.
 		quarantine(path)
-		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+		bak, berr := os.ReadFile(path + ".bak")
+		switch {
+		case berr == nil:
 			if brows, bok := parseScoreBoard(bak); bok {
 				st.mergeScoresLocked(brows)
+				markLoaded()
 				_ = st.persistLocked(dir)
 				return
 			}
 			quarantine(path + ".bak")
+		case !os.IsNotExist(berr):
+			markPending()
+			return
 		}
+		markLoaded()
 		return
 	}
 	st.mergeScoresLocked(rows)
+	markLoaded()
 }
 
 // parseScoreBoard parses driftline.json tolerantly per row: a
@@ -253,6 +297,14 @@ func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
 			continue
 		}
 		at, _ := scoreNumber(row.At)
+		// Timestamp clamp: a future or negative stamp is not
+		// history the board can sort or display honestly.
+		if at < 0 {
+			at = 0
+		}
+		if now := time.Now().Unix(); int64(at) > now {
+			at = int(now)
+		}
 		rows = append(rows, scoreEntry{
 			Name:  sanitizeScoreName(name),
 			Score: clampScore(score),
@@ -350,16 +402,40 @@ func (st *driftlineState) addScore(dir, name string, score int) (scoreEntry, boo
 // with the batch time, so a whole catch-up landed as one
 // identical timestamp.
 func (st *driftlineState) addScoreAt(dir, name string, score int, at int64) (scoreEntry, bool) {
+	entry, _, persisted := st.addScoreState(dir, name, score, at)
+	return entry, persisted
+}
+
+// addScoreState is addScoreAt with the save state split:
+// saved = the entry is on the board (memory), persisted =
+// saved and the board reached disk. A trimmed-off entry is
+// neither; a read-only state directory is saved only.
+func (st *driftlineState) addScoreState(dir, name string, score int, at int64) (scoreEntry, bool, bool) {
 	if at <= 0 || at > time.Now().Unix() {
 		at = time.Now().Unix()
 	}
 	entry := scoreEntry{Name: name, Score: clampScore(score), At: at}
 	st.mu.Lock()
+	before := 0
+	for _, e := range st.scores {
+		if e == entry {
+			before++
+		}
+	}
 	st.scores = append(st.scores, entry)
 	st.sortScoresLocked()
+	after := 0
+	for _, e := range st.scores {
+		if e == entry {
+			after++
+		}
+	}
 	persisted := st.persistLocked(dir)
 	st.mu.Unlock()
-	return entry, persisted
+	// Trimmed straight off a full board is not saved, however
+	// well the (entry-less) board reached disk.
+	saved := after > before
+	return entry, saved, persisted && saved
 }
 
 // persistLocked writes the board atomically: a sibling temp file renamed
@@ -370,6 +446,9 @@ func (st *driftlineState) addScoreAt(dir, name string, score int, at int64) (sco
 func (st *driftlineState) persistLocked(dir string) bool {
 	if dir == "" {
 		return true
+	}
+	if st.loadPending[dir] {
+		return false // never overwrite a board we failed to read
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
@@ -457,12 +536,16 @@ func (st *driftlineState) touchSession(key string, create bool) {
 		if !create {
 			return
 		}
-		st.admitSessionLocked(now)
+		if !st.admitSessionLocked(now) {
+			return
+		}
 	} else if !ok {
 		if !create {
 			return
 		}
-		st.admitSessionLocked(now)
+		if !st.admitSessionLocked(now) {
+			return
+		}
 	}
 	st.sessions[key] = now
 }
@@ -481,10 +564,14 @@ func (st *driftlineState) forgetSession(key string) {
 }
 
 // admitSessionLocked bounds the session table before a new key is
-// admitted: expired entries go first, then the oldest, so a client
-// rotating cookies (or addresses) cannot grow the map without
-// limit inside one TTL. Caller holds st.mu.
-func (st *driftlineState) admitSessionLocked(now time.Time) {
+// admitted: expired entries are swept, and a table still full of
+// live entries refuses the newcomer instead of evicting the
+// oldest. Evict-oldest let a client rotating forged cookies push
+// legitimate pilots out of the table one by one; refusal only
+// costs the newcomer its lobby count until entries expire (the
+// page itself still serves, and the relay gate caps what lobby
+// sessions can block -- see relayReserve). Caller holds st.mu.
+func (st *driftlineState) admitSessionLocked(now time.Time) bool {
 	if len(st.sessions) >= driftlineSessionTable {
 		for k, seen := range st.sessions {
 			if now.Sub(seen) > driftlineSessionTTL {
@@ -492,18 +579,7 @@ func (st *driftlineState) admitSessionLocked(now time.Time) {
 			}
 		}
 	}
-	for len(st.sessions) >= driftlineSessionTable {
-		oldestKey, oldest := "", now
-		for k, seen := range st.sessions {
-			if seen.Before(oldest) {
-				oldestKey, oldest = k, seen
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(st.sessions, oldestKey)
-	}
+	return len(st.sessions) < driftlineSessionTable
 }
 
 // socketJoined records one presence socket that completed the /ws
@@ -540,14 +616,45 @@ func (st *driftlineState) relayReserve() bool {
 	defer st.mu.Unlock()
 	// Presence sockets are unauthenticated and cheap: they must
 	// not be able to fill the room and 503 the relay node for
-	// real clients. The relay gate counts sessions, UDP and
-	// relay sockets -- not presence.
-	if st.countLocked(time.Now(), false) >= driftlineCapacity {
+	// real clients. Lobby sessions are just as cheap -- a valid
+	// shaped cookie costs nothing to forge, and the game page
+	// creates a session for it -- and UDP joins are cheaper
+	// still. So the relay gate caps the combined unauthenticated
+	// contribution (sessions + UDP) at capacity-reserve: forged
+	// sessions and multi-address UDP joins can fill the lobby
+	// display, but relayReserveSlots relay sockets always get
+	// in. Only relay sockets themselves count past the cap.
+	if st.relayCountLocked(time.Now()) >= driftlineCapacity {
 		return false
 	}
 	st.joinedSockets++
 	st.relaySockets++
 	return true
+}
+
+// relayCountLocked is the relay gate's view: relay sockets plus
+// the unauthenticated lobby (sessions + UDP) capped at
+// capacity-relayReserveSlots. Caller holds st.mu.
+func (st *driftlineState) relayCountLocked(now time.Time) int {
+	unauth := 0
+	for k, seen := range st.sessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.sessions, k)
+			continue
+		}
+		unauth++
+	}
+	for k, seen := range st.udpSessions {
+		if now.Sub(seen) > driftlineSessionTTL {
+			delete(st.udpSessions, k)
+			continue
+		}
+		unauth++
+	}
+	if cap := driftlineCapacity - relayReserveSlots; unauth > cap {
+		unauth = cap
+	}
+	return unauth + st.relaySockets
 }
 
 func (st *driftlineState) relayLeft() {
@@ -631,7 +738,17 @@ func (st *driftlineState) udpJoin(addr string, now time.Time) {
 		st.udpSessions = make(map[string]time.Time)
 	}
 	if _, ok := st.udpSessions[addr]; !ok && len(st.udpSessions) >= driftlineSessionTable {
-		return
+		// Sweep expired before refusing: a table full of stale
+		// entries used to lock legitimate new clients out until
+		// some other surface happened to purge it.
+		for k, seen := range st.udpSessions {
+			if now.Sub(seen) > driftlineSessionTTL {
+				delete(st.udpSessions, k)
+			}
+		}
+		if len(st.udpSessions) >= driftlineSessionTable {
+			return
+		}
 	}
 	st.udpSessions[addr] = now
 }

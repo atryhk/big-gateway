@@ -72,8 +72,13 @@ const (
 	// udpGameRateWindow / udpGameRateMax bound replies per source:
 	// a real client pings a few times a second at most.
 	udpGameRateWindow = time.Second
-	udpGameRateMax    = 20
-	udpGameRateTable  = 1024
+	// Per client address (v6 /64), not per IP:port: rotating
+	// source ports used to mint a fresh budget per packet and
+	// one address could spend the whole global cap. 60/s leaves
+	// NAT households (several real clients, a few pings a
+	// second each) comfortably inside.
+	udpGameRateMax   = 60
+	udpGameRateTable = 1024
 	// udpGameRateGlobal caps total replies per window across
 	// all sources: per-source limits alone allowed
 	// table*max replies a second, and every diverted packet
@@ -233,7 +238,7 @@ func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
 	if r.total >= udpGameRateGlobal {
 		return false
 	}
-	key := addr.String()
+	key := clientKeyAddr(addr.String())
 	if r.counts[key] >= udpGameRateMax {
 		return false
 	}

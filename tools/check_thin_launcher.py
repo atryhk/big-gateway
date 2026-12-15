@@ -25,8 +25,10 @@ SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
              "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板",
              # 控制台朴素化裁定（2026-12-15）点名及同族自报词：
              # thin/offline 全禁，classic 走下方 SELF_REPORT 同表。
-             "多路复用", "伪装", "猫鼠", "站长台", "源站不暴露",
-             "直连回潮", "隧道隧道")
+             "多路复用", "伪装", "猫鼠", "站长", "源站不暴露",
+             "直连回潮", "隧道隧道", "鼠洞", "蜜罐", "取回台",
+             "门面", "混淆", "分流", "回源", "藏得住", "冠军",
+             "入站", "出站", "优选", "暖场", "值班")
 
 # classic 自报词表（bug-hunt4 第16队）：classic 合法持有机密变量与
 # 完整逻辑，SENSITIVE 全表不适用；但注释/文案里的掩护层自述
@@ -35,8 +37,18 @@ SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
 SELF_REPORT = ("狸猫换太子", "复活", "decoy", "cover only",
                "did not load", "机密", "干净引擎", "掩护", "隐藏核心",
                "核心解码", "假成功", "骨架", "实服", "薄形", "双运行时",
-               "多路复用", "伪装", "猫鼠", "站长台", "源站不暴露",
-               "直连回潮", "隧道隧道")
+               "多路复用", "伪装", "猫鼠", "站长", "源站不暴露",
+               "直连回潮", "隧道隧道",
+               # console_plain 同族自报词（bug-hunt6 第16队词表
+               # 缺口）。存量词裁定（fix5 集成）：中继已改隧道
+               # 入表下方；哨兵（cgroup 无限额哨兵值）/探针
+               # （兼容性探针进程）/指纹（证书与公钥指纹）是
+               # 标准技术义、非掩护自述，豁免不入表——改名
+               # 只会让注释不说人话。thin/offline 注释里的
+               # 探针/指纹同为此技术义。
+               "鼠洞", "蜜罐", "取回台", "门面", "混淆", "分流",
+               "回源", "藏得住", "冠军", "接管", "入站", "出站", "中继",
+               "优选", "暖场", "值班")
 
 
 # 行数上限按实测+余量定（2026-12-14 裁定）：python thin 三仓实测
@@ -59,7 +71,17 @@ SELF_REPORT = ("狸猫换太子", "复活", "decoy", "cover only",
 # 同步。防膨胀意图不变：仍远低于 classic 两千余行，再涨
 # 仍须重新归因，不许只改数字放行。node 800 字单行轮询
 # 脚本已折行瘦身（最长行回落 <=162），不靠调限放行。
-THIN_LINE_LIMIT = {"python": 1024, "node": 976}
+# 2026-12-16 bug-fix5 集成归因（总指挥裁定：真修复所需
+# 功能面不砍）：会话准入口径/图库异步分片/启动回退链/
+# 探针与取钥加固/形态矩阵使三仓实测 py thin 1152-1197
+# 行 54884-58003B、node thin 1096-1172 行 48004-51708B、
+# py offline 754 行 36986B、node offline 789 行 35641B。
+# 上限约 +20%（offline 行数 +25% 因 node 实测已超 +20%
+# 线）调至 py thin 1240/59392、node thin 1184/52224、
+# offline 800 行、38912/36352B；新余量约 12-88 行、
+# 0.5-4.5KB。其余门禁（敏感词/长行/base64 白名单）
+# 不放宽。再涨仍须重新归因。
+THIN_LINE_LIMIT = {"python": 1240, "node": 1184}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -74,10 +96,10 @@ THIN_LINE_LIMIT = {"python": 1024, "node": 976}
 # 每文件约 +200B），node thin 34816->35328、offline py
 # 26624->27136；防膨胀意图不变，再涨仍须重新归因。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
-    ("thin", "python"): (49152, 2, 1748),
-    ("thin", "node"): (43008, 2, 256),
-    ("offline", "python"): (31744, 2, 1748),
-    ("offline", "node"): (29696, 2, 256),
+    ("thin", "python"): (59392, 2, 1748),
+    ("thin", "node"): (52224, 2, 256),
+    ("offline", "python"): (38912, 2, 1748),
+    ("offline", "node"): (36352, 2, 256),
 }
 
 # base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
@@ -277,7 +299,7 @@ def main():
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         offline = read("launcher/%s/offline/%s" % (lang, fn))
         lines = offline.count("\n") + 1
-        check("%s offline under 640 lines" % lang, lines < 640,
+        check("%s offline under 800 lines" % lang, lines < 800,
               "%d lines" % lines)
         check_size("offline", lang, offline)
         for word in SENSITIVE:
@@ -314,6 +336,20 @@ def main():
         thin = read("launcher/%s/thin/%s" % (lang, fn))
         check("%s thin rollback refusal marker" % lang,
               "rollback" in thin)
+    # console_plain 覆盖洞（tools 侧补）：Go 测试只查渲染面，
+    # 控制台源码文件本身（console_page.go/console_text.go）
+    # 的注释/未渲染串同样不许带自报词。文件缺失即红——覆盖
+    # 面消失不能静默变绿。admin.go 存量注释另有技术义分流
+    # 等词，归 A 组/集成 handoff，不在此扩大误伤。
+    for rel in ("console_page.go", "console_text.go"):
+        try:
+            console_src = read(rel)
+        except OSError:
+            check("console source %s present" % rel, False)
+            continue
+        hits = [word for word in SELF_REPORT if word in console_src]
+        check("console source %s plain wording" % rel, not hits,
+              ",".join(hits))
     try:
         policy = read("tools/signing_policy.json")
     except OSError:

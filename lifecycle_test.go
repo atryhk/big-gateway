@@ -191,11 +191,12 @@ func TestStateCorruptionMatrix(t *testing.T) {
 				}
 			case ".c4":
 				if how == "plain-garbage" {
-					// A plaintext file is trusted and migrated: the
-					// garbage becomes the UUID verbatim. This is the
-					// known residue of the file branch (see L17).
-					if got.uuid != "this is not a uuid or a key" {
-						t.Fatalf(".c4 plain-garbage: uuid=%q", got.uuid)
+					// Disk identity is shape-validated: garbage
+					// self-heals by derivation from the same IP,
+					// so the UUID comes back identical.
+					if got.uuid != orig.uuid {
+						t.Fatalf(".c4 plain-garbage: uuid=%q, want derived %q",
+							got.uuid, orig.uuid)
 					}
 				} else {
 					// Sealed damage (or an empty file) re-derives from

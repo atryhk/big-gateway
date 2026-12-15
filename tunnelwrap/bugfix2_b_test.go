@@ -260,8 +260,8 @@ func TestBugfix2BTunnelMemLimitScales(t *testing.T) {
 		{128<<20 - 1, 16 << 20},
 		{128 << 20, 20 << 20},
 		{160 << 20, 20 << 20},
-		{192 << 20, 24 << 20},
-		{512 << 20, 32 << 20},
+		{192 << 20, 20 << 20},
+		{512 << 20, 20 << 20},
 	}
 	for _, c := range cases {
 		if got := tunnelMemLimit(c.limit); got != c.want {
@@ -339,8 +339,8 @@ func TestBugfix2BStopWaitsDoneBeforeRestore(t *testing.T) {
 	g_stdioGen = 41
 	stdioMu.Unlock()
 	start := time.Now()
-	if rc := cf_stop(); rc != 0 {
-		t.Fatalf("cf_stop (hanging) rc=%d", rc)
+	if rc := cf_stop(); rc != 2 {
+		t.Fatalf("cf_stop (hanging) rc=%d, want 2 (still exiting)", rc)
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("cf_stop blocked %v on a hanging connector", elapsed)

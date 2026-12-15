@@ -172,6 +172,21 @@ type runtimeState struct {
 	tcpLn           net.Listener
 	boxInst         *box.Box
 
+	// engineBuildMu serialises whole engine builds: the
+	// argo-rebuild claim only covers some callers, so a fast
+	// rt1->rt0 (or a console restart racing a refresh
+	// rebuild) could run two builds that close/install over
+	// each other and leak an instance. runGen is bumped by
+	// rt0/rt1/abortStart under mu; a build installs its
+	// instance only if the generation it started in is
+	// still current (see startEmbeddedEngine).
+	engineBuildMu sync.Mutex
+	runGen        uint64
+	// homeSessHits bounds distinct homepage session
+	// creations per client address (see admitHomeSession).
+	homeSessMu   sync.Mutex
+	homeSessHits map[string][]time.Time
+
 	// Driftline cover frontend
 	driftMu            sync.Mutex
 	drift              *driftlineState
@@ -989,6 +1004,7 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 	if jsonBytes := decryptProfileBlob(profileStr); len(jsonBytes) > 0 {
 		var kv map[string]interface{}
 		if json.Unmarshal(jsonBytes, &kv) == nil {
+			profileMap := make(map[string]string, len(kv))
 			for k, v := range kv {
 				// Same rule as the env-file loop above: an empty (or
 				// JSON-null, which formats as "<nil>") value must not
@@ -997,8 +1013,12 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 				if k != "" && sv != "" && sv != "<nil>" &&
 					validSettingsKey(k) && !neverPersistSettingsKey(k) {
 					s.envOverrides[k] = sv
+					profileMap[k] = sv
 				}
 			}
+			// Provenance for heal/filter: profile-layer copies
+			// are stock, never console-owned (bug-hunt6 team1).
+			noteProfileSnapshotKeys(s, profileMap)
 		}
 	}
 }
@@ -1156,7 +1176,7 @@ func (s *runtimeState) initConfig() error {
 		if n, err := strconv.Atoi(v); err == nil && n > 2 {
 			s.listenFD = n
 		}
-		_ = os.Unsetenv("DRIFTLINE_LISTEN_FD")
+		_ = envUnset("DRIFTLINE_LISTEN_FD")
 	}
 	if s.relayConsoleOwned() {
 		// The connector module reads the live environ at cf_start;
@@ -1268,6 +1288,16 @@ func (s *runtimeState) initConfig() error {
 	s.inRealPort = 0
 
 	manualSub := strings.TrimLeft(s.getEnv("API_PATH", ""), "/")
+	if manualSub != "" && !s.validManualSubPath(manualSub) {
+		// Environment-direct API_PATH bypassed the console
+		// validation: a colliding value (api/..., ws, the
+		// secret door) shadowed a live route or locked the
+		// operator out, and a malformed one published a
+		// subscription URL nothing could fetch. Fall back
+		// to the seeded/default path and say so.
+		operatorWarnf("API_PATH format or route conflict; falling back to the default subscription path, fix API_PATH and restart")
+		manualSub = ""
+	}
 	if manualSub != "" {
 		s.subPath = manualSub
 	} else if seeded, _ := subPathSeeded(s.getEnv("API_PATH_SEED", "")); !seeded {
@@ -1444,10 +1474,19 @@ func (s *runtimeState) resolveStableUUID() string {
 		}
 	}
 
-	// Whatever is on disk wins.
+	// Whatever valid identity is on disk wins. Shape is
+	// checked, not just length: a malformed value an old
+	// boot (or a damaged/plaintext file) left behind used
+	// to become the node identity verbatim and only fail
+	// later, far away, when clients/sing-box rejected it.
+	// An invalid disk value falls through to derivation
+	// below, which overwrites it -- self-heal, stable from
+	// the next boot on.
 	if raw, ok := readStateFile(idPath); ok {
-		if txt := strings.TrimSpace(string(raw)); len(txt) >= 8 {
+		if txt := strings.TrimSpace(string(raw)); isValidUUIDv4(txt) {
 			return txt
+		} else if txt != "" {
+			operatorWarnf("stored node identity is not a valid UUID; deriving a fresh identity")
 		}
 	}
 
@@ -1538,6 +1577,42 @@ func uuidFromSeed(seed string) string {
 // Crypto & TLS Provisioning
 // ============================================================================
 
+// validRealityKeypair reports whether k/v are a matching
+// X25519 pair in the raw-url base64 spelling this server
+// mints and publishes.
+func validRealityKeypair(k, v string) bool {
+	privBytes, err := base64.RawURLEncoding.DecodeString(k)
+	if err != nil || len(privBytes) != 32 {
+		return false
+	}
+	pubBytes, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil || len(pubBytes) != 32 {
+		return false
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(privBytes)
+	if err != nil {
+		return false
+	}
+	return string(priv.PublicKey().Bytes()) == string(pubBytes)
+}
+
+// validSpxValue: the spider path is hex this server derives;
+// anything else in sealed state is residue, not a value to
+// publish.
+func validSpxValue(v string) bool {
+	if len(v) > 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return len(v) > 0
+}
+
 // ensureRealityKeypair loads the REALITY keypair from sealed state, or mints
 // one with crypto/rand and seals it.
 //
@@ -1562,13 +1637,25 @@ func (s *runtimeState) ensureRealityKeypair() error {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(lines[len(lines)-1])); err == nil {
 				var kv map[string]string
 				if json.Unmarshal(dec, &kv) == nil && kv["k"] != "" && kv["v"] != "" {
-					s.privateKey = kv["k"]
-					s.publicKey = kv["v"]
-					if kv["s"] != "" {
-						s.shortID = kv["s"]
-					}
-					if kv["x"] != "" {
-						s.spx = kv["x"]
+					// Validate the pair, not just presence:
+					// both halves must be 32-byte X25519
+					// keys and v must be k's public half.
+					// A malformed/mismatched kv used to
+					// become the REALITY identity and fail
+					// only at engine/client handshake time.
+					// Invalid: fall through to minting,
+					// which overwrites the sealed state.
+					if validRealityKeypair(kv["k"], kv["v"]) {
+						s.privateKey = kv["k"]
+						s.publicKey = kv["v"]
+						if len(kv["s"]) == 16 && isLowerHex(kv["s"]) {
+							s.shortID = kv["s"]
+						}
+						if len(kv["x"]) >= 8 && validSpxValue(kv["x"]) {
+							s.spx = kv["x"]
+						}
+					} else {
+						operatorWarnf("stored REALITY keypair is malformed; minting a fresh keypair")
 					}
 				}
 			}
@@ -1596,6 +1683,51 @@ func (s *runtimeState) ensureRealityKeypair() error {
 		}
 	}
 	return nil
+}
+
+// validManualSubPath is the console's API_PATH validation,
+// applied to the environment-direct value too: charset and
+// segment shape, no cover/admin/ws/health first segment, and
+// no collision with the secret door in either direction
+// (nested under it or containing it). WS channel paths are
+// checked live so channel forms reserve their own routes.
+func (s *runtimeState) validManualSubPath(p string) bool {
+	if p == "" || len(p) > 128 || strings.Contains(p, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_' ||
+				c == '.' || c == '~' {
+				continue
+			}
+			return false
+		}
+	}
+	first := strings.Split(p, "/")[0]
+	switch first {
+	case "admin", "api", "media", "gallery", "assets", "spectate",
+		"leaderboard", "about", "health", "healthz", "ping", "ws",
+		"favicon.ico", "robots.txt":
+		return false
+	}
+	for _, wsPath := range reachWSPaths(s) {
+		wsFirst := strings.Split(strings.TrimLeft(wsPath, "/"), "/")[0]
+		if first == wsFirst {
+			return false
+		}
+	}
+	if sp := strings.TrimPrefix(s.adminSecretPath(), "/"); sp != "" &&
+		(p == sp || strings.HasPrefix(p, sp+"/") ||
+			strings.HasPrefix(sp, p+"/")) {
+		return false
+	}
+	return true
 }
 
 // subPathSeeded parses API_PATH_SEED: it returns (seeded, explicit), where
@@ -1717,7 +1849,7 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 	if len(s.shortID) != 16 || !isLowerHex(s.shortID) {
 		s.shortID = s.derivedShortID()
 	}
-	if len(s.spx) < 8 {
+	if len(s.spx) < 8 || !validSpxValue(s.spx) {
 		s.spx = s.derivedSpx()
 	}
 	if s.privateKey != "" && s.publicKey != "" {
@@ -1911,6 +2043,7 @@ func (s *runtimeState) abortStart() {
 	ch := s.stopCh
 	s.stopCh = nil
 	s.running = false
+	s.runGen++
 	s.tunnelUp = false
 	inst := s.boxInst
 	s.boxInst = nil
@@ -2016,6 +2149,25 @@ func parseDNSFinal(raw string) (transport, server string, ok bool) {
 }
 
 func (s *runtimeState) startEmbeddedEngine() error {
+	// Serialise whole builds (see engineBuildMu): two builds
+	// racing close/install over each other leaked an
+	// instance and could leave the older config listening.
+	s.engineBuildMu.Lock()
+	defer s.engineBuildMu.Unlock()
+	// Generation this build belongs to. rt1/abortStart bump
+	// it under mu; the install point below re-checks it
+	// under mu, so a build that was in flight across rt1
+	// (or a fast rt1->rt0) closes its instance instead of
+	// resurrecting listeners behind a stopped runtime or
+	// overwriting the new generation's engine. A plain
+	// running/reachStopped check cannot express this: the
+	// boot build runs before connectorLoop clears the
+	// stopped latch, and a restarted runtime is running
+	// again by the time a stale build lands.
+	s.mu.RLock()
+	buildGen := s.runGen
+	buildRunning := s.running
+	s.mu.RUnlock()
 	// The overlay wrap gate reads the process environment at
 	// listener build; publish the effective settings-layer gate
 	// first so console UDP_GAME/UDP_MASK actually decide it.
@@ -2236,8 +2388,30 @@ func (s *runtimeState) startEmbeddedEngine() error {
 		instance, err := tryStart(attemptInbounds)
 		if err == nil {
 			s.mu.Lock()
-			s.boxInst = instance
+			// Install-point liveness re-check, under mu
+			// against rt1's running=false + generation
+			// bump: same generation still current, and
+			// not a build that started behind a stopped
+			// runtime after a previous life (gen>0, not
+			// running, no live stop channel -- the
+			// reachStopped latch lags rt1, stopCh does
+			// not). The never-started shape (gen 0) and
+			// the rt0 boot build (running, stopped latch
+			// not yet cleared) install.
+			install := s.runGen == buildGen
+			if buildRunning {
+				install = install && s.running
+			} else if buildGen > 0 && s.stopCh == nil {
+				install = false
+			}
+			if install {
+				s.boxInst = instance
+			}
 			s.mu.Unlock()
+			if !install {
+				_ = instance.Close()
+				return fmt.Errorf("engine build superseded by stop/restart")
+			}
 			// Record what actually bound. certPin is NOT cleared
 			// when HY2 is cut/degraded: clearing it made recovery
 			// impossible (pin gone, node never republished). The
@@ -2529,7 +2703,12 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 
 // tgWatcherState is the watcher's local bookkeeping across polls.
 type tgWatcherState struct {
-	failures     int
+	failures int
+	// failedSig is the card signature the failure streak
+	// belongs to: a changed card/credential resets the
+	// streak instead of inheriting a permanent verdict
+	// earned by the old destination.
+	failedSig    string
 	pendingSig   string
 	pendingSince time.Time
 	// Separate grace clocks: waiting for any publishable node
@@ -2643,8 +2822,13 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			return 10 * time.Second
 		}
 	}
+	if w.failedSig != "" && w.failedSig != facts.sig {
+		w.failures = 0
+		w.failedSig = ""
+	}
 	if err := send(facts.sub); err != nil {
 		w.failures++
+		w.failedSig = facts.sig
 		// A hard failure (bad token, dead network) is never
 		// silent and never terminal: warn the operator on the
 		// console surface (the one channel that still works),
@@ -2667,6 +2851,15 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 		}
 		if delay > 10*time.Minute {
 			delay = 10 * time.Minute
+		}
+		if tgPermanent(err) {
+			// Permanent verdict (bad token/chat/card):
+			// retrying cannot fix it, so drop to a
+			// half-hour cadence instead of every few
+			// minutes forever. A credential/card change
+			// resets the streak above; the changed card
+			// sends on the next poll after this delay.
+			delay = 30 * time.Minute
 		}
 		return delay
 	}
@@ -2963,6 +3156,11 @@ func (e *tgSendError) Error() string { return e.msg }
 
 func errorAsTGError(err error, target **tgSendError) bool {
 	return errors.As(err, target)
+}
+
+func tgPermanent(err error) bool {
+	var te *tgSendError
+	return errors.As(err, &te) && te.permanent
 }
 
 func tgRetryAfter(err error) time.Duration {
@@ -4168,6 +4366,7 @@ func rt0(profile *C.char) *C.char {
 		return nil
 	}
 	app.running = true
+	app.runGen++
 	app.stopCh = make(chan struct{})
 	app.mu.Unlock()
 
@@ -4468,12 +4667,15 @@ func rt1() C.int {
 		return 0
 	}
 	app.running = false
+	app.runGen++
 	if app.stopCh != nil {
 		close(app.stopCh)
 		app.stopCh = nil
 	}
 	ln := app.tcpLn
+	app.tcpLn = nil
 	bx := app.boxInst
+	app.boxInst = nil
 	app.mu.Unlock()
 
 	if ln != nil {
@@ -6222,9 +6424,17 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		(strings.HasPrefix(path, "/gallery/img/") ||
 			strings.HasPrefix(path, "/gallery/download/")) {
 		download := strings.HasPrefix(path, "/gallery/download/")
-		slug := strings.TrimSuffix(path[strings.LastIndex(path, "/")+1:], ".png")
+		// Exact spelling first, generation second: a mangled
+		// or suffix-less name must 404 without drawing (and
+		// caching) a picture nobody legitimately asked for.
+		rest := path[strings.LastIndex(path, "/")+1:]
+		if req.exactPath() != path || !strings.HasSuffix(rest, ".png") {
+			s.writeError(bw, req, 404, keep)
+			return keep
+		}
+		slug := strings.TrimSuffix(rest, ".png")
 		data, item := galleryPNG(slug)
-		if data == nil || req.exactPath() != path {
+		if data == nil {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
@@ -6305,13 +6515,13 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		// writeResponse carries Set-Cookie through its extras like any
 		// other header.
 		skey, setCookie := sessionKey(req, key, true)
-		if skey != key {
-			// The browser presented its cookie: retire the address
-			// entry its first (cookieless) load created, so one
-			// browser is never counted twice during the handover.
-			s.driftState().forgetSession(key)
-		}
-		s.driftState().touchSession(skey, true)
+		// Admission-gated creation (admitHomeSession): a
+		// forged distinct cookie per load used to mint a
+		// lobby session every time, fill the room and 503
+		// the relay permanently, bypassing the presence
+		// reserve. The page still serves 200 when a new
+		// session is not admitted; it just is not counted.
+		s.admitHomeSession(skey, key)
 		var extras []headerPair
 		if setCookie != "" {
 			extras = []headerPair{{"Set-Cookie", setCookie}}
@@ -6325,6 +6535,10 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		_ = writeResponse(bw, req, 200, jsonContent,
 			s.spectateJSON(), nil, keep)
 	case "/gallery":
+		if req.exactPath() != path {
+			s.writeError(bw, req, 404, keep)
+			return keep
+		}
 		_ = writeResponse(bw, req, 200, htmlContent,
 			[]byte(galleryPage(1)), nil, keep)
 	case "/leaderboard":
@@ -6426,6 +6640,99 @@ func sessionKey(req *requestHead, addrKey string, issue bool) (key, setCookie st
 	return addrKey, ""
 }
 
+// admitHomeSession creates/refreshes the homepage lobby
+// session under the same capacity-reserve口径 as presence:
+// a NEW session is admitted only below
+// driftlineCapacity-relayReserveSlots, so homepage floods
+// can never spend the relay's reserve slots. An existing
+// live session always refreshes. The cookie handover (new
+// cookie session replacing this address's entry) is net-zero
+// and admitted even at the cap, retiring the address entry.
+//
+// Per-IP distinct-creation rate: at most
+// homeSessionDistinctPerIP new sessions per address per
+// minute. NAT取舍声明: more than that many genuinely new
+// browsers behind one NAT address inside a minute still get
+// the page (200) and can play via status poll; only their
+// lobby counting waits for the window to slide. One address
+// therefore cannot fill even the non-reserve room alone.
+// site_time.go owns the session table; this is the core
+// call-side admission, atomic under st.mu so check+create
+// cannot race a concurrent flood past the cap.
+const (
+	homeSessionDistinctPerIP = 8
+	homeSessionWindow        = time.Minute
+)
+
+func (s *runtimeState) admitHomeSession(skey, addrKey string) bool {
+	if skey == "" {
+		return false
+	}
+	st := s.driftState()
+	now := time.Now()
+	s.homeSessMu.Lock()
+	defer s.homeSessMu.Unlock()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sessions == nil {
+		st.sessions = make(map[string]time.Time)
+	}
+	if seen, ok := st.sessions[skey]; ok &&
+		now.Sub(seen) <= driftlineSessionTTL {
+		st.sessions[skey] = now
+		if skey != addrKey {
+			delete(st.sessions, addrKey)
+		}
+		return true
+	}
+	// New (or expired) session. Handover from a live address
+	// entry is net-zero against the cap.
+	handover := false
+	if skey != addrKey {
+		if seen, ok := st.sessions[addrKey]; ok &&
+			now.Sub(seen) <= driftlineSessionTTL {
+			handover = true
+		}
+	}
+	if !handover &&
+		st.countLocked(now, true) >= driftlineCapacity-relayReserveSlots {
+		return false
+	}
+	// Per-IP distinct rate (handover is not a new pilot).
+	if !handover && addrKey != "" {
+		if s.homeSessHits == nil {
+			s.homeSessHits = make(map[string][]time.Time)
+		}
+		hits := s.homeSessHits[addrKey][:0]
+		for _, at := range s.homeSessHits[addrKey] {
+			if now.Sub(at) < homeSessionWindow {
+				hits = append(hits, at)
+			}
+		}
+		if len(hits) >= homeSessionDistinctPerIP {
+			s.homeSessHits[addrKey] = hits
+			return false
+		}
+		s.homeSessHits[addrKey] = append(hits, now)
+		// Bound the table: expired addresses are dropped
+		// opportunistically when it grows past a lobby's
+		// worth of sources.
+		if len(s.homeSessHits) > 1024 {
+			for k, v := range s.homeSessHits {
+				if len(v) == 0 || now.Sub(v[len(v)-1]) >= homeSessionWindow {
+					delete(s.homeSessHits, k)
+				}
+			}
+		}
+	}
+	st.admitSessionLocked(now)
+	st.sessions[skey] = now
+	if skey != addrKey {
+		delete(st.sessions, addrKey)
+	}
+	return true
+}
+
 // respondScore handles POST /api/score: size cap, JSON payload, name
 // sanitisation, score clamp, per-address rate limit, then the store.
 func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body coverBody, keep bool) bool {
@@ -6490,18 +6797,20 @@ func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body cov
 	if id := sessionCookieFromRequest(req); id != "" {
 		st.touchSession("c:"+id, false)
 	}
-	entry, persisted := st.addScore(s.runtimeDir, name, score)
+	entry, saved, persisted := st.addScoreState(
+		s.runtimeDir, name, score, 0)
 	if persisted {
 		s.logScore(entry.Score)
 	} else {
 		s.logScoreStoreFailed()
 	}
-	// Honest save state: saved mirrors persisted. The old
-	// constant saved:true claimed disk success while the board
-	// only lived in memory (read-only state directory).
+	// Split save state: saved = accepted onto the board
+	// (memory, always true at 201), persisted = written to
+	// disk. Conflating them told clients a visible score
+	// was lost whenever the state directory was read-only.
 	bp, b := jsonBuf()
 	b = append(b, `{"saved":`...)
-	b = strconv.AppendBool(b, persisted)
+	b = strconv.AppendBool(b, saved)
 	b = append(b, `,"persisted":`...)
 	b = strconv.AppendBool(b, persisted)
 	b = append(b, `,"name":`...)

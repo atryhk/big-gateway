@@ -10,15 +10,17 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"math"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type galleryItem struct {
@@ -51,30 +53,66 @@ const galleryPerPage = 6
 // twelve pictures on first use -- including for an unknown slug,
 // so one 404 probe paid the whole library's cold cost, and the
 // first real visitor blocked on eleven pictures they did not ask
-// for. Now a request generates only its own picture; a background
-// warm-up fills the rest shortly after boot so the page total is
-// normally ready without ever blocking startup or a request on
-// the full set.
+// for. Now a request generates only its own picture. There is no
+// init warm-up: it duplicated the startup materialization and
+// kept the whole library resident on boxes nobody ever asked
+// for a picture. Materialization hash-skips pictures already on
+// disk (galleryDiskCurrent), so a restart draws nothing; on
+// low-memory tiers the cache is evicted after materializing and
+// pictures regenerate on demand.
 type galleryCacheEntry struct {
-	once sync.Once
-	// Atomic: the warm-up goroutine publishes while page renders
-	// read the ready set; a plain field would data-race.
+	mu sync.Mutex
+	// Atomic: materialization workers publish while page
+	// renders read the ready set; a plain field would race.
 	data atomic.Pointer[[]byte]
 }
 
 var galleryCache = make([]galleryCacheEntry, len(galleryItems))
 
-func init() {
-	go func() {
-		// Let boot finish first; warm-up is a courtesy, not a
-		// startup dependency. One picture at a time with a
-		// breather keeps a 128 MB box responsive meanwhile.
-		time.Sleep(2 * time.Second)
-		for i := range galleryItems {
-			galleryPNG(galleryItems[i].Slug)
-			time.Sleep(50 * time.Millisecond)
+// galleryExpectedSHA256 is the served bytes' digest per slug, so
+// materialization can recognise an up-to-date disk copy without
+// drawing the picture first. A toolchain whose PNG encoder
+// changes bytes simply misses the hash and redraws -- slower,
+// never wrong. Pinned by test.
+var galleryExpectedSHA256 = map[string]string{
+	"arena-dawn":          "0144a819b394150a9aaee0f3982354925b1629668db3af52b638d574d55c91ef",
+	"falcon-run":          "19439d40ecac2ba9ae925fa5daf7be8599926efb514334c61594024727e86595",
+	"wraith-drift":        "94def8087ec10616065c50e4e7ae063fdf776488bc901e2eaf7133dbb6b76251",
+	"titan-wall":          "659dce639b5b4c15929f50c881b1ca093a020bde8a0c384d4c1c414347c5a81b",
+	"capital-approach":    "af7c44c66a8d966c085e39b77981b8ca5437b3033eafe69a760228845a7ed259",
+	"bomb-away":           "d38951d3cc1add91100dc2bf9c1fa401f2b14313b257ab9ec1d18c52bec6526b",
+	"wallpaper-nebula":    "6c435dea3163934ef76e3946770fd8dc93958609ece84a60895d0abfa3034222",
+	"wallpaper-formation": "ba1e99eb52174033c51b63ece9fa36cfdf666f5388c905f182b69ada53840757",
+	"wallpaper-capital":   "4c1651ff1067592c87aba3ec8806f38c4f1c2f030968ce5347e624c4f9be1a83",
+	"wallpaper-asteroids": "331f30303c6e449d334bc7f2abab73d857fd73c48f52420850a4039a7cc32cef",
+	"wallpaper-dusk":      "48189e7ca213a10fa2043a57f30e9d04485281c4dab6e18d025baff10486fe52",
+	"wallpaper-victory":   "ca4fb72078d6226c69e6e9ed660c63287cc0eb9b7b049031d455e5fc5bf9271e",
+}
+
+// galleryDiskCurrent reports whether the disk copy at path is
+// already the served bytes, by hash -- without drawing.
+func galleryDiskCurrent(slug, path string) bool {
+	want, ok := galleryExpectedSHA256[slug]
+	if !ok {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]) == want
+}
+
+// galleryEvict drops one cached picture (low-memory tiers after
+// materialization); the next request regenerates it.
+func galleryEvict(slug string) {
+	for i := range galleryItems {
+		if galleryItems[i].Slug == slug {
+			galleryCache[i].data.Store(nil)
+			return
 		}
-	}()
+	}
 }
 
 // galleryPNG returns the encoded PNG for one item, generating
@@ -84,11 +122,17 @@ func galleryPNG(slug string) ([]byte, *galleryItem) {
 	for i := range galleryItems {
 		if galleryItems[i].Slug == slug {
 			entry := &galleryCache[i]
-			entry.once.Do(func() {
-				data := drawGalleryItem(&galleryItems[i])
-				entry.data.Store(&data)
-			})
-			return *entry.data.Load(), &galleryItems[i]
+			if data := entry.data.Load(); data != nil {
+				return *data, &galleryItems[i]
+			}
+			entry.mu.Lock()
+			defer entry.mu.Unlock()
+			if data := entry.data.Load(); data != nil {
+				return *data, &galleryItems[i]
+			}
+			data := drawGalleryItem(&galleryItems[i])
+			entry.data.Store(&data)
+			return data, &galleryItems[i]
 		}
 	}
 	return nil, nil

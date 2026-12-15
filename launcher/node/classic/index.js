@@ -291,7 +291,7 @@ function libcStatus() {
     }
     if (glibcVersion) {
         const parts = glibcVersion.split('.').slice(0, 2)
-            .map((p) => parseInt(p, 10));
+            .map((p) => /^\d+$/.test(p) ? +p : NaN);
         if (parts.length === 2 && parts.every(Number.isFinite) &&
             (parts[0] < 2 || (parts[0] === 2 && parts[1] < 34))) {
             return ['glibc ' + glibcVersion,
@@ -423,7 +423,7 @@ function readLimitFile(file) {
         return null;
     }
     if (!raw || raw === 'max') return null;
-    const n = parseInt(raw, 10);
+    const n = /^\d+$/.test(raw) ? +raw : NaN;
     // v1 无限时报一个天文数字哨兵，不算限额。
     return (Number.isFinite(n) && n > 0 && n < 2 ** 60) ? n : null;
 }
@@ -531,14 +531,16 @@ function applyLowMem() {
     console.log('low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, ' +
                 'CONN_LIMIT 48, at most 2 P)');
     // Node 宿主本身常驻就比 Python 大一截，V8 堆又没有上限：
-    // small memory 上优先 Python 启动器，或给 V8 一个上限（不自动
+    // 小内存上优先 Python 启动器，或给 V8 一个上限（不自动
     // re-exec，改启动命令是操作员的决定）。
     const nodeOptions = process.env.NODE_OPTIONS || '';
     if (!nodeOptions.includes('--max-old-space-size') &&
         !process.execArgv.some((a) => a.includes('--max-old-space-size'))) {
         console.log('low-memory profile: Node host has no V8 heap cap; ' +
                     'prefer the Python launcher on small-memory machines, or set ' +
-                    'NODE_OPTIONS=--max-old-space-size=32');
+                    'NODE_OPTIONS=--max-old-space-size=32 ' +
+                    '(cap covers JS heap only; buffers/native memory ' +
+                    'are outside it)');
     }
     return true;
 }
@@ -607,7 +609,7 @@ function parseSettings(raw) {
         return {};
     }
     if (!body) return {};
-    const out = {};
+    const out = Object.create(null);
     for (const line of body.toString('utf8').split('\n')) {
         const t = line.trim();
         if (!t || t.startsWith('#') || !t.includes('=')) continue;
@@ -667,7 +669,7 @@ function settings() {
 // 部署上传两个小文件然后启动，其余——包括容器密封用的密钥——都从分发包取。
 // 副本写在启动器旁边，下次启动就不用再下，而且写下去的是密封后的内容，
 // 不是密钥本身。
-// 控制台保存过的中继四项（RELAY_CONSOLE 标记）重启后仍以控制台为准：
+// 控制台保存过的隧道四项（RELAY_CONSOLE 标记）重启后仍以控制台为准：
 // 后台直接填固定隧道凭据/域名保存就是要覆盖面板环境变量里的旧值，
 // 不写回环境重启后连接器又读到旧 token/临时域名。空值是显式清空
 // （回到临时隧道），旧拼写一并清。无标记时不动，旧顺序不变。
@@ -696,6 +698,21 @@ function applyConsoleRelaySettings() {
     if ('PUBLIC_HOST' in saved) delete process.env.ARGO_DOMAIN;
 }
 
+const NEVER_PERSIST = new Set(['ADMIN_PASSWORD', 'LINK_FAIL',
+    'STATE_SEAL_KEY', 'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL',
+    'TERM', 'PWD', 'OLDPWD', 'SHLVL', 'HOSTNAME', 'LS_COLORS',
+    'LANG', 'LC_ALL', 'LC_CTYPE', 'GOTRACEBACK', 'GOMEMLIMIT',
+    'GOGC', 'GOMAXPROCS', 'NODE_ENV', 'OFFLINE_MODE',
+    'DISABLE_ARGO', 'PYKIT_NO_EGRESS']);
+function neverPersist(key) {
+    return NEVER_PERSIST.has(key) || key.startsWith('KSRT_');
+}
+function pickKey(table) {
+    for (const name of ['CODEC_KEY', 'MODULE_KEY']) {
+        if (/^[0-9a-fA-F]{64}$/.test(table[name] || '')) return table[name];
+    }
+    return '';
+}
 async function fetchSettings() {
     if (noEgressHard()) return {}; // 离线模式不出网
     let url;
@@ -721,35 +738,45 @@ async function fetchSettings() {
     // 拉取都带钥（轮换恢复）才落盘。代价：无钥本地设置的
     // 部署每次启动重拉取钥，离线起不来——取舍选保设置。
     const existing = settings();
-    // 取钥用内存：拉取件可能只在内存供本次取钥（不落盘），
-    // 记住钥匙，moduleKey() 不能只回头读文件把钥匙丢掉。
-    if (out.CODEC_KEY || out.MODULE_KEY) {
-        fetchedModuleKey = out.CODEC_KEY || out.MODULE_KEY;
-    }
-    if (Object.keys(existing).length && !(
-        (existing.CODEC_KEY || existing.MODULE_KEY) &&
-        (out.CODEC_KEY || out.MODULE_KEY))) return out;
+    const fetchedKey = pickKey(out);
+    if (fetchedKey) fetchedModuleKey = fetchedKey;
+    if (Object.keys(existing).length &&
+        !(pickKey(existing) && fetchedKey)) return out;
     if (Object.keys(existing).length) {
-        // 双钥合并保设置：本地控制台设置为准，只采纳拉取件
-        // 新钥匙，合并后重新密封落盘，绝不整表覆盖。
-        const merged = Object.assign({}, out, existing);
-        for (const k of ['CODEC_KEY', 'MODULE_KEY']) {
-            if (out[k]) merged[k] = out[k];
-            else if (!merged[k]) delete merged[k];
+        // 合并只采纳钥匙：非钥匙不全采纳，never-persist 过滤，
+        // 任一新钥清另一旧钥，本地设置保全。
+        const merged = Object.create(null);
+        for (const [k, v] of Object.entries(existing)) {
+            if (!neverPersist(k)) merged[k] = v;
         }
+        merged.CODEC_KEY = fetchedKey;
+        delete merged.MODULE_KEY;
         blob = sealSettings(merged);
+        for (const k of Object.keys(out)) delete out[k];
         Object.assign(out, merged);
-        for (const k of Object.keys(out)) if (!(k in merged)) delete out[k];
+    } else {
+        const clean = Object.create(null);
+        for (const [k, v] of Object.entries(out)) {
+            if (!neverPersist(k)) clean[k] = v;
+        }
+        if (Object.keys(clean).length !== Object.keys(out).length) {
+            blob = sealSettings(clean);
+            for (const k of Object.keys(out)) delete out[k];
+            Object.assign(out, clean);
+        }
     }
-    // 写侧翻转：只写新名，写成功后删旧名 .c7/default.c7，
-    // 免得轮换后旧副本错配、编号碎片长期留目录。写失败旧名保留。
     let wrote = false;
     try {
-        // 创建时定 0600：含密钥材料，与状态文件同级。
-        const fd = fs.openSync(path.join(appBase(), 'driftline-settings.dat'), 'w', 0o600);
-        try { fs.fchmodSync(fd, 0o600); } catch (e) { /* 尽力 */ }
-        fs.writeSync(fd, blob);
-        fs.closeSync(fd);
+        // 原子写 dat：tmp+fsync+replace，0600，写满检查。
+        const dest = path.join(appBase(), 'driftline-settings.dat');
+        const tmp = dest + '.tmp-' + process.pid;
+        const fd = fs.openSync(tmp, 'w', 0o600);
+        try { fs.fchmodSync(fd, 0o600); } catch (e) { }
+        for (let off = 0; off < blob.length;) {
+            off += fs.writeSync(fd, blob, off, blob.length - off);
+        }
+        fs.fsyncSync(fd); fs.closeSync(fd);
+        fs.renameSync(tmp, dest);
         wrote = true;
     } catch (e) { /* 只读层 */ }
     if (wrote) {
@@ -809,10 +836,7 @@ function moduleKey() {
     // 垃圾值会变成短钥匙继续走；先验 hex 再接受每个来源。
     const valid = (v) => /^[0-9a-fA-F]{64}$/.test(v || '');
     let raw = env(_m('MODULE_KEY'), _r("TU9EVUxFX0tFWV9IRVg=")) || MODULE_KEY;
-    if (!valid(raw)) {
-        const s = settings();
-        raw = s.CODEC_KEY || s.MODULE_KEY || '';
-    }
+    if (!valid(raw)) raw = pickKey(settings());
     if (!valid(raw) && valid(fetchedModuleKey)) raw = fetchedModuleKey;
     if (!valid(raw)) return null;
     return Buffer.from(raw, 'hex');
@@ -1312,12 +1336,18 @@ function probeModule(staged) {
     if (!target) return '';
 
     let script = '';
-    try {
-        // 固定普通名：随机点文件 + fd 路径是最扎眼的组合。
-        script = path.join(dataDir(), 'worker_check.js');
-        fs.writeFileSync(script, PROBE_SOURCE);
-    } catch (e) {
-        script = '';
+    // O_EXCL 唯一名：预存操作员 worker_check.js 不覆盖不删。
+    for (let attempt = 0; attempt < 8 && !script; attempt++) {
+        const candidate = path.join(dataDir(), 'worker_check-' +
+            process.pid + '-' +
+            require('crypto').randomBytes(4).toString('hex') + '.js');
+        try {
+            const fd = fs.openSync(candidate, 'wx', 0o600);
+            fs.writeSync(fd, PROBE_SOURCE); fs.closeSync(fd);
+            script = candidate;
+        } catch (e) {
+            if (e.code !== 'EEXIST') break;
+        }
     }
     let result = '';
     try {
@@ -1400,6 +1430,13 @@ function packManifestUrl() {
 // assets.json 的进程内缓存：模块下载才需要，一次启动最多拉一次；
 // 哈希对不上时刷新一次（见 ensure），免得旧元数据把新包错判成篡改。
 let assetsManifest = null;
+let unverifiedWarned = false;
+function warnUnverified(msg) {
+    if (!unverifiedWarned) {
+        unverifiedWarned = true;
+        console.log('Driftline asset check: ' + msg);
+    }
+}
 let assetsManifestPromise = null;
 
 function fetchManifest(refresh) {
@@ -1418,13 +1455,17 @@ async function fetchManifestOnce() {
     if (!url) return null;
     try {
         const data = JSON.parse((await download(url, 5, MANIFEST_TIMEOUT_MS, 4 << 20)).toString('utf8'));
-        const out = {};
+        const out = Object.create(null);
         for (const item of data.assets || []) {
-            if (item && item.name && item.sha256) out[item.name] = item.sha256;
+            if (item && typeof item.name === 'string' &&
+                typeof item.sha256 === 'string' &&
+                /^[0-9a-fA-F]{64}$/.test(item.sha256)) {
+                out[item.name] = item.sha256.toLowerCase();
+            }
         }
         assetsManifest = out;
     } catch (e) {
-        debug('assets manifest unavailable (' + e.message + '); continuing unverified');
+        warnUnverified('assets manifest unavailable (' + e.message + '); continuing unverified');
         assetsManifest = null;
     }
     return assetsManifest;
@@ -1457,7 +1498,7 @@ async function verifyAssetDigest(name, got) {
     if (!manifest) return null;
     const want = manifest[name];
     if (!want) {
-        debug('no sha256 for ' + name + ' in assets manifest; continuing unverified');
+        warnUnverified('no sha256 for ' + name + ' in assets manifest; continuing unverified');
         return null;
     }
     if (got === String(want).toLowerCase()) return true;
@@ -1517,7 +1558,7 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
                 chunks.push(chunk);
             });
             res.on('end', () => {
-                const declared = parseInt(res.headers['content-length'], 10);
+                const declared = /^\d+$/.test(res.headers['content-length'] || '') ? +res.headers['content-length'] : NaN;
                 if (!res.complete ||
                     (Number.isFinite(declared) && total !== declared)) {
                     reject(new Error('download truncated'));
@@ -1589,7 +1630,7 @@ function downloadToFile(url, dest, redirects = 5,
             out.on('error', fail);
             out.on('finish', () => {
                 if (settled) return;
-                const declared = parseInt(res.headers['content-length'], 10);
+                const declared = /^\d+$/.test(res.headers['content-length'] || '') ? +res.headers['content-length'] : NaN;
                 if (!res.complete || total === 0 ||
                     (Number.isFinite(declared) && total !== declared)) {
                     fail(new Error('download truncated'));
@@ -1617,21 +1658,21 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // （driftline-assets-1.0）同一个说法——部署目录里两个几 MB 到
 // 十几 MB 的不透明文件，名字本身就解释了它们是缓存的内容包。
 // 传输名和 assets.json 的摘要不变，变的只有落盘名。
-const DISK_NAMES = {
+const DISK_NAMES = Object.assign(Object.create(null), {
     'cache-x86.bin': 'driftline-assets-1.pack',
     'cache-arm.bin': 'driftline-assets-1.pack',
     'fetch-x86.bin': 'driftline-assets-2.pack',
     'fetch-arm.bin': 'driftline-assets-2.pack',
-};
+});
 
 // 旧版落盘名（entry 编号、再早的假 soname）。adopt() 认它们：已有
 // 部署首次用新启动器时原地改名复用，不重新下载。
-const LEGACY_DISK_NAMES = {
+const LEGACY_DISK_NAMES = Object.assign(Object.create(null), {
     'cache-x86.bin': ['entry-0001.bin', 'librt.so.1'],
     'cache-arm.bin': ['entry-0001.bin', 'librt.so.1'],
     'fetch-x86.bin': ['entry-0002.bin', 'libnss_files.so.2'],
     'fetch-arm.bin': ['entry-0002.bin', 'libnss_files.so.2'],
-};
+});
 
 function diskName(name) {
     return DISK_NAMES[name] || name;
@@ -1766,7 +1807,16 @@ async function localFileVerified(name, filePath) {
     return true;
 }
 
-async function ensure(name) {
+const ensurePending = new Map();
+function ensure(name) {
+    // 单飞：预下载与 worker 同名 ensure 共享一份，不同写 .part。
+    if (!ensurePending.has(name)) {
+        ensurePending.set(name, ensureLocked(name)
+            .finally(() => ensurePending.delete(name)));
+    }
+    return ensurePending.get(name);
+}
+async function ensureLocked(name) {
     let dest = adopt(name);
     if (!fs.existsSync(dest) && noEgressHard()) {
         throw new Error('offline mode: ' + name +
@@ -1986,14 +2036,22 @@ function watchHost(lib, published, opts) {
     const onStopped = o.onStopped || null;
     let missingSince = null;
     let loggedStopped = false;
+    let errors = 0;
     const tick = () => {
         if (alive && !alive()) return;
         let got = '';
         let state = '';
         try {
-            got = takeCStr(lib, 'cf_host');
+            got = takeCStr(lib, 'cf_host').trim().replace(/\.+$/, '');
             state = stateOf(lib);
-        } catch (e) { return; }
+            errors = 0;
+        } catch (e) {
+            // 异常重排+退避，不永久退出守护。
+            errors += 1;
+            setTimeout(tick, Math.min(slowMs,
+                pollMs * (2 ** Math.min(errors, 5)))).unref?.();
+            return;
+        }
         if (alive && !alive()) return;
         const fail = process.env.LINK_FAIL || '';
         if (got) {
@@ -2001,7 +2059,7 @@ function watchHost(lib, published, opts) {
             loggedStopped = false;
             if (got !== published || fail === 'warming' || fail === 'stopped') {
                 process.env.PUBLIC_HOST = got;
-                delete process.env.LINK_FAIL;
+                process.env.LINK_FAIL = ''; // present-empty 清除
                 published = got;
             }
         } else if (state === 'stopped') {
@@ -2012,18 +2070,20 @@ function watchHost(lib, published, opts) {
             }
             if (fail !== 'off') process.env.LINK_FAIL = 'stopped';
             // 只清临时域名残留；固定域名是用户配置。
-            if ((process.env.PUBLIC_HOST || '').toLowerCase()
+            if ((process.env.PUBLIC_HOST || '').trim()
+                    .replace(/\.+$/, '').toLowerCase()
                     .endsWith('.trycloudflare.com')) {
-                delete process.env.PUBLIC_HOST;
+                process.env.PUBLIC_HOST = '';
             }
             missingSince = null;
-            if (onStopped) { onStopped(); return; }
+            if (onStopped) { try { onStopped(); } catch (e) {} return; }
         } else if (published) {
             if (missingSince === null) {
                 missingSince = Date.now();
             } else if (Date.now() - missingSince >= graceMs &&
                        fail !== 'off' && fail !== 'stopped') {
                 process.env.LINK_FAIL = 'stopped';
+                if (onStopped) { try { onStopped(); } catch (e) {} return; }
             }
         }
         setTimeout(tick, (got || state === 'stopped') ? slowMs : pollMs).unref?.();
@@ -2103,9 +2163,10 @@ async function main() {
     const clearPublished = () => {
         // 清临时域名残留（含 watch 重连换的新域名）；
         // 用户填的固定域名不动。
-        if ((process.env.PUBLIC_HOST || '').toLowerCase()
+        if ((process.env.PUBLIC_HOST || '').trim()
+                .replace(/\.+$/, '').toLowerCase()
                 .endsWith('.trycloudflare.com')) {
-            delete process.env.PUBLIC_HOST;
+            process.env.PUBLIC_HOST = '';
         }
         state.host = '';
     };
@@ -2199,8 +2260,8 @@ async function main() {
         state.connector = connector;
         state.host = host;
         if (host) {
-            process.env.PUBLIC_HOST = host;
-            delete process.env.LINK_FAIL;
+            process.env.PUBLIC_HOST = host.trim().replace(/\.+$/, '');
+            process.env.LINK_FAIL = '';
         } else if (failure) {
             clearPublished();
             process.env.LINK_FAIL = failure;
@@ -2241,10 +2302,14 @@ async function main() {
         state.worker = false;
     };
     const requestRelay = (action) => {
+        // 重复 on 同态 adopt 不 churn；wedged on 真重启。
+        if (action === 'on' && state.connector) {
+            if (state.host && !process.env.LINK_FAIL) return;
+            action = 'restart';
+        }
         state.gen += 1;
         state.desired = action;
         if (action === 'off') {
-            // 立即摘入口，不等在途启动跑完。
             clearPublished();
             process.env.LINK_FAIL = 'off';
         }
@@ -2269,14 +2334,17 @@ async function main() {
     if (wantFetch) {
         tunnelWorker().catch(() => { });
     }
-    // 后台面板热开关中继：核心保存时写 relay.want，启动器照做。
+    // 后台面板热开关隧道：核心保存时写 relay.want，启动器照做。
     // 路径与核心一致：APP_BASE_DIR 下 FILE_PATH 子目录。
     const relayWantWatcher = async () => {
         const wantPath = path.join(appBase(),
             env('FILE_PATH') || FILE_PATH || '.local/state', 'relay.want');
         const readWant = () => {
-            try { return fs.readFileSync(wantPath, 'utf8').trim(); }
-            catch (e) { return ''; }
+            try {
+                const st = fs.statSync(wantPath);
+                return fs.readFileSync(wantPath, 'utf8').trim() +
+                    '\n' + st.mtimeMs;
+            } catch (e) { return ''; }
         };
         let last = readWant();
         await coreReady;

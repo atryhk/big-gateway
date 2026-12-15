@@ -171,6 +171,9 @@ def main():
     os.environ["CFIP"] = "203.0.113.10"
     os.environ["SUB_PATH"] = "selftest"
     os.environ["HY2_OBFS"] = "false"
+    # 通知双关：主名+旧别名都关，任一别名残留开启都会让
+    # selftest 实例真发通知（bug-hunt6 第12队）。
+    os.environ["NOTIFY_ON"] = "0"
     os.environ["TG_NOTIFY"] = "0"
     os.environ.pop("SUB_TOKEN", None)
     # 注意：这里不要 pop ARGO_AUTH / ARGO_DOMAIN。selftest.sh 每阶段已从

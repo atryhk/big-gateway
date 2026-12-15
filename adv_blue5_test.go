@@ -221,12 +221,12 @@ func TestBlue5RetiredTimeoutWiring(t *testing.T) {
 	}
 	js := s.buildRetiredServer("/tmp/x.js")
 	for _, want := range []string{
-		"handleConnection",        // one loop owns every head
-		"parseHead",               // head classifier
-		"HTTP/1.1 100 Continue",   // Expect handling
+		"handleConnection",       // one loop owns every head
+		"parseHead",              // head classifier
+		"HTTP/1.1 100 Continue",  // Expect handling
 		"socket.setTimeout(5000", // head deadline
-		"MAX_HEAD = 32768",        // head size limit
-		"MAX_LINE = 8192",         // line size limit
+		"MAX_HEAD = 32768",       // head size limit
+		"MAX_LINE = 8192",        // line size limit
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("retired node server is missing %q", want)

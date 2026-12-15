@@ -45,8 +45,10 @@ func TestStopBumpsGeneration(t *testing.T) {
 	quit = make(chan struct{})
 	done = make(chan struct{})
 	mu.Unlock()
-	if rc := cf_stop(); rc != 0 {
-		t.Fatalf("cf_stop rc=%d", rc)
+	if rc := cf_stop(); rc != 2 {
+		// rc2: connector still exiting past the bounded wait
+		// (fix5 F: callers must not treat it as stopped).
+		t.Fatalf("cf_stop rc=%d, want 2 (still exiting)", rc)
 	}
 	if got := currentGen(); got != 8 {
 		t.Fatalf("gen after stop = %d, want 8 (old exit inert)", got)

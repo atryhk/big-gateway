@@ -147,16 +147,23 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 			return uri, true
 		}
 		abs, err := baseURL.Parse(trimmed)
+		if err == nil {
+			// A fragment is client-side only; signing it made
+			// every such segment dead on arrival, because the
+			// fetcher rejects fragment targets outright.
+			abs.Fragment = ""
+			abs.RawFragment = ""
+		}
+		uris++
+		if uris > mediaHLSMaxURIs {
+			return "", false
+		}
 		if err != nil || (abs.Scheme != "http" && abs.Scheme != "https") ||
 			len(abs.String()) > mediaHLSMaxTarget {
 			// Never sign a non-http(s) or unsendably long target,
 			// and never leak the original URI either: point the
 			// player at a dead local path instead.
 			return "/media/hls/" + id + "/r?u=&sig=&exp=0&d=0", true
-		}
-		uris++
-		if uris > mediaHLSMaxURIs {
-			return "", false
 		}
 		target := abs.String()
 		sig := s.mediaSign("segd",
@@ -230,6 +237,7 @@ func mediaHLSRewriteTag(out *strings.Builder, line string,
 		if (c == 'U' || c == 'u') && i+3 <= len(line) &&
 			strings.EqualFold(line[i:i+3], "URI") &&
 			(i == 0 || line[i-1] == ':' || line[i-1] == ',' ||
+				line[i-1] == '-' || line[i-1] == ';' ||
 				line[i-1] == ' ' || line[i-1] == '\t') {
 			j := i + 3
 			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
@@ -292,8 +300,115 @@ func mediaHLSIsPlaylist(ct, final string, prefix []byte) bool {
 	if strings.HasSuffix(strings.ToLower(finalPath), ".m3u8") {
 		return true
 	}
-	sniff := strings.TrimSpace(strings.TrimPrefix(string(prefix), "\ufeff"))
-	return strings.HasPrefix(sniff, "#EXTM3U")
+	return mediaPrefixHasPlaylist(prefix)
+}
+
+// mediaSniffMaxPrefix bounds the head scan for a playlist
+// marker. 512 bytes was bypassable with blank/comment padding
+// before #EXTM3U; scanning line starts up to 64 KiB covers
+// padding a tolerant player would skip, with a declared cap.
+const mediaSniffMaxPrefix = 64 << 10
+
+// mediaSniffIdle / mediaSniffTotal bound a slow-drip upstream
+// during the sniff: it holds a stream slot, so silence (or an
+// endless trickle) cancels the fetch instead of parking it.
+var (
+	mediaSniffIdle  = 10 * time.Second
+	mediaSniffTotal = 30 * time.Second
+)
+
+// mediaPrefixHasPlaylist reports whether any line in prefix
+// starts (after BOM/whitespace) with #EXTM3U.
+func mediaPrefixHasPlaylist(prefix []byte) bool {
+	rest := bytes.TrimPrefix(prefix, []byte("\xef\xbb\xbf"))
+	for len(rest) > 0 {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("#EXTM3U")) {
+			return true
+		}
+	}
+	return false
+}
+
+// mediaReadSniffPrefix reads up to mediaSniffMaxPrefix bytes,
+// stopping early once a playlist marker is seen or the body
+// ends. The returned prefix must be replayed to the client when
+// the body is not a playlist. cancel (may be nil) is the fetch
+// context's cancel, fired by the idle/total watchdog.
+func mediaReadSniffPrefix(body io.Reader,
+	cancel context.CancelFunc) ([]byte, bool, error) {
+	var prefix []byte
+	var idle, total *time.Timer
+	if cancel != nil {
+		idle = time.AfterFunc(mediaSniffIdle, cancel)
+		defer idle.Stop()
+		total = time.AfterFunc(mediaSniffTotal, cancel)
+		defer total.Stop()
+	}
+	buf := make([]byte, 8<<10)
+	for len(prefix) < mediaSniffMaxPrefix {
+		want := buf
+		if rem := mediaSniffMaxPrefix - len(prefix); rem < len(want) {
+			want = want[:rem]
+		}
+		n, err := body.Read(want)
+		if n > 0 {
+			if idle != nil {
+				idle.Reset(mediaSniffIdle)
+			}
+			prefix = append(prefix, want[:n]...)
+			if mediaPrefixHasPlaylist(prefix) {
+				return prefix, true, nil
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			// Idle/total watchdog or upstream reset: the
+			// caller answers 502 instead of streaming a
+			// truncated body under a 200 header.
+			return prefix, mediaPrefixHasPlaylist(prefix), err
+		}
+	}
+	return prefix, mediaPrefixHasPlaylist(prefix), nil
+}
+
+// mediaReadAllIdle reads up to limit+1 bytes with an idle
+// watchdog, for playlist handoff reads whose fetch context may
+// be a 30-minute segment or 6-hour prog context.
+var mediaPlaylistIdle = 15 * time.Second
+
+func mediaReadAllIdle(body io.Reader, limit int64,
+	cancel context.CancelFunc) ([]byte, error) {
+	var out []byte
+	var idle *time.Timer
+	if cancel != nil {
+		idle = time.AfterFunc(mediaPlaylistIdle, cancel)
+		defer idle.Stop()
+	}
+	buf := make([]byte, 16<<10)
+	for int64(len(out)) <= limit {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if idle != nil {
+				idle.Reset(mediaPlaylistIdle)
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return out, nil
+			}
+			return out, err
+		}
+	}
+	return out, nil
 }
 
 // mediaHLSDowngrade reports an https item aiming at an http
@@ -350,13 +465,21 @@ func (s *runtimeState) mediaHLSPlaylist(bw *bufio.Writer, req *requestHead,
 func (s *runtimeState) mediaHLSPlaylistResp(bw *bufio.Writer, req *requestHead,
 	keep bool, item *mediaItem, final string, depth int, parentExp int64,
 	resp *http.Response, start time.Time) bool {
+	return s.mediaHLSPlaylistRespCancel(bw, req, keep, item, final,
+		depth, parentExp, resp, start, nil)
+}
+
+func (s *runtimeState) mediaHLSPlaylistRespCancel(bw *bufio.Writer,
+	req *requestHead, keep bool, item *mediaItem, final string,
+	depth int, parentExp int64, resp *http.Response, start time.Time,
+	cancel context.CancelFunc) bool {
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	raw, err := mediaReadAllIdle(resp.Body, 1<<20, cancel)
 	// A UTF-8 BOM before #EXTM3U is common from Windows-side
 	// encoders; it used to 502 the whole playlist.
 	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 	if err != nil || len(raw) > 1<<20 ||
-		!strings.HasPrefix(strings.TrimSpace(string(raw)), "#EXTM3U") {
+		!mediaPrefixHasPlaylist(raw) {
 		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
 			Kind: "hls-list", Entry: mediaEntryKind(s, req),
 			In: int64(len(raw)), Ms: time.Since(start).Milliseconds(),
@@ -437,11 +560,14 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	// A ranged answer starting past byte 0 cannot be sniffed:
 	// Range: bytes=100- on a generic-typed playlist used to skip
 	// the #EXTM3U check and stream the raw fragment, upstream
-	// URLs included. Probe the head separately in that case.
+	// URLs included. Probe the head separately in that case --
+	// but only for a real 206. An upstream that ignores Range
+	// answers 200 from byte 0, and that body must be sniffed
+	// in place (it used to stream raw, playlist and all).
 	if !isPlaylist && req.method == "GET" && resp.StatusCode == 206 &&
 		mediaRangeSkipsHead(req.headers["range"]) &&
 		mediaGenericCT(ct) {
-		isPlaylist = s.mediaSniffPlaylist(ctx, item, target,
+		isPlaylist = s.mediaSniffPlaylist(ctx, cancel, item, target,
 			mediaItemPort(item))
 		if isPlaylist {
 			_ = resp.Body.Close()
@@ -454,11 +580,26 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		}
 	}
 	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 &&
-		!mediaRangeSkipsHead(req.headers["range"]) {
-		prefix, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+		(resp.StatusCode != 206 ||
+			!mediaRangeSkipsHead(req.headers["range"])) {
+		// Every content type, not just generic ones: a playlist
+		// body under a video/* label still leaks its segment
+		// URLs to whoever holds the signed link.
+		var sniffed bool
+		var sniffErr error
+		prefix, sniffed, sniffErr = mediaReadSniffPrefix(resp.Body, cancel)
+		if sniffErr != nil && !sniffed {
+			_ = resp.Body.Close()
+			s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+				Kind: "hls-seg", Entry: mediaEntryKind(s, req),
+				In: int64(len(prefix)),
+				Ms: time.Since(start).Milliseconds(), Status: 502})
+			s.writeError(bw, req, 502, keep)
+			return keep
+		}
 		resp.Body = io.NopCloser(io.MultiReader(
 			bytes.NewReader(prefix), resp.Body))
-		isPlaylist = mediaHLSIsPlaylist(ct, final, prefix)
+		isPlaylist = sniffed
 	}
 	if isPlaylist && req.method == "GET" && resp.StatusCode < 400 {
 		if depth > mediaHLSMaxDepth {
@@ -474,8 +615,8 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 			return s.mediaHLSPlaylist(bw, req, keep, item, target,
 				depth, parentExp)
 		}
-		return s.mediaHLSPlaylistResp(bw, req, keep, item, final, depth,
-			parentExp, resp, start)
+		return s.mediaHLSPlaylistRespCancel(bw, req, keep, item, final,
+			depth, parentExp, resp, start, cancel)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type")) &&
@@ -547,8 +688,10 @@ func mediaGenericCT(ct string) bool {
 // ranged GET, same SSRF/port policy) to decide whether a ranged
 // generic-typed answer is really a playlist in disguise.
 func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
-	item *mediaItem, target string, allowedPort int) bool {
-	hdr := map[string]string{"Range": "bytes=0-511"}
+	cancel context.CancelFunc, item *mediaItem, target string,
+	allowedPort int) bool {
+	hdr := map[string]string{
+		"Range": "bytes=0-" + strconv.Itoa(mediaSniffMaxPrefix-1)}
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
@@ -561,9 +704,9 @@ func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
 	if resp.StatusCode >= 400 {
 		return false
 	}
-	prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return mediaHLSIsPlaylist(
-		strings.ToLower(resp.Header.Get("Content-Type")), final, prefix)
+	_, isPlaylist, _ := mediaReadSniffPrefix(resp.Body, cancel)
+	return isPlaylist || mediaHLSIsPlaylist(
+		strings.ToLower(resp.Header.Get("Content-Type")), final, nil)
 }
 
 var _ = http.StatusOK

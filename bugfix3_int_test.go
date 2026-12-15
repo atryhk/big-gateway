@@ -42,8 +42,8 @@ func TestBugfix3IntScoreNullAndPersisted(t *testing.T) {
 	s2 := &runtimeState{runtimeDir: file}
 	resp := driftRespond(t, s2, "POST", "/api/score",
 		"192.0.2.61:1", nil, `{"name":"ace","score":7}`)
-	if !strings.Contains(resp, `"saved":false,"persisted":false`) {
-		t.Fatalf("unpersisted score claimed saved: %.200q", resp)
+	if !strings.Contains(resp, `"saved":true,"persisted":false`) {
+		t.Fatalf("unpersisted score state not split: %.200q", resp)
 	}
 }
 

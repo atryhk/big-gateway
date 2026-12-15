@@ -462,6 +462,12 @@ func hardConnectorFailure(reason string) bool {
 
 type reachState struct {
 	mu sync.Mutex
+	// formApplyMu serialises applyForm's decision half
+	// (sample, form/pair transition, driveConnector): two
+	// concurrent applies used to interleave samples so the
+	// older one could land last and invert the operator's
+	// switch. The rebuild runs outside it (see applyForm).
+	formApplyMu sync.Mutex
 
 	egress   string // publish candidate when nothing better exists
 	egressAt time.Time
@@ -724,7 +730,19 @@ func (s *runtimeState) recordRebuildSuccess() {
 // applyForm recomputes the manual form and drives
 // engine/connector/subscription. No judgement, no rate limiting:
 // the operator's switch is the only input.
+//
+// Serialisation: the decision half (sample input, form/pair
+// transition, driveConnector, rebuild decision) runs under
+// formApplyMu, so two concurrent applies cannot interleave
+// samples and land the older one last. The rebuild itself
+// runs outside the lock: a form change that lands mid-build
+// must be recorded (formGen bump) for rebuildClaimed's
+// superseded loop to pick up, not queued behind the build
+// it supersedes -- holding the lock across the build
+// deadlocked exactly that path.
 func (s *runtimeState) applyForm(manual bool) reachForm {
+	r := s.reach()
+	r.formApplyMu.Lock()
 	in := s.currentFormInput()
 	f := deriveForm(in)
 	// Credential-pair transition, sampled on every apply: the
@@ -732,7 +750,6 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 	// persisting, and that is the one moment the clear is
 	// visible as a transition. First sample only seeds.
 	pairSet := s.relayPairSet()
-	r := s.reach()
 	r.mu.Lock()
 	prev := r.form
 	hadPrev := r.formInit
@@ -769,35 +786,33 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 	// started -- the old token/domain stayed online behind a
 	// roleOff tunnel gate that lets everything through.
 	s.driveConnector(f, in, pairCleared)
-	if !changed {
-		// A hot settings change that does not move the form
-		// (heying CHANNEL_*/DIRECT_ENABLE with nodes already
-		// off) still changes the inbound set; if its rebuild
-		// was dropped behind a busy claim, rebuild here and
-		// in the periodic reconcile instead of dropping it.
-		if s.engineSettingsStale() {
-			if f.runUDP {
-				s.stopUDPHeartbeat()
-			}
-			s.rebuildEngineDesired(prev, gen, in)
+	// A hot settings change that does not move the form
+	// (heying CHANNEL_*/DIRECT_ENABLE with nodes already
+	// off) still changes the inbound set; if its rebuild
+	// was dropped behind a busy claim, rebuild here and
+	// in the periodic reconcile instead of dropping it.
+	rebuild := s.engineSettingsStale() ||
+		changed && (!hadPrev || prev.runTCP != f.runTCP ||
+			prev.runUDP != f.runUDP || prev.runWS != f.runWS)
+	r.formApplyMu.Unlock()
+
+	if rebuild {
+		// HY2 taking the UDP port back: release the
+		// standalone heartbeat socket before the engine
+		// rebuild binds it. rebuildClaimed repeats this
+		// immediately before every build attempt, which
+		// is what closes the stale-want race (a watcher
+		// tick that computed want=true before the flip
+		// and binds after this stop but before the
+		// queued rebuild).
+		if f.runUDP {
+			s.stopUDPHeartbeat()
 		}
-		s.syncUDPHeartbeat()
-		return f
-	}
-	// HY2 taking the UDP port back: release the standalone
-	// heartbeat socket before the engine rebuild binds it.
-	// rebuildClaimed repeats this immediately before every
-	// build attempt, which is what closes the stale-want race
-	// (a watcher tick that computed want=true before the flip
-	// and binds after this stop but before the queued rebuild).
-	if f.runUDP {
-		s.stopUDPHeartbeat()
-	}
-	if !hadPrev || prev.runTCP != f.runTCP || prev.runUDP != f.runUDP || prev.runWS != f.runWS ||
-		s.engineSettingsStale() {
 		s.rebuildEngineDesired(prev, gen, in)
 	}
-	go s.refreshSubscription()
+	if changed {
+		go s.refreshSubscription()
+	}
 	s.syncUDPHeartbeat()
 	return f
 }
@@ -1237,10 +1252,16 @@ func (s *runtimeState) queueHeartbeatHeal() {
 	// without HY2 recovering, stop rebuilding the whole
 	// engine (hourly flap forever was the old shape). A
 	// form change or a successful HY2 bind resets the
-	// counter, so an operator fix re-arms the heal.
+	// counter, so an operator fix re-arms the heal; the
+	// cap also re-arms daily, so a port freed overnight
+	// (or a transient holder gone) heals without needing
+	// an operator touch or a restart.
 	if r.heartbeatHealAttempts >= heartbeatHealMaxAttempts {
-		r.mu.Unlock()
-		return
+		if r.now().Sub(r.heartbeatHealAt) < 24*time.Hour {
+			r.mu.Unlock()
+			return
+		}
+		r.heartbeatHealAttempts = 0
 	}
 	cooldown := backoffFor(r.heartbeatHealAttempts)
 	if r.heartbeatHealQueue ||
@@ -1423,11 +1444,21 @@ func (s *runtimeState) connectorWatchdog() {
 	r.connectorNextTry = now.Add(base + jitter)
 	r.connectorStableSince = time.Time{}
 	hook := r.connectorFn
+	actionHook := r.connectorActionFn
 	r.mu.Unlock()
-	if hook != nil {
+	// "restart", not "on": reason=stopped is also the wedged
+	// shape (hostname vanished, connector process still
+	// running). Thin's on restarts a wedged run, but the
+	// classic launcher's on early-returns on its running
+	// flag, so a wedged classic connector never healed.
+	// Restart stops first in both forms; for a connector
+	// that is simply down it is the same fresh start.
+	if actionHook != nil {
+		actionHook("restart")
+	} else if hook != nil {
 		hook(true)
 	} else {
-		s.writeRelayWant("on") // fresh generation each time
+		s.writeRelayWant("restart") // fresh generation each time
 	}
 }
 

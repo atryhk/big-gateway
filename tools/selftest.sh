@@ -42,6 +42,7 @@ if [ "$ARGO_ENABLED" = "false" ]; then
 		SUB_FILE="0" \
 		AS_TAG="example.com-US" \
 		HY2_OBFS="false" \
+		NOTIFY_ON="0" \
 		TG_NOTIFY="0" \
 		python3 tools/selftest.py \
 			--lib "$SO" \
@@ -64,6 +65,7 @@ APP_BASE_DIR="$TMP/quick" \
 	SUB_FILE_TTL="3" \
 	AS_TAG="example.com-US" \
 	HY2_OBFS="false" \
+	NOTIFY_ON="0" \
 	TG_NOTIFY="0" \
 	python3 tools/selftest.py \
 		--lib "$SO" \
@@ -81,6 +83,7 @@ APP_BASE_DIR="$TMP/disabled" \
 	SUB_FILE="0" \
 	AS_TAG="example.com-US" \
 	HY2_OBFS="false" \
+	NOTIFY_ON="0" \
 	TG_NOTIFY="0" \
 	python3 tools/selftest.py \
 		--lib "$SO" \
@@ -92,6 +95,7 @@ echo "selftest: named tunnel without a domain advertises no vmess"
 APP_BASE_DIR="$TMP/nodomain" \
 	SERVER_PORT="$((PORT + 2))" \
 	ARGO_AUTH="tok-SELFTEST-123" \
+	NOTIFY_ON="0" \
 	TG_NOTIFY="0" \
 	HY2_OBFS="false" \
 	python3 - "$SO" "$((PORT + 2))" "$TMP/nodomain" <<'PY'
@@ -135,6 +139,7 @@ APP_BASE_DIR="$TMP/iphost" \
 	SUB_PATH="selftest" \
 	SUB_FILE="0" \
 	AS_TAG="example.com-US" \
+	NOTIFY_ON="0" \
 	TG_NOTIFY="0" \
 	HY2_OBFS="false" \
 	python3 - "$SO" "$((PORT + 3))" "$TMP/iphost" <<'PY'

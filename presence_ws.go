@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -121,6 +122,44 @@ const (
 	relayReserveSlots = 8
 )
 
+// presenceSocketBudget is the global presence budget for a
+// connection ceiling: at most presenceMaxSockets, and always
+// leaving a reserve of connection slots for relay and ordinary
+// HTTP. A fixed 256 against a low-memory ceiling of ~48 let
+// presence sockets spend the whole connSem and shed everyone
+// else. connLimit <= 0 (no semaphore yet) keeps the old cap.
+func presenceSocketBudget(connLimit int) int {
+	if connLimit <= 0 {
+		return presenceMaxSockets
+	}
+	reserve := connLimit / 4
+	if reserve < 16 {
+		reserve = 16
+	}
+	budget := connLimit - reserve
+	if budget < 8 {
+		budget = 8
+	}
+	if budget > presenceMaxSockets {
+		budget = presenceMaxSockets
+	}
+	return budget
+}
+
+// presenceMaxLifetime bounds one presence socket's life; the
+// browser client reconnects with backoff, so rotation costs a
+// brief rejoin and stops a socket (or a flood of them) from
+// holding its connection slot forever. Jitter by session key
+// keeps a roomful of sockets from rotating in one second.
+const presenceMaxLifetime = 30 * time.Minute
+
+func presenceLifetime(key string) time.Duration {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return presenceMaxLifetime +
+		time.Duration(h.Sum32()%300)*time.Second
+}
+
 // presenceReserveKey atomically checks capacity and counts the
 // socket under its lobby session key. A browser already counted
 // (another tab) is admitted even when the room is full -- it
@@ -130,6 +169,15 @@ const (
 // relay gate (see relayReserve), so unauthenticated presence
 // cannot 503 the tunnel node.
 func (st *driftlineState) presenceReserveKey(key, ipKey string) bool {
+	return st.presenceReserveBudget(key, ipKey,
+		presenceMaxSockets, presenceMaxPerIP)
+}
+
+// presenceReserveBudget is presenceReserveKey with the caller's
+// socket budget and per-address cap (aligned to the connection
+// ceiling by servePresenceWS).
+func (st *driftlineState) presenceReserveBudget(key, ipKey string,
+	budget, perIP int) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.presenceKeys == nil {
@@ -141,16 +189,30 @@ func (st *driftlineState) presenceReserveKey(key, ipKey string) bool {
 	if key != "" && st.presenceKeys[key] >= presenceMaxPerKey {
 		return false
 	}
-	if ipKey != "" && st.presenceIPs[ipKey] >= presenceMaxPerIP {
+	if ipKey != "" && perIP > 0 && st.presenceIPs[ipKey] >= perIP {
 		return false
 	}
-	if st.joinedSockets-st.relaySockets >= presenceMaxSockets {
+	if budget > 0 && st.joinedSockets-st.relaySockets >= budget {
 		return false
 	}
 	already := key != "" && st.presenceKeys[key] > 0
+	if !already {
+		// A new distinct presence pilot -- including the
+		// "already" shape where a (possibly forged) lobby
+		// session exists but no socket does -- is bounded by
+		// the room itself. That branch used to skip every
+		// capacity check, so a table of forged sessions each
+		// opened a socket past the room cap. Tabs of a key
+		// already present stay exempt: they add no pilot.
+		if len(st.presenceKeys)+st.presenceAnon >=
+			driftlineCapacity {
+			return false
+		}
+	}
 	if !already && key != "" {
 		// Own lobby session already occupies a pilot slot; the
-		// socket adds none, so a full room must not refuse it.
+		// socket adds none, so a full room must not refuse it
+		// (the distinct-pilot cap above still applies).
 		if seen, ok := st.sessions[key]; ok &&
 			time.Since(seen) <= driftlineSessionTTL {
 			already = true
@@ -259,7 +321,16 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	if req.remote != "" {
 		ipKey = s.clientRateKey(req)
 	}
-	if !st.presenceReserveKey(skey, ipKey) {
+	connLimit := 0
+	if s.connSem != nil {
+		connLimit = cap(s.connSem)
+	}
+	perIP := presenceMaxPerIP
+	if n := s.perIPConnLimit(); n < perIP {
+		perIP = n // align with the per-address connection ceiling
+	}
+	if !st.presenceReserveBudget(skey, ipKey,
+		presenceSocketBudget(connLimit), perIP) {
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = writeResponse(bw, req, 503, jsonContent,
 			[]byte(`{"error":"room full","capacity":`+
@@ -321,6 +392,17 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	done := make(chan struct{})
 	defer close(done)
 	var writeMu sync.Mutex
+	// Lifetime rotation (see presenceMaxLifetime): close with
+	// 1001 so the client reconnects instead of holding the
+	// slot indefinitely.
+	rotate := time.AfterFunc(presenceLifetime(skey), func() {
+		writeMu.Lock()
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		_ = writeWSFrame(conn, 8, []byte{0x03, 0xe9}) // 1001
+		writeMu.Unlock()
+		_ = conn.Close()
+	})
+	defer rotate.Stop()
 	go func() {
 		t := time.NewTicker(presenceWSPing)
 		defer t.Stop()

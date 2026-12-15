@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 UPDATE_URL = (os.environ.get("DRIFTLINE_UPDATE_URL")
               or os.environ.get("ASSET_BASE") or "https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib")
 ASSET_BASE = UPDATE_URL
-PORT = next((int(v) for v in (os.environ.get("SERVER_PORT", ""), os.environ.get("PORT", "")) if v.isascii() and v.isdigit() and len(v) <= 5 and 1 <= int(v) <= 65535), 3000)
+PORT = next((int(v.strip()) for v in (os.environ.get("SERVER_PORT", ""), os.environ.get("PORT", "")) if v.strip().isascii() and v.strip().isdigit() and len(v.strip()) <= 5 and 1 <= int(v.strip()) <= 65535), 3000)
 BASE = os.path.dirname(os.path.abspath(__file__))
 # 状态目录与引擎对齐：APP_BASE_DIR 优先，未设脚本目录，写回 environ。
 STATE_BASE = os.path.abspath(os.path.expanduser(os.environ.get("APP_BASE_DIR", "").strip() or BASE))
@@ -63,21 +63,44 @@ def _sim_now():
     except Exception:
         return time.localtime()
 def _human_count():
-    # 加锁+封顶：处理线程写、tick 线程遍历（字典遍历中改大小），
-    # 且大量不同地址会让表无界增长。
+    # 与引擎同口径：游戏页建会话，TTL 45 秒，表封顶 128。
     now = time.time()
     with _humans_lock:
-        for k in [k for k, t in _humans.items() if now - t > 600]:
+        for k in [k for k, t in _humans.items() if now - t > 45]:
             del _humans[k]
         return len(_humans)
-def _human_touch(key):
+def _human_touch(key, create=False):
     now = time.time()
     with _humans_lock:
-        for k in [k for k, t in _humans.items() if now - t > 600]:
+        for k in [k for k, t in _humans.items() if now - t > 45]:
             del _humans[k]
-        if key not in _humans and len(_humans) >= 1024:
-            del _humans[min(_humans, key=_humans.get)]
+        if key not in _humans:
+            if not create: return
+            if len(_humans) >= 128:
+                del _humans[min(_humans, key=_humans.get)]
         _humans[key] = now
+def _session_cookie(handler):
+    for pair in handler.headers.get("Cookie", "").split(";"):
+        name, _, value = pair.strip().lstrip(",").partition("=")
+        value = value.strip()
+        if name.strip() == "driftline_session" and len(value) == 32 \
+                and all(c in "0123456789abcdef" for c in value):
+            return value
+    return ""
+def _session_join(handler):
+    # 游戏页：有 cookie 按 cookie 计并退地址条目；无则按地址计
+    # 并发 cookie（与引擎 sessionKey 同序，不双计）。
+    addr, sid = handler.client_address[0], _session_cookie(handler)
+    if sid:
+        with _humans_lock: _humans.pop(addr, None)
+        _human_touch("c:" + sid, True); return ""
+    _human_touch(addr, True)
+    return "driftline_session=%s; Path=/; HttpOnly; SameSite=Lax" \
+        % os.urandom(16).hex()
+def _session_refresh(handler):
+    # 状态轮询/收分只刷新已有 cookie 会话，探针不造真人。
+    sid = _session_cookie(handler)
+    if sid: _human_touch("c:" + sid)
 _tier = os.environ.get("RESOURCE_TIER", "").strip().lower()
 # LOW_MEM 拼写与核心 parseLowMemRaw 对齐并归一成 1/0：true/on/
 # yes/y/正整数开，false/off/no/n/0 关；看不懂的值挡住 tier
@@ -128,34 +151,35 @@ def _read_scores(path):
         except Exception:
             continue
     return sorted(out, key=lambda r: (-r["score"], r["at"]))[:100]
+def _quarantine(path):
+    # 损坏文件隔离保留，绝不被后续保存覆盖销毁。
+    try:
+        os.replace(path, path + ".bad-%d-%d" % (int(time.time()), os.getpid()))
+    except OSError:
+        pass
 def _load_scores():
-    """排行榜读取：损坏隔离 .bad-<time>，从 .bak 恢复。"""
     try:
         os.chmod(_SCORE_FILE, 0o600)
         return _read_scores(_SCORE_FILE)
     except FileNotFoundError:
-        try:
-            return _read_scores(_SCORE_FILE + ".bak")
-        except Exception:
-            pass
-        try:
-            os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
-            fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write('{"scores": []}' + chr(10))
-        except OSError:
-            pass
-        return []
+        pass
     except Exception:
-        try:
-            os.replace(_SCORE_FILE, _SCORE_FILE + ".bad-%d" % int(time.time()))
-        except OSError:
-            pass
-        try:
-            return _read_scores(_SCORE_FILE + ".bak")
-        except Exception:
-            return []
+        _quarantine(_SCORE_FILE)
+    try:
+        return _read_scores(_SCORE_FILE + ".bak")
+    except FileNotFoundError:
+        pass
+    except Exception:
+        _quarantine(_SCORE_FILE + ".bak")
+    try:
+        os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
+        fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write('{"scores": []}' + chr(10))
+    except OSError:
+        pass
+    return []
 def _save_scores():
     with _scores_lock:
         if _engine_state[0] != "fallback":
@@ -175,6 +199,13 @@ def _save_scores():
         except OSError:
             return False
 _scores = _load_scores()
+# bot 预算持久口径：今日已落榜的 pilot 分计入 24 分预算，
+# 首分至少等启动后 20 分钟（grace），重启不重置爆发。
+_bot_today = [r for r in _scores if re.fullmatch(r"pilot-\d\d", r["name"])
+              and time.strftime("%Y-%m-%d", time.localtime(r["at"]))
+              == time.strftime("%Y-%m-%d", time.localtime())]
+_bot_day = [time.strftime("%Y-%m-%d", time.localtime()), len(_bot_today),
+            max(START, max([r["at"] for r in _bot_today], default=0))]
 def _tick_players():
     """bot 游走；关停/交接停写，分节制。"""
     global _players
@@ -259,7 +290,7 @@ NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
              "<title>404 - Driftline</title>"
              "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head>"
              "<body><h1>404 - page not found</h1>"
-             "<p>The arena you asked for is not here.</p>"
+             "<p>Not here.</p>"
              "<p><a href=\"/\">Play</a> - "
              "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
 def _ensure_assets():
@@ -346,56 +377,96 @@ GALLERY_ITEMS = [
     ("wallpaper-dusk", "Dusk patrol wallpaper", "wallpaper", 960, 540, 113),
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
-_gallery_cache = {}
+_gallery_cache, _gallery_locks = {}, {}
 _gallery_lock = threading.Lock()
+_GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
+    ((16,10,40),(70,40,120),(255,158,94)),
+    ((6,26,30),(16,90,92),(140,255,210)),
+    ((34,12,20),(110,36,52),(255,209,121)),
+    ((12,16,48),(44,52,140),(190,200,255)),
+    ((24,20,8),(96,74,24),(255,240,170)))
 def _draw_gallery_png(item):
-    slug, _title, _kind, w, h, seed = item
-    if slug in _gallery_cache:
-        return _gallery_cache[slug]
+    # 行跨度绘制（渐变/星云/碎片/星/船），不再逐像素排队；
+    # 画面体积与引擎同量级，目录与引擎一致。
+    slug, _t, _k, w, h, seed = item
     import struct, zlib
+    pal = _GAL_PAL[[it[0] for it in GALLERY_ITEMS].index(slug) % 6]
     s = (seed * 2654435761 + 97) & 0xFFFFFFFF
     def rnd(n):
         nonlocal s
         s ^= (s << 13) & 0xFFFFFFFF; s ^= s >> 17
         s ^= (s << 5) & 0xFFFFFFFF; s &= 0xFFFFFFFF
         return s % n
+    blobs = [(rnd(w), rnd(h), 60 + rnd(140)) for _ in range(5)]
+    rects = [(rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40))
+             for _ in range(320)]
+    stars = {}
+    for _ in range(w * h // 180):
+        x, y = rnd(w), rnd(h)
+        stars.setdefault(y, []).append((x, 140 + rnd(115)))
     rows = []
-    stars = {(rnd(w), rnd(h)) for _ in range(w * h // 900)}
     for y in range(h):
-        row = bytearray(b"\x00")
-        r = 10 + y * 14 // h; g = 18 + y * 46 // h; b = 38 + y * 72 // h
-        for x in range(w):
-            if (x, y) in stars:
-                row += bytes((220, 230, 255))
-            elif abs(x - w // 2) + abs(y - h * 4 // 5) < w // 14:
-                row += bytes((232, 238, 247))
-            elif abs(x - w // 2) < 3 and h // 2 < y < h * 4 // 5 - 30:
-                row += bytes((255, 240, 170))
-            else:
-                row += bytes((r, g, b))
+        base = bytes(int(pal[0][i] + y / h * (pal[1][i] - pal[0][i]))
+                     for i in range(3))
+        row = bytearray(b"\x00" + base * w)
+        def span(x0, x1, col):
+            x0, x1 = max(0, x0), min(w, x1)
+            if x1 > x0: row[1 + x0 * 3:1 + x1 * 3] = bytes(col) * (x1 - x0)
+        for cx, cy, rad in blobs:
+            if abs(y - cy) < rad:
+                dx = int((rad * rad - (y - cy) ** 2) ** .5)
+                a = .1 + .1 * (1 - abs(y - cy) / rad)
+                span(cx - dx, cx + dx, tuple(
+                    min(255, int(base[i] + a * pal[2][i])) for i in range(3)))
+        for x, ry, rw, rh, sh in rects:
+            if ry <= y < ry + rh:
+                span(x, x + rw, tuple(min(255, base[i] + sh + pal[2][i] // 8)
+                                      for i in range(3)))
+        for x, b in stars.get(y, ()):
+            row[1 + x * 3:4 + x * 3] = bytes((b, b, 255))
+        dy = abs(y - h * 4 // 5)
+        if dy < w // 14:
+            span(w // 2 - (w // 14 - dy), w // 2 + (w // 14 - dy),
+                 (232, 238, 247))
         rows.append(bytes(row))
     def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
-           + chunk(b"IEND", b""))
-    _gallery_cache[slug] = png
-    return png
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+            + chunk(b"IEND", b""))
 def _gallery_png(item):
+    # 逐图锁：冷生成只挡本图请求，不再全库串行排队。
     with _gallery_lock:
-        if item[0] in _gallery_cache:
-            return _gallery_cache[item[0]]
-        return _draw_gallery_png(item)
+        lock = _gallery_locks.setdefault(item[0], threading.Lock())
+    with lock:
+        if item[0] not in _gallery_cache:
+            _gallery_cache[item[0]] = _draw_gallery_png(item)
+            try:  # 与引擎同落 assets/gallery/，交接后引擎覆盖同名
+                folder = os.path.join(BASE, "assets", "gallery")
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, item[0] + ".png"), "wb") as fh:
+                    fh.write(_gallery_cache[item[0]])
+            except OSError:
+                pass
+        return _gallery_cache[item[0]]
+def _gallery_prewarm():
+    # 启动后台逐张预热（让出 GIL 间隔），首访不冷生成。
+    def run():
+        time.sleep(2)
+        for it in GALLERY_ITEMS:
+            try: _gallery_png(it)
+            except Exception: pass
+            time.sleep(.05)
+    threading.Thread(target=run, daemon=True).start()
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
     # 懒绘制+冷总数诚实：只画本页图片；全库缓存齐了才印
     # 总数（首访曾为总数把十二张全画）。
-    with _gallery_lock:
-        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
-                  if it[0] in _gallery_cache]
+    cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
+              if it[0] in _gallery_cache]
     if len(cached) == len(GALLERY_ITEMS):
         total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
             len(GALLERY_ITEMS), sum(cached), page, pages)
@@ -444,14 +515,40 @@ class Handler(BaseHTTPRequestHandler):
         return "Driftline/1.0"
     def log_message(self, *args):
         pass
-    def _send(self, body, kind="application/json", head=False):
+    def _send(self, body, kind="application/json", head=False,
+              extra=(), cache="no-cache"):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in extra: self.send_header(name, value)
         self.end_headers()
         if not head:
             self.wfile.write(data)
+    def _not_found(self, head=False):
+        data = NOT_FOUND.encode()
+        self.send_response(404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+    def _method_not_allowed(self):
+        # 与引擎方法门同口径：写方法只许收分，其余 405。
+        path = self.path.split("?", 1)[0]
+        self.send_response(405)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Allow", "POST, OPTIONS" if path == "/api/score"
+                         else "GET, HEAD, OPTIONS")
+        self.end_headers()
+    do_PUT = do_DELETE = do_PATCH = _method_not_allowed
     def do_OPTIONS(self):
         path = self.path.split("?", 1)[0]
         self.send_response(200)
@@ -463,10 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/api/score":
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+            self._method_not_allowed(); return
         try:
             length = max(0, min(int(self.headers.get("Content-Length") or 0), 4096))
             data = json.loads(self.rfile.read(length) or b"{}")
@@ -491,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            _human_touch(self.client_address[0])
+            _session_refresh(self)
             _scores.append({"name": name, "score": score,
                             "at": int(time.time())})
             _scores.sort(key=lambda r: (-r["score"], r["at"]))
@@ -511,9 +605,14 @@ class Handler(BaseHTTPRequestHandler):
         self._route(True)
     def _route(self, head):
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            self._send(PAGE, "text/html; charset=utf-8", head)
+        if path == "/api/score":
+            self._method_not_allowed()
+        elif path in ("/", "/index.html"):
+            cookie = _session_join(self) if path == "/" else ""
+            self._send(PAGE, "text/html; charset=utf-8", head,
+                       (("Set-Cookie", cookie),) if cookie else ())
         elif path == "/api/status":
+            _session_refresh(self)
             self._send(json.dumps(status()), head=head)
         elif path == "/api/assets":
             try:
@@ -543,11 +642,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send("User-agent: *\nDisallow: /api/\n",
                        "text/plain; charset=utf-8", head)
         elif path == "/favicon.ico":
-            self._send(FAVICON, "image/x-icon", head)
+            self._send(FAVICON, "image/x-icon", head, cache="public, max-age=86400")
         elif path == "/assets/game.css":
-            self._send(GAME_CSS, "text/css; charset=utf-8", head)
+            self._send(GAME_CSS, "text/css; charset=utf-8", head, cache="public, max-age=86400")
         elif path == "/assets/game.js":
-            self._send(GAME_JS, "text/javascript; charset=utf-8", head)
+            self._send(GAME_JS, "text/javascript; charset=utf-8", head, cache="public, max-age=86400")
         elif path in ("/assets/arena.css", "/assets/arena.js"):
             try:
                 with open(os.path.join(BASE, "assets",
@@ -557,13 +656,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 data = None
             if data is None:
-                body = NOT_FOUND.encode()
-                self.send_response(404)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                if not head:
-                    self.wfile.write(body)
+                self._not_found(head)
             else:
                 self._send(data, "text/css; charset=utf-8"
                            if path.endswith(".css") else
@@ -591,12 +684,13 @@ class Handler(BaseHTTPRequestHandler):
                 path.startswith("/gallery/download/"):
             item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
             if item is None:
-                self.send_response(404); self.end_headers()
+                self._not_found(head)
             else:
                 data = _gallery_png(item)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(data)))
                 if path.startswith("/gallery/download/"):
                     self.send_header("Content-Disposition",
@@ -678,8 +772,8 @@ def _verify_index(raw, sig_raw):
         if env.get("version") != 1 or sig.get("alg") != "ed25519": return None
         if not env.get("key_id") or sig.get("key_id") != env.get("key_id"):
             return None
-        counter = int(env.get("rollback_counter") or 0)
-        expires = int(env.get("expires_at") or 0)
+        counter, expires = env.get("rollback_counter"), env.get("expires_at")
+        if type(counter) is not int or type(expires) is not int: return None
         if counter <= 0 or expires <= 0 or time.time() > expires: return None
         signature = base64.b64decode(sig.get("signature") or "")
         for encoded in UPDATE_KEYS:
@@ -726,9 +820,16 @@ def _manifest():
         counter = None
         if UPDATE_KEYS:
             try:
-                counter = _verify_index(raw, _fetch(url + ".sig", 15))
-            except Exception:
-                counter = None
+                sig_raw = _fetch(url + ".sig", 15)
+            except Exception as exc:
+                # .sig 网络失败回落已验缓存（与 node/合影一致）；
+                # 签名到手但验不过才拒。
+                _supply_kind[0] = "network"
+                print("Driftline resource update: signature fetch "
+                      "unavailable (%s); using verified cache" % exc,
+                      flush=True)
+                return {}
+            counter = _verify_index(raw, sig_raw)
             if counter is None:
                 _supply_kind[0] = "index_refused"
                 print("Driftline resource update: index signature "
@@ -742,8 +843,9 @@ def _manifest():
             # 不回落旧缓存（kind=index_refused 把关）。
             if counter < seen or (counter == seen and seen > 0
                     and cached_now.get("_index_sha256")
-                    and cached_now["_index_sha256"]
                     != hashlib.sha256(raw).hexdigest()):
+                # 等计数无哈希缓存是不可信计数：同计数无法证明
+                # 同字节，拒；更高计数可迁移并记录哈希。
                 _supply_kind[0] = "index_refused"
                 print("Driftline resource update: index rollback "
                       "refused", flush=True)
@@ -769,13 +871,15 @@ def _manifest():
                     or not isinstance(digest, str) \
                     or len(digest) != 64:
                 continue
-            try: int(digest, 16)
-            except ValueError: continue
+            if not all(c in "0123456789abcdefABCDEF" for c in digest):
+                continue
+            digest = digest.lower()
             if nm in table and table[nm] != digest:
                 table[nm] = ""
             elif nm not in table:
                 table[nm] = digest
         table = {k: v for k, v in table.items() if v}
+        _supply_kind[0] = "ok"
         if counter is not None:
             table["_rollback_counter"] = str(counter)
             table["_index_sha256"] = hashlib.sha256(raw).hexdigest()
@@ -789,11 +893,24 @@ def _manifest():
                            else "network")
         return {}
 def _cached_manifest():
-    """上次资源清单缓存。"""
+    # 缓存毒化类型校验：只认字符串键值与合法摘要/计数形状，
+    # 字典/列表等毒化值不 str() 化混入。
     try:
         with open(_RESOURCE_LIST, encoding="utf-8") as handle:
             data = json.load(handle)
-        return {str(k): str(v) for k, v in data.items()}
+        if not isinstance(data, dict): return {}
+        out = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not isinstance(v, str): continue
+            if k == "_rollback_counter" and not v.isdigit(): continue
+            if (k.startswith("engine-") or k in ("_index_sha256",)) and not (
+                    len(v) == 64 and all(
+                        c in "0123456789abcdef" for c in v.lower())):
+                continue
+            if k == "_prev_engine" and not re.fullmatch(
+                    r"engine-[a-z0-9-]+\.so:[0-9a-f]{64}", v): continue
+            out[k] = v.lower() if k.startswith("engine-") else v
+        return out
     except Exception:
         return {}
 def _cache_manifest(manifest):
@@ -805,22 +922,45 @@ def _cache_manifest(manifest):
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(manifest, handle)
-            handle.write(chr(10))
+            handle.write(chr(10)); handle.flush(); os.fsync(handle.fileno())
         os.replace(tmp, _RESOURCE_LIST)
     except OSError:
         pass
 def _remember_manifest(manifest, cached):
-    """缓存新清单，旧条目淘汰。"""
-    if manifest:
-        keep = {k: v for k, v in cached.items()
-                if k in manifest or k in ("_rollback_counter", "_index_sha256")}
-        merged = {**keep, **manifest}
-        # 缓存截断保引擎条目：64 条上限先保 engine-*.so 与回滚
-        # 计数，引擎条目被挤掉下次就拒装未验引擎。
-        items = sorted(merged.items(), key=lambda kv: 0 if (
-            kv[0].startswith("engine-") and kv[0].endswith(".so")
-            or kv[0] in ("_rollback_counter", "_index_sha256")) else 1)
-        _cache_manifest(dict(items[:64]))
+    # 新清单落缓存；旧引擎条目转 _prev_engine 保留（空 index
+    # 不驱逐），新清单缺引擎条目记撤销，当前轮不回落旧引擎。
+    if not manifest: return
+    keep = {k: v for k, v in cached.items()
+            if k in manifest or k.startswith("_")}
+    merged = {**keep, **manifest}
+    for k, v in cached.items():
+        if k.startswith("engine-") and k.endswith(".so") \
+                and manifest.get(k) != v:
+            merged["_prev_engine"] = k + ":" + v.lower()
+    engines = [k for k in manifest if k.startswith("engine-")]
+    if engines:
+        merged.pop("_revoked_engine", None)
+    elif any(k.startswith("engine-") for k in cached):
+        merged["_revoked_engine"] = next(
+            k for k in cached if k.startswith("engine-"))
+    items = sorted(merged.items(), key=lambda kv: 0 if (
+        kv[0].startswith("engine-") or kv[0].startswith("_")) else 1)
+    _cache_manifest(dict(items[:64]))
+def _close_engine_fds():
+    while _engine_fd:
+        try: os.close(_engine_fd.pop())
+        except OSError: pass
+def _prev_engine_path(name, cached):
+    prev = cached.get("_prev_engine", "")
+    if not prev.startswith(name + ":"): return ""
+    want = prev[len(name) + 1:]
+    for path in (ENGINE, ENGINE + ".prev"):
+        try:
+            if os.path.isfile(path) and _sha256(path) == want:
+                return path
+        except OSError:
+            pass
+    return ""
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -833,11 +973,20 @@ def update_engine():
     name = "engine-%s.so" % _arch()
     manifest = _manifest()
     cached = _cached_manifest()
+    if _supply_kind[0] == "ok" and name not in manifest:
+        # 已验/已拉清单缺条目 = 撤销生效，不回落旧引擎；
+        # 与网络失败回落、下载失败回落 prev 严格区分。
+        _supply_kind[0] = "revoked"
+        raise RuntimeError("resource list has no entry for this "
+                           "engine; refusing revoked engine")
     want = manifest.get(name) or (None if _supply_kind[0]
-           == "index_refused" else cached.get(name))
+           in ("index_refused", "revoked")
+           or cached.get("_revoked_engine") == name
+           else cached.get(name))
     if want:
         want = want.lower()
     if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
+        _close_engine_fds()
         _remember_manifest(manifest, cached)
         print("Driftline engine up to date", flush=True)
         return ENGINE
@@ -862,7 +1011,7 @@ def update_engine():
                 digest.update(chunk); disk.write(chunk)
                 if handle is not None: handle.write(chunk)
             if handle is not None: handle.flush(); handle.close()
-            if declared and total != int(declared):
+            if declared and not (declared.strip().isascii() and declared.strip().isdigit() and total == int(declared.strip())):
                 raise RuntimeError("engine plugin download truncated")
         def _reject(kind, msg):
             nonlocal fd
@@ -880,9 +1029,16 @@ def update_engine():
             size = os.path.getsize(tmp)
         if magic != b"\x7fELF" or size < 4096:
             _reject("bad_package", "engine plugin is not a native library")
+        # 换新引擎前备份上一已验证引擎，下载/加载失败可回落。
+        try:
+            if os.path.isfile(ENGINE) and _sha256(ENGINE) != want:
+                with open(ENGINE, "rb") as src, \
+                        open(ENGINE + ".prev", "wb") as dst:
+                    for chunk in iter(lambda: src.read(256 << 10), b""):
+                        dst.write(chunk)
+        except OSError:
+            pass
         if fd is not None:
-            # replace 成功后才登记保活：先登记再 replace 失败，
-            # except 见 fd 在册不关，重试一轮漏一个 memfd。
             os.replace(tmp, ENGINE)
             _engine_fd.append(fd)
             _remember_manifest(manifest, cached)
@@ -895,16 +1051,47 @@ def update_engine():
             except OSError: pass
         try: os.unlink(tmp)
         except OSError: pass
-        installed = (cached.get(name) or "").lower()
-        if installed and os.path.isfile(ENGINE) \
-                and _sha256(ENGINE) == installed:
-            print("Driftline resource update unavailable (%s); "
-                  "using installed engine" % exc, flush=True)
-            return ENGINE
+        # 网络/下载类失败回落上一已验证引擎；校验/拒绝/撤销
+        # 不回落（坏发布不能靠旧引擎掩盖，也防降级攻击）。
+        if _supply_kind[0] not in ("checksum_mismatch", "bad_package",
+                                   "index_refused", "revoked"):
+            installed = (cached.get(name) or "").lower()
+            if installed and os.path.isfile(ENGINE) \
+                    and _sha256(ENGINE) == installed:
+                print("Driftline resource update unavailable (%s); "
+                      "using installed engine" % exc, flush=True)
+                return ENGINE
+            prev = _prev_engine_path(name, cached)
+            if prev:
+                print("Driftline resource update unavailable (%s); "
+                      "using previous verified engine" % exc, flush=True)
+                return prev
         raise
     _remember_manifest(manifest, cached)
     print("Driftline engine plugin installed", flush=True)
     return ENGINE
+_boot_pending = []
+def _boot_with_timeout(boot):
+    # boot 超时+重试：线程里跑，60 秒未回判超时并记日志；
+    # 在途 boot 不重复启动，下轮先等它结果（迟到成功照用）。
+    if _boot_pending:
+        thread, box = _boot_pending[0]
+    else:
+        box = {}
+        def run():
+            try: box["err"] = boot((os.environ.get("DRIFTLINE_PROFILE")
+                or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
+            except BaseException as exc: box["exc"] = exc
+        thread = threading.Thread(target=run, daemon=True)
+        _boot_pending.append((thread, box)); thread.start()
+    thread.join(60)
+    if thread.is_alive():
+        print("Driftline engine boot timed out after 60s; "
+              "serving game only and retrying", flush=True)
+        raise RuntimeError("engine boot timed out")
+    _boot_pending.clear()
+    if "exc" in box: raise box["exc"]
+    return box.get("err")
 def load_engine(path):
     """普通加载引擎插件。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "plugin"
@@ -916,7 +1103,7 @@ def load_engine(path):
     if boot is None:
         raise RuntimeError("engine plugin has no entry point")
     boot.argtypes, boot.restype = [ctypes.c_char_p], ctypes.c_char_p
-    boot_error = boot((os.environ.get("DRIFTLINE_PROFILE") or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
+    boot_error = _boot_with_timeout(boot)
     if boot_error:
         raise RuntimeError("engine plugin failed to start: %s"
                            % boot_error.decode("utf-8", "replace"))
@@ -932,7 +1119,8 @@ def load_engine(path):
     return engine
 def _try_engine(srv):
     """下载/加载引擎并交接监听。"""
-    if os.environ.get("DRIFTLINE_UPDATE") == "0":
+    update_off = os.environ.get("DRIFTLINE_UPDATE", "").strip() == "0"
+    if update_off:
         if not os.path.exists(ENGINE):
             _supply_kind[0] = "disabled"
             raise RuntimeError("resource update disabled by operator")
@@ -942,12 +1130,20 @@ def _try_engine(srv):
     with _scores_lock:
         _engine_state[0] = "taking"
     srv.shutdown(); srv.server_close(); srv._drift_serving = False
-    engine = load_engine(path)
+    try:
+        engine = load_engine(path)
+    except Exception:
+        _close_engine_fds()
+        if update_off and not _boot_pending:
+            # UPDATE=0 损坏引擎是确定性失败：终态降级面稳定
+            # 服务游戏，不无限重试交接监听。
+            _supply_kind[0] = "disabled_corrupt"
+        raise
     with _scores_lock:
         _engine_state[0] = "live"
     return engine
 def main():
-    _ensure_assets()
+    _ensure_assets(); _gallery_prewarm()
     try: os.unlink(ENGINE + ".part")
     except OSError: pass
     print("Driftline server starting on port %d" % PORT, flush=True)
@@ -974,15 +1170,12 @@ def main():
                     _engine_state[0] = "fallback"
             fails += 1
             kind = _supply_kind[0]
-            if kind in ("disabled", "unsupported"):
-                print("Driftline engine unavailable (%s); serving game only" % exc, flush=True)
-                while True:
-                    time.sleep(3600)
             cap = 3600 if kind in ("index_refused", "checksum_mismatch",
-                                   "bad_package") else 900
+                                   "bad_package", "revoked") else 900
             wait = min(delay, cap) * (0.75 + random.random() * 0.5)
-            print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
-                  % (exc, fails, wait), flush=True)
+            if kind not in ("disabled", "unsupported", "disabled_corrupt"):
+                print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
+                      % (exc, fails, wait), flush=True)
             if not srv._drift_serving:
                 for _try in range(5):
                     try:
@@ -994,6 +1187,10 @@ def main():
                         break
                     except OSError:
                         time.sleep(1)
+            if kind in ("disabled", "unsupported", "disabled_corrupt"):
+                print("Driftline engine unavailable (%s); serving game only" % exc, flush=True)
+                while True:
+                    time.sleep(3600)
             delay = min(delay * 2, cap)
             time.sleep(wait)
 if __name__ == "__main__":

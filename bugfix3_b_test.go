@@ -385,7 +385,12 @@ func TestBugfix3BUDPGameGateAndGlobalCap(t *testing.T) {
 	lim := &udpGameRateLimiter{counts: make(map[string]int)}
 	now := time.Now()
 	for i := 0; i < udpGameRateGlobal; i++ {
-		a := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 20000 + i}
+		// Distinct source IPs: the per-source cap is per IP
+		// (port rotation no longer multiplies the budget,
+		// bug-hunt6 team4/11), so one IP would hit its own
+		// 60/window cap long before the global cap.
+		a := &net.UDPAddr{IP: net.IPv4(198, 51, byte(i/250), byte(i%250+1)),
+			Port: 20000 + i}
 		if !lim.allow(a, now) {
 			t.Fatalf("allow %d refused under global cap", i)
 		}

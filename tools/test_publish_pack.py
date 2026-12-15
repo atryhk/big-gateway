@@ -103,6 +103,34 @@ class PublishPackTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 pp.sign_manifest({"assets": []})
 
+    @unittest.skipUnless(hasattr(pp, "go_pubkey_sets"), "legacy")
+    def test_go_pubkey_reconcile(self):
+        # Go 表非空不含签名钥 = G1 只填了一半，拒发；为空是
+        # 声明空钥期，放行（启动器白名单仍查）。
+        import base64
+        seed = bytes(range(32))
+        os.environ["MANIFEST_SIGNING_KEY"] = base64.b64encode(
+            seed).decode()
+        pub, _sig = pp.ed25519_sign(seed, b"")
+        pub_b64 = base64.b64encode(pub).decode()
+        with mock.patch.object(
+                pp, "launcher_update_keys",
+                return_value=[{pub_b64}, {pub_b64}]):
+            with mock.patch.object(
+                    pp, "go_pubkey_sets",
+                    return_value=[{"A" * 43 + "="}, set()]):
+                with self.assertRaises(SystemExit):
+                    pp.sign_manifest({"assets": []})
+            with mock.patch.object(pp, "go_pubkey_sets",
+                                   return_value=[set(), set()]):
+                raw, sig = pp.sign_manifest({"assets": []})
+                self.assertIsNotNone(sig)
+            with mock.patch.object(
+                    pp, "go_pubkey_sets",
+                    return_value=[{pub_b64}, set()]):
+                raw, sig = pp.sign_manifest({"assets": []})
+                self.assertIsNotNone(sig)
+
     @unittest.skipUnless(hasattr(pp, "next_counter"), "legacy heying")
     def test_counter_monotonic_unique(self):
         os.environ["GITHUB_RUN_ID"] = "20000000000"

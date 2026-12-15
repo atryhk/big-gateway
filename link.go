@@ -128,15 +128,20 @@ func (s *runtimeState) relayHost() string {
 // 核心之间传一个实时状态，所以 libc 优先在这里是正确的，relayHost
 // 已是先例（PUBLIC_HOST 也是启动器迟写的运行时值）。
 //
-// 空值按 envFromLibc 的语义当作不存在，回退到快照：启动器只写非空的
-// 原因词（warming/stopped/start/cpu/…），从不 unset 或写空，所以
-// “libc 为空”在这里只意味着“启动器还没写过”，快照仍是最新值。
-// 注意这也意味着：若将来启动器改成用 unset 清除 LINK_FAIL，那次清除
-// 仍会被快照遮住——那需要 envFromLibcPresent 的“缺席即清除”语义，
-// 现在没有这条写路径，不提前改。
+// 清除语义（fix5）：classic 启动器在固定域名注册成功后
+// 清除 LINK_FAIL（pop/delete 缺席，或写空 present-empty，
+// 两口径都认），thin 管理器用 envUnset 清除。只要启动快照
+// 里这份值来自 environ，libc 无可用值就必须读作已清除，
+// 绝不回退快照——快照里的 warming 曾因此永压固定域名
+// 节点，restart 环也救不回来。快照并非来自 environ 的值
+// （手工注入/密封配置）不是被清掉的那份拷贝，保留回退。
 func (s *runtimeState) linkFailure() string {
-	if v, ok := envFromLibc("LINK_FAIL"); ok {
+	v, usable, _ := envFromLibcPresent("LINK_FAIL")
+	if usable {
 		return strings.ToLower(strings.TrimSpace(v))
+	}
+	if s.environSnapshotHas("LINK_FAIL") {
+		return "" // 缺席/写空即清除，不回退快照
 	}
 	return strings.ToLower(strings.TrimSpace(s.getEnv("LINK_FAIL", "")))
 }

@@ -118,6 +118,20 @@ type netManager struct {
 	startMu sync.Mutex
 	// retrying: one slow-exit retry loop at a time.
 	retrying bool
+	// retryPendingSeq: a start failure that landed while a
+	// retry loop was already alive. The latch used to drop
+	// it: the old loop exits on its sequence check and the
+	// newer failure never retries. The loop relays to this
+	// sequence on exit instead (待重试槽接力).
+	retryPendingSeq uint64
+	retryPending    bool
+	// stopOwed: a superseded start brought the connector up
+	// (or owed the previous connector a stop) but a newer
+	// run was already starting/running, so stopping then
+	// would have killed the new connector. The stop is owed
+	// to the next start/off/shutdown, which discharges it
+	// exactly once before any fresh cf_start.
+	stopOwed bool
 	// load fetches and maps the module; swapped in tests.
 	load func() (netPlugin, string)
 }
@@ -336,8 +350,45 @@ func (s *runtimeState) checkVerifiedManifest(body []byte, counter int64, asset, 
 			return false
 		}
 	}
+	// Cross-segment floor: the launcher cache records the
+	// counter/index hash it verified for the engine segment
+	// of the same manifest. A net-segment manifest older
+	// than that floor (or equal counter, different bytes)
+	// is a rollback even if this segment never saw it.
+	if floor, floorSHA := s.launcherCounterFloor(); floor > 0 {
+		if counter < floor ||
+			counter == floor && floorSHA != "" &&
+				rec.BodySHA != floorSHA {
+			return false
+		}
+	}
 	s.storeNetManifestRecord(rec)
 	return true
+}
+
+// launcherCounterFloor reads the launcher's verified-index
+// record (driftline-assets.json beside the net record):
+// _rollback_counter/_index_sha256 are written only after
+// the launcher verifies, so they are a trustworthy floor.
+// Absent/unparseable (hash-only era, classic form) is 0.
+func (s *runtimeState) launcherCounterFloor() (int64, string) {
+	path := filepath.Join(filepath.Dir(s.relayWantPath()),
+		"driftline-assets.json")
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > manifestFetchCap {
+		return 0, ""
+	}
+	var cache struct {
+		Counter  int64  `json:"_rollback_counter"`
+		IndexSHA string `json:"_index_sha256"`
+	}
+	if json.Unmarshal(raw, &cache) != nil || cache.Counter <= 0 {
+		return 0, ""
+	}
+	if !validSHA256Hex(cache.IndexSHA) {
+		return cache.Counter, ""
+	}
+	return cache.Counter, cache.IndexSHA
 }
 
 // cachedManifestDigest returns the previously verified digest
@@ -450,17 +501,35 @@ func (s *runtimeState) openNetModuleStream(base, name, want string) (io.ReadClos
 	return resp.Body, want, ""
 }
 
-// stopPluginLocked calls cf_stop whenever a previous start
-// has not been stopped, even if the connector already died on
-// its own (running=false): cf_stop is what restores stdio and
-// closes the capture pipe. Caller holds applyMu.
-func (m *netManager) stopPluginLocked() {
-	if m.plugin != nil && (m.needsStop || m.running) {
-		m.plugin.stop()
-	}
+// detachPluginLocked latches the stopped state and detaches
+// the cf_stop obligation; caller holds applyMu and must call
+// stopDetached after unlocking. cf_stop can block ~5s waiting
+// out a slow connector exit: holding applyMu across it froze
+// every state transition (off/on/watchdog) behind the stop.
+// The latch + host/link clearing stay under the lock, so the
+// published state is already "off" while the stop runs.
+func (m *netManager) detachPluginLocked() (netPlugin, bool) {
+	plugin := m.plugin
+	need := plugin != nil && (m.needsStop || m.running || m.stopOwed)
 	m.needsStop = false
 	m.running = false
+	m.stopOwed = false
 	m.wakeWatchLocked()
+	return plugin, need
+}
+
+// stopDetached discharges a detached cf_stop obligation under
+// startMu, serialising it against runStart's load/start phase
+// so a fresh cf_start can never race the stop it replaces.
+// Callers must not hold applyMu (lock order startMu->applyMu,
+// as runStart already takes them).
+func (m *netManager) stopDetached(plugin netPlugin, need bool) {
+	if !need || plugin == nil {
+		return
+	}
+	m.startMu.Lock()
+	plugin.stop()
+	m.startMu.Unlock()
 }
 
 func (m *netManager) wakeWatchLocked() {
@@ -594,10 +663,11 @@ func (m *netManager) beginApply(action string) func() {
 		// restore the console. A start still in its
 		// unlocked phase is stopped by its own sequence
 		// re-check when it lands.
-		m.stopPluginLocked()
+		plugin, needStop := m.detachPluginLocked()
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
+		m.stopDetached(plugin, needStop)
 		m.s.refreshSubscription()
 		return nil
 	}
@@ -606,10 +676,11 @@ func (m *netManager) beginApply(action string) func() {
 		return nil
 	}
 	if m.s.tunnelIntent().offline {
-		m.stopPluginLocked()
+		plugin, needStop := m.detachPluginLocked()
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
+		m.stopDetached(plugin, needStop)
 		return nil
 	}
 	if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
@@ -617,10 +688,11 @@ func (m *netManager) beginApply(action string) func() {
 		// reason was just cleared in the console. A
 		// staggered initial "on" or a stale relay.want
 		// must not resurrect it as a quick tunnel.
-		m.stopPluginLocked()
+		plugin, needStop := m.detachPluginLocked()
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
+		m.stopDetached(plugin, needStop)
 		m.s.refreshSubscription()
 		return nil
 	}
@@ -633,11 +705,12 @@ func (m *netManager) beginApply(action string) func() {
 		// and passes. A running connector is stopped, not left
 		// up under an explicit off.
 		wasRunning := m.running
-		m.stopPluginLocked()
+		plugin, needStop := m.detachPluginLocked()
 		m.clearPublishedHostLocked()
 		m.runID++
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
+		m.stopDetached(plugin, needStop)
 		if wasRunning {
 			m.s.refreshSubscription()
 		}
@@ -652,8 +725,9 @@ func (m *netManager) beginApply(action string) func() {
 	// under startMu (cf_stop can be slow; begin must stay
 	// prompt for the watcher), state is latched here.
 	plugin := m.plugin
-	needStop := plugin != nil && (m.needsStop || m.running)
+	needStop := plugin != nil && (m.needsStop || m.running || m.stopOwed)
 	m.needsStop = false
+	m.stopOwed = false
 	m.running = false
 	m.wakeWatchLocked()
 	m.clearPublishedHostLocked()
@@ -672,6 +746,25 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	// out of order): do not download or start at all.
 	m.applyMu.Lock()
 	current := seq == m.intentSeq && !m.stopped
+	// A newer run already starting/running owns the plugin:
+	// this superseded work's captured stop obligation must
+	// not kill the new connector (乱序 work 误杀). It becomes
+	// stopOwed, discharged by the next start/off/shutdown.
+	newerRun := m.running || (m.starting && m.startSeq > seq)
+	if !current && needStop && newerRun {
+		m.stopOwed = true
+		needStop = false
+	}
+	if current && m.stopOwed {
+		// Discharge an owed stop before this fresh start,
+		// even though begin captured needStop=false (the
+		// obligation arose after it latched state).
+		m.stopOwed = false
+		needStop = true
+		if plugin == nil {
+			plugin = m.plugin
+		}
+	}
 	m.applyMu.Unlock()
 	if !current {
 		if needStop && plugin != nil {
@@ -733,13 +826,26 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 		// Superseded while starting: the newer intent
 		// (off, restart, shutdown) owns the state. Stop
 		// a connector this stale start just brought up
-		// unless the newer intent already adopted it
-		// as running.
+		// only when no newer run is starting/running --
+		// otherwise that stop kills the new connector
+		// (or races its cf_start); the obligation is
+		// owed to the next start/off/shutdown instead.
+		// The stop itself runs outside applyMu.
+		stopNow := false
 		if startRC == 0 && !m.running {
-			plugin.stop()
-			m.needsStop = false
+			if m.starting && m.startSeq > seq {
+				m.stopOwed = true
+				m.needsStop = true
+			} else {
+				stopNow = true
+				m.needsStop = false
+				m.stopOwed = false
+			}
 		}
 		m.applyMu.Unlock()
+		if stopNow {
+			m.stopDetached(plugin, true)
+		}
 		return
 	}
 	if startRC != 0 {
@@ -800,51 +906,87 @@ func (m *netManager) finishStartFailure(seq uint64, reason string) {
 	if reason != "start" {
 		return
 	}
+	m.scheduleStartRetry(seq)
+}
+
+// scheduleStartRetry starts the bounded retry loop, or, when
+// one is already alive, records this failure in the pending
+// slot for that loop to relay to on exit. Dropping it (the
+// old latch) lost the second failure's retry entirely: the
+// first loop exits on its sequence check and nothing retries
+// the newer start.
+func (m *netManager) scheduleStartRetry(seq uint64) {
 	m.applyMu.Lock()
 	if m.retrying {
+		m.retryPendingSeq = seq
+		m.retryPending = true
 		m.applyMu.Unlock()
 		return
 	}
 	m.retrying = true
 	m.applyMu.Unlock()
-	go func() {
-		defer func() {
-			m.applyMu.Lock()
-			m.retrying = false
-			m.applyMu.Unlock()
-		}()
-		for attempt := 0; attempt < 3; attempt++ {
-			time.Sleep(netStartRetryDelay)
-			m.applyMu.Lock()
-			still := seq == m.intentSeq && !m.stopped && !m.running &&
-				m.intent != "off"
-			m.applyMu.Unlock()
-			if !still {
-				return
-			}
-			m.apply("on")
-			m.applyMu.Lock()
-			running := m.running
-			m.applyMu.Unlock()
-			if running {
-				return
-			}
-			// apply bumped intentSeq; adopt the new
-			// sequence so the next retry is not
-			// cancelled by our own retry -- but only
-			// when the current intent is still ours.
-			// Adopting an off that landed during the
-			// retry start resurrects a tunnel the
-			// operator just turned off.
-			m.applyMu.Lock()
-			if m.intent == "off" || m.stopped {
+	go m.runStartRetry(seq)
+}
+
+func (m *netManager) runStartRetry(seq uint64) {
+	defer func() {
+		m.applyMu.Lock()
+		m.retrying = false
+		if m.retryPending {
+			pending := m.retryPendingSeq
+			m.retryPending = false
+			// Relay only a failure this loop did not
+			// already adopt as its own sequence, and
+			// only while it is still the live intent.
+			if pending != seq && pending == m.intentSeq &&
+				!m.stopped && !m.running && m.intent != "off" {
+				m.retrying = true
 				m.applyMu.Unlock()
+				go m.runStartRetry(pending)
 				return
 			}
-			seq = m.intentSeq
-			m.applyMu.Unlock()
 		}
+		m.applyMu.Unlock()
 	}()
+	for attempt := 0; attempt < 3; attempt++ {
+		time.Sleep(netStartRetryDelay)
+		m.applyMu.Lock()
+		still := seq == m.intentSeq && !m.stopped && !m.running &&
+			m.intent != "off"
+		m.applyMu.Unlock()
+		if !still {
+			return
+		}
+		m.apply("on")
+		m.applyMu.Lock()
+		running := m.running
+		if running {
+			m.retryPending = false
+		}
+		m.applyMu.Unlock()
+		if running {
+			return
+		}
+		// apply bumped intentSeq; adopt the new
+		// sequence so the next retry is not
+		// cancelled by our own retry -- but only
+		// when the current intent is still ours.
+		// Adopting an off that landed during the
+		// retry start resurrects a tunnel the
+		// operator just turned off. The failure this
+		// apply just recorded in the pending slot is
+		// this loop's own now, not a relay target.
+		m.applyMu.Lock()
+		if m.intent == "off" || m.stopped {
+			m.applyMu.Unlock()
+			return
+		}
+		seq = m.intentSeq
+		if m.retryPending && m.retryPendingSeq == seq {
+			m.retryPending = false
+		}
+		m.applyMu.Unlock()
+	}
 }
 
 // shutdown latches the manager stopped and stops the
@@ -856,10 +998,11 @@ func (m *netManager) shutdown() {
 	m.intentSeq++
 	m.intent = "off"
 	m.runID++
-	m.stopPluginLocked()
+	plugin, needStop := m.detachPluginLocked()
 	m.clearPublishedHostLocked()
 	m.setLinkFail("off")
 	m.applyMu.Unlock()
+	m.stopDetached(plugin, needStop)
 }
 
 func itoa(n int) string {
@@ -933,14 +1076,17 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			// from the environ/core state before refreshing.
 			m.applyMu.Lock()
 			dead := m.running && m.runID == runID
+			var plugin netPlugin
+			needStop := false
 			if dead {
 				m.runID++
-				m.stopPluginLocked()
+				plugin, needStop = m.detachPluginLocked()
 				m.clearPublishedHostLocked()
 				m.setLinkFail("stopped")
 			}
 			m.applyMu.Unlock()
 			if dead {
+				m.stopDetached(plugin, needStop)
 				m.s.refreshSubscription()
 			}
 			return

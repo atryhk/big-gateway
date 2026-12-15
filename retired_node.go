@@ -85,6 +85,10 @@ const lobby = new Map();          // lobby key -> last activity, ms
 let nextSessionId = 1;
 let scores = [];                  // [{name, score, at}], best first
 const scoreHits = new Map();      // ip -> [submission times, ms]
+const LOBBY_MAX = 4 * CAPACITY;   // hard cap: rotating keys cannot grow it
+const SCORE_HITS_MAX = 1024;      // hard cap on tracked score clients
+const udpHits = new Map();        // ip -> [window start ms, replies]
+const UDP_HITS_MAX = 1024;
 const assetEntries = new Map(ASSET_FILES.map((name) => [name, {
   name: name, present: false, bytes: 0, sha256: '',
 }]));                             // cached asset-pack verification
@@ -160,10 +164,12 @@ function cleanEntry(entry) {
   const score = clampScore(entry.score);
   if (score === null) return null;
   const at = Number(entry.at);
+  const nowS = Math.floor(Date.now() / 1000);
   return {
     name: sanitizeName(entry.name),
     score: score,
-    at: Number.isFinite(at) && at > 0 ? Math.trunc(at) : Math.floor(Date.now() / 1000),
+    // Timestamp clamp: future stamps are not history.
+    at: Number.isFinite(at) && at > 0 ? Math.min(Math.trunc(at), nowS) : nowS,
   };
 }
 
@@ -183,6 +189,18 @@ function readScores(file) {
 // restore from .bak; never zero it and let the first save
 // overwrite the only copy. The baked-in seed board is only
 // for a deployment with no state file at all.
+function quarantineFile(file) {
+  // Move a corrupt copy aside (.bad-<time>, counter-suffixed so
+  // two corruptions in one second keep both), never overwrite.
+  const base = file + '.bad-' + Math.floor(Date.now() / 1000);
+  let target = base;
+  for (let n = 2; fs.existsSync(target); n++) target = base + '-' + n;
+  try {
+    fs.renameSync(file, target);
+    fs.chmodSync(target, 0o600);
+  } catch (ignored) { /* keep serving */ }
+}
+
 function loadScores() {
   try {
     fs.chmodSync(STATE_PATH, 0o600);
@@ -191,22 +209,28 @@ function loadScores() {
     return;
   } catch (e) {
     if (e.code !== 'ENOENT') {
-      try {
-        fs.renameSync(STATE_PATH,
-          STATE_PATH + '.bad-' + Math.floor(Date.now() / 1000));
-      } catch (ignored) { /* keep serving */ }
+      quarantineFile(STATE_PATH);
       try {
         scores = readScores(STATE_PATH + '.bak');
         sortScores();
         return;
-      } catch (ignored) { scores = []; return; }
+      } catch (ignored) {
+        // A corrupt .bak is quarantined too: the first save
+        // must not destroy the only recovery copy.
+        if (ignored.code !== 'ENOENT') {
+          quarantineFile(STATE_PATH + '.bak');
+        }
+        scores = []; return;
+      }
     }
   }
   try {
     scores = readScores(STATE_PATH + '.bak');
     sortScores();
     return;
-  } catch (ignored) { /* no backup yet */ }
+  } catch (e) {
+    if (e.code !== 'ENOENT') quarantineFile(STATE_PATH + '.bak');
+  }
   if (Array.isArray(SITE.scores)) {
     scores = SITE.scores.map(cleanEntry).filter(Boolean);
     sortScores();
@@ -257,6 +281,20 @@ function cookieValue(req) {
 // creates a lobby session (create=true, with the session cookie it
 // sets); /api/status and score activity only refresh an existing
 // cookie or client-address entry inside the TTL and never create one.
+function sweepLobby(now, budget) {
+  // Incremental sweep: rotate at most budget entries, dropping
+  // expired ones. A full scan on every touch past the cap made
+  // a rotating-key flood O(n^2); the hard cap bounds the table
+  // and the rotation guarantees progress.
+  let n = Math.min(budget || 64, lobby.size);
+  while (n-- > 0) {
+    const key = lobby.keys().next().value;
+    const seen = lobby.get(key);
+    lobby.delete(key);
+    if (now - seen <= LOBBY_TTL_MS) lobby.set(key, seen);
+  }
+}
+
 function touchLobby(req, knownCookie, create) {
   const value = knownCookie || cookieValue(req);
   if (!value && !create) return null;
@@ -265,15 +303,16 @@ function touchLobby(req, knownCookie, create) {
   const now = Date.now();
   const seen = lobby.get(key);
   if (create || (seen !== undefined && now - seen <= LOBBY_TTL_MS)) {
-    lobby.set(key, now);
+    if (!lobby.has(key) && lobby.size >= LOBBY_MAX) {
+      sweepLobby(now, LOBBY_MAX);
+    }
+    // Hard cap, refuse the newcomer: evicting the oldest let
+    // rotating forged cookies push legitimate pilots out.
+    if (lobby.has(key) || lobby.size < LOBBY_MAX) lobby.set(key, now);
   } else if (seen !== undefined) {
     lobby.delete(key);
   }
-  if (lobby.size > 4 * CAPACITY) {
-    for (const [k, seen] of lobby) {
-      if (now - seen > LOBBY_TTL_MS) lobby.delete(k);
-    }
-  }
+  sweepLobby(now);
   return key;
 }
 
@@ -1031,9 +1070,9 @@ const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<a href="/leaderboard">Leaderboard</a> - ' +
   '<a href="/media">Media</a> - <a href="/gallery">Gallery</a> - ' +
   '<a href="/about">About</a></p><script>' +
-  "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('" +
+  "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;var ctl=window.AbortController?new AbortController():null;var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;fetch('/api/spectate',ctl?{signal:ctl.signal}:undefined).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('" +
   "s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()" +
-  "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{busy=false;setTimeout(poll,delay)})}poll()" +
+  "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{clearTimeout(timer);busy=false;setTimeout(poll,delay)})}poll()" +
   '</script></body></html>';
 const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Media library</title>' +
@@ -1420,6 +1459,22 @@ function handleScore(socket, req) {
     return sendJson(socket, req, 400, { error: 'bad score payload' });
   }
   const now = Date.now();
+  if (!scoreHits.has(req.remote) && scoreHits.size >= SCORE_HITS_MAX) {
+    // Incremental sweep: rotate a bounded slice, drop expired.
+    // Sweeping only past 10000 with a full scan was O(n^2)
+    // under a rotating-address flood and never bounded memory.
+    let n = Math.min(256, scoreHits.size);
+    while (n-- > 0) {
+      const ip = scoreHits.keys().next().value;
+      const times = scoreHits.get(ip);
+      scoreHits.delete(ip);
+      if (times.some((t) => now - t < 60000)) scoreHits.set(ip, times);
+    }
+    if (scoreHits.size >= SCORE_HITS_MAX) {
+      return sendJson(socket, req, 429, { error: 'too many requests' },
+        { 'Retry-After': '60' });
+    }
+  }
   const hits = (scoreHits.get(req.remote) || []).filter((t) => now - t < 60000);
   if (hits.length >= SCORE_RATE) {
     scoreHits.set(req.remote, hits);
@@ -1428,11 +1483,6 @@ function handleScore(socket, req) {
   }
   hits.push(now);
   scoreHits.set(req.remote, hits);
-  if (scoreHits.size > 10000) {
-    for (const [ip, times] of scoreHits) {
-      if (!times.some((t) => now - t < 60000)) scoreHits.delete(ip);
-    }
-  }
   const entry = {
     name: sanitizeName(data.name),
     score: score,
@@ -1440,11 +1490,13 @@ function handleScore(socket, req) {
   };
   scores.push(entry);
   sortScores();
-  const persisted = saveScores();
+  // Trimmed straight off a full board is not saved.
+  const saved = scores.indexOf(entry) >= 0;
+  const persisted = saveScores() && saved;
   logScoreLine('score submitted score=' + entry.score);
   syncScore(entry, req.headers['x-driftline-sync'] === '1');
   return sendJson(socket, req, 201,
-    { saved: persisted, persisted: persisted,
+    { saved: saved, persisted: persisted,
       name: entry.name, score: entry.score });
 }
 
@@ -1530,7 +1582,8 @@ function route(socket, req, internal, rest) {
   if (p === '/about') return sendHtml(socket, req, 200, ABOUT) ? 'open' : 'close';
   if (p === '/media') return sendHtml(socket, req, 200, MEDIA_PAGE) ? 'open' : 'close';
   if (p === '/spectate') return sendHtml(socket, req, 200, SPECTATE_PAGE) ? 'open' : 'close';
-  if (p === '/gallery' || /^\/gallery\/\d+$/.test(p)) {
+  if ((p === '/gallery' || /^\/gallery\/\d+$/.test(p)) &&
+      req.rawPath === p && !req.authority) {
     // ?page= ignored, matching the engine; huge page numbers
     // saturate into the clamp instead of overflowing.
     const m = /^\/gallery\/(\d+)$/.exec(p);
@@ -1539,7 +1592,11 @@ function route(socket, req, internal, rest) {
     return sendHtml(socket, req, 200, galleryPage(page)) ? 'open' : 'close';
   }
   if (p.startsWith('/gallery/img/') || p.startsWith('/gallery/download/')) {
-    const item = galleryFind(p.split('/').pop().replace(/\.png$/, ''));
+    // Exact spelling checked before any drawing, canonical
+    // <slug>.png form only -- matching the engine matrix.
+    const m = /^\/gallery\/(?:img|download)\/([a-z0-9-]+)\.png$/.exec(p);
+    const item = m && req.rawPath === p && !req.authority
+      ? galleryFind(m[1]) : null;
     if (!item) return notFound(socket, req) ? 'open' : 'close';
     const extra = { 'Cache-Control': 'public, max-age=86400' };
     if (p.startsWith('/gallery/download/')) {
@@ -1638,12 +1695,20 @@ function handleUpgrade(socket, req, rest, internal) {
   const upgradeCookie = cookieValue(req);
   const upgradeKey = upgradeCookie ? 'cookie:' + upgradeCookie
     : internal ? null : 'ip:' + req.remote;
-  const knownKeys = new Set(lobby.keys());
-  for (const other of sessions.values()) {
-    if (other.key) knownKeys.add(other.key);
+  const nowMs = Date.now();
+  for (const [k, seen] of lobby) {
+    if (nowMs - seen > LOBBY_TTL_MS) lobby.delete(k);
   }
-  if (upgradeKey !== null && !knownKeys.has(upgradeKey) &&
-      knownKeys.size >= CAPACITY) {
+  const knownKeys = new Set(lobby.keys());
+  const sessionKeys = new Set();
+  for (const other of sessions.values()) {
+    if (other.key) { knownKeys.add(other.key); sessionKeys.add(other.key); }
+  }
+  // The already-known branch still checks capacity: a forged
+  // lobby session must not open sockets past the distinct cap.
+  if (upgradeKey !== null &&
+      ((!knownKeys.has(upgradeKey) && knownKeys.size >= CAPACITY) ||
+       (!sessionKeys.has(upgradeKey) && sessionKeys.size >= CAPACITY))) {
     if (internal) { sendBare(socket, req, 503); return 'close'; }
     return sendJson(socket, req, 503,
       { error: 'room full', capacity: CAPACITY }) ? 'open' : 'close';
@@ -1750,18 +1815,28 @@ function runPresenceSocket(socket, req, rest, internal) {
       if (other.key) known.add(other.key);
     }
     let sameKey = 0;
+    let sameIp = 0;
+    const sessionKeys = new Set();
     for (const other of sessions.values()) {
       if (other.key === key) sameKey++;
+      if (other.ip === req.remote) sameIp++;
+      if (other.key) sessionKeys.add(other.key);
     }
-    if (sameKey >= 8 ||
+    if (sameKey >= 8 || sameIp >= 32 ||
+        (!sessionKeys.has(key) && sessionKeys.size >= CAPACITY) ||
         (!known.has(key) && known.size >= CAPACITY)) {
       sendClose(1013, 'room full');
       return;
     }
     sessionId = id;
     const name = sanitizeName(msg.name);
-    sessions.set(sessionId, { name: name, joinedAt: Date.now(), key: key });
+    sessions.set(sessionId, { name: name, joinedAt: Date.now(), key: key,
+      ip: req.remote });
     clearTimeout(joinTimer);
+    // Lifetime rotation: the client reconnects with backoff.
+    const rotateTimer = setTimeout(() => sendClose(1001, 'rotate'),
+      1800000);
+    if (rotateTimer.unref) rotateTimer.unref();
   }
 
   function pump() {
@@ -2347,7 +2422,35 @@ function udpGameReply(data, rinfo) {
   if (typ < 1 || typ > 4 || (typ === 4 && data.length < 128)) return null;
   for (let i = 18; i < data.length - 4; i++) if (data[i] !== 0) return null;
   if (crc32(data.subarray(0, data.length - 4)) !== data.readUInt32BE(data.length - 4)) return null;
-  if (typ === 2 || typ === 3) lobby.set('udp:' + rinfo.address + ':' + rinfo.port, Date.now());
+  // Rate limit per client address (not IP:port), hard-capped
+  // table: replies are work inside the receive loop.
+  const nowMs = Date.now();
+  if (!udpHits.has(rinfo.address) && udpHits.size >= UDP_HITS_MAX) {
+    let n = Math.min(256, udpHits.size);
+    while (n-- > 0) {
+      const ip = udpHits.keys().next().value;
+      const win = udpHits.get(ip);
+      udpHits.delete(ip);
+      if (nowMs - win[0] < 1000) udpHits.set(ip, win);
+    }
+  }
+  let win = udpHits.get(rinfo.address);
+  if (!win || nowMs - win[0] >= 1000) {
+    if (!win && udpHits.size >= UDP_HITS_MAX) return null;
+    win = [nowMs, 0];
+    udpHits.set(rinfo.address, win);
+  }
+  if (win[1] >= 60) return null;
+  win[1]++;
+  if (typ === 2 || typ === 3) {
+    const key = 'udp:' + rinfo.address;
+    if (!lobby.has(key) && lobby.size >= LOBBY_MAX) {
+      sweepLobby(nowMs, LOBBY_MAX);
+    }
+    if (lobby.has(key) || lobby.size < LOBBY_MAX) {
+      lobby.set(key, nowMs);
+    }
+  }
   const reply = Buffer.alloc(40);
   reply.write('DLG1', 0, 'latin1');
   reply[4] = 1;

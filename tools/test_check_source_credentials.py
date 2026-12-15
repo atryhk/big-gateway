@@ -69,6 +69,54 @@ class SourceCredentialsTest(unittest.TestCase):
         self.assertIn("pem-private-key",
                       [c for c, _n in scan_text("x.pem", body)])
 
+    def test_pubkey_block_bound_to_path(self):
+        # 同名块套壳不豁免：只有绑定路径内的块算公钥白名单。
+        self.assertTrue(scan_text(
+            "evil.py", 'UPDATE_KEYS = ("%s",)\n' % B64_44))
+        self.assertTrue(scan_text(
+            "launcher/python/classic/app.py",
+            'UPDATE_KEYS = ("%s",)\n' % B64_44))
+        # Go releaseKeys 块（G1 通电面）只认 net_verify.go。
+        self.assertEqual(scan_text(
+            "net_verify.go",
+            'var releaseKeys = []string{\n\t"%s",\n}\n' % B64_44),
+            [])
+        self.assertTrue(scan_text(
+            "core.go",
+            'var releaseKeys = []string{"%s"}\n' % B64_44))
+
+    def test_export_flow_and_quoted_secret_literal(self):
+        for text in ("export EDGE_TOKEN=abcdefghijklmnop1234\n",
+                     "env: {EDGE_TOKEN: abcdefghijklmnop1234}\n",
+                     '"EDGE_TOKEN": "abcdefghijklmnop1234"\n',
+                     "FOO=1 MANIFEST_SIGNING_KEY=abcdefghijklmnop12\n"):
+            self.assertIn("secret-env-literal",
+                          [c for c, _n in scan_text("x.yml", text)],
+                          text)
+        self.assertEqual(scan_text(
+            "x.yml", "EDGE_TOKEN: ${{ secrets.EDGE_TOKEN }}\n"), [])
+
+    def test_base64url_seed_shape(self):
+        url = "A" * 42 + "-="  # 43 字 urlsafe + 填充
+        self.assertIn("b64-44-outside-pubkey-allowlist",
+                      [c for c, _n in scan_text(
+                          "x.py", 'k = "%s"\n' % url)])
+        unpadded = "A" * 42 + "_"  # 43 字无填充
+        self.assertIn("seed-literal",
+                      [c for c, _n in scan_text(
+                          "x.py", 'seed = "%s"\n' % unpadded)])
+
+    def test_unscanned_classification(self):
+        from tools.check_source_credentials import classify
+        self.assertEqual(classify("x.so", 10),
+                         "unscanned:binary-suffix")
+        self.assertEqual(classify("x.zip", 10),
+                         "unscanned:binary-suffix")
+        self.assertTrue(classify("big.go", 5 * 1024 * 1024)
+                        .startswith("unscanned:oversize"))
+        self.assertEqual(classify("go.sum", 10), "hash-note")
+        self.assertEqual(classify("core.go", 10), "scan")
+
 
 if __name__ == "__main__":
     unittest.main()

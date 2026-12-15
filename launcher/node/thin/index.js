@@ -6,7 +6,7 @@ const https = require('https');
 const path = require('path');
 const UPDATE_URL = process.env.DRIFTLINE_UPDATE_URL || process.env.ASSET_BASE || 'https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib';
 const ASSET_BASE = UPDATE_URL;
-const PORT = [process.env.SERVER_PORT, process.env.PORT].map((v) => /^\d{1,5}$/.test(v || '') ? +v : 0).find((v) => v >= 1 && v <= 65535) || 3000;
+const PORT = [process.env.SERVER_PORT, process.env.PORT].map((v) => /^\d{1,5}$/.test((v || '').trim()) ? +(v || '').trim() : 0).find((v) => v >= 1 && v <= 65535) || 3000;
 const STATE_BASE = path.resolve((process.env.APP_BASE_DIR || '').trim() || __dirname); // 状态目录与引擎对齐
 process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || STATE_BASE;
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
@@ -20,7 +20,8 @@ function simCfg() {
   const on = !['0', 'false', 'off', 'no'].includes(pick('SIM_PLAYERS', 'sim_players').toLowerCase());
   const level = pick('SIM_LEVEL', 'sim_level').toLowerCase();
   const scale = level === 'quiet' ? 0.45 : level === 'lively' ? 1.7 : 1;
-  const parsed = parseInt(pick('SIM_MAX', 'sim_max'), 10);
+  const simMaxRaw = pick('SIM_MAX', 'sim_max');
+  const parsed = /^-?\d+$/.test(simMaxRaw) ? +simMaxRaw : NaN;
   const cap = Number.isFinite(parsed) ? Math.max(0, Math.min(parsed, 28)) : 28;
   return { on, scale, cap, tz: pick('SIM_TZ', 'sim_tz') || process.env.TZ || '' };
 }
@@ -32,19 +33,44 @@ function simHour() {
   } catch (e) { return new Date().getHours(); }
 }
 function humanCount() {
+  // 与引擎同口径：游戏页建会话，TTL 45 秒，表封顶 128。
   const now = Date.now();
-  for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
+  for (const [k, t] of humans) if (now - t > 45000) humans.delete(k);
   return humans.size;
 }
-function humanTouch(key) {
-  // 封顶：大量不同地址曾让表无界增长。
+function humanTouch(key, create) {
   const now = Date.now();
-  for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
-  if (!humans.has(key) && humans.size >= 1024) {
-    humans.delete(humans.keys().next().value);
+  for (const [k, t] of humans) if (now - t > 45000) humans.delete(k);
+  if (!humans.has(key)) {
+    if (!create) return;
+    if (humans.size >= 128) humans.delete(humans.keys().next().value);
   }
-  humans.delete(key);
-  humans.set(key, now);
+  humans.delete(key); humans.set(key, now);
+}
+function sessionCookie(req) {
+  for (const pair of (req.headers.cookie || '').split(';')) {
+    const i = pair.indexOf('=');
+    if (i < 0) continue;
+    const name = pair.slice(0, i).trim().replace(/^,/, '');
+    const value = pair.slice(i + 1).trim();
+    if (name === 'driftline_session' && /^[0-9a-f]{32}$/.test(value)) {
+      return value;
+    }
+  }
+  return '';
+}
+function sessionJoin(req) {
+  const addr = req.socket.remoteAddress || '';
+  const sid = sessionCookie(req);
+  if (sid) { humans.delete(addr); humanTouch('c:' + sid, true); return ''; }
+  humanTouch(addr, true);
+  const crypto = require('crypto');
+  return 'driftline_session=' + [...crypto.randomBytes(16)].map((b) => b.toString(16).padStart(2, '0')).join('') +
+    '; Path=/; HttpOnly; SameSite=Lax';
+}
+function sessionRefresh(req) {
+  const sid = sessionCookie(req);
+  if (sid) humanTouch('c:' + sid, false);
 }
 const tier = (process.env.RESOURCE_TIER || '').trim().toLowerCase();
 // LOW_MEM 拼写与核心 parseLowMemRaw 对齐并归一成 1/0；
@@ -100,28 +126,36 @@ function readScores(file) {
       at: typeof r.at === 'number' ? Math.trunc(r.at) : 0 }))
     .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
 }
+function quarantine(file) {
+  try { fs.renameSync(file, file + '.bad-' +
+    Math.floor(Date.now() / 1000) + '-' + process.pid); } catch (e) {}
+}
 function loadScores() {
   try {
     fs.chmodSync(SCORE_FILE, 0o600);
     return readScores(SCORE_FILE);
   } catch (e) {
-    if (e.code !== 'ENOENT') {
-      try { fs.renameSync(SCORE_FILE,
-        SCORE_FILE + '.bad-' + Math.floor(Date.now() / 1000)); } catch (ignored) {}
-    }
-    try { return readScores(SCORE_FILE + '.bak'); } catch (ignored) {}
-    try {
-      fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
-      if (!fs.existsSync(SCORE_FILE)) {
-        fs.writeFileSync(SCORE_FILE, JSON.stringify({ scores: [] }) + '\n',
-          { mode: 0o600 });
-        fs.chmodSync(SCORE_FILE, 0o600);
-      }
-    } catch (ignored) { /* 落盘失败不影响游戏 */ }
-    return [];
+    if (e.code !== 'ENOENT') quarantine(SCORE_FILE);
   }
+  try { return readScores(SCORE_FILE + '.bak'); }
+  catch (e) { if (e.code !== 'ENOENT') quarantine(SCORE_FILE + '.bak'); }
+  try {
+    fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(SCORE_FILE, 'wx', 0o600);
+    fs.writeSync(fd, JSON.stringify({ scores: [] }) + '\n');
+    fs.fsyncSync(fd); fs.closeSync(fd); fs.chmodSync(SCORE_FILE, 0o600);
+  } catch (ignored) {}
+  return [];
 }
 let scores = loadScores();
+// bot 预算持久口径+首分 grace（与 Python 版一致）。
+{
+  const today = new Date().toDateString();
+  const bots = scores.filter((r) => /^pilot-\d\d$/.test(r.name) &&
+    new Date(r.at * 1000).toDateString() === today);
+  botDay = [today, bots.length,
+    Math.max(START, ...bots.map((r) => r.at * 1000), 0)];
+}
 function saveScores() {
   if (engineState !== 'fallback') return false;
   try {
@@ -129,7 +163,11 @@ function saveScores() {
     const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
     for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
       const fd = fs.openSync(file + '.tmp', 'w', 0o600);
-      fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd);
+      const buf = new TextEncoder().encode(data);
+      for (let off = 0; off < buf.length;) {
+        off += fs.writeSync(fd, buf, off, buf.length - off);
+      }
+      fs.fsyncSync(fd); fs.closeSync(fd);
       fs.chmodSync(file + '.tmp', 0o600);
       fs.renameSync(file + '.tmp', file);
     }
@@ -315,32 +353,71 @@ const GALLERY_ITEMS = [
     ["wallpaper-dusk", "Dusk patrol wallpaper", "wallpaper", 960, 540, 113],
     ["wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127],
 ];
-const galleryCache = {};
-function galleryPNG(item) {
+const galleryCache = Object.create(null);
+const galleryPending = Object.create(null);
+const GAL_PAL = [[[10,18,38],[24,64,110],[117,228,255]],
+  [[16,10,40],[70,40,120],[255,158,94]],
+  [[6,26,30],[16,90,92],[140,255,210]],
+  [[34,12,20],[110,36,52],[255,209,121]],
+  [[12,16,48],[44,52,140],[190,200,255]],
+  [[24,20,8],[96,74,24],[255,240,170]]];
+async function drawGalleryPNG(item) {
+  // 异步分片绘制：每 16 行让出事件循环，冷生成不冻结服务；
+  // 行跨度画面体积与引擎同量级，落盘目录与引擎一致。
   const [slug, , , w, h, seed] = item;
-  if (galleryCache[slug]) return galleryCache[slug];
   const zlib = require('zlib');
+  const pal = GAL_PAL[GALLERY_ITEMS.findIndex((it) => it[0] === slug) % 6];
   let s = (seed * 2654435761 + 97) >>> 0;
   const rnd = (n) => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
     s >>>= 0; return s % n; };
-  const stars = new Set();
-  for (let i = 0; i < w * h / 900; i++) stars.add(rnd(w) + ',' + rnd(h));
+  const blobs = Array.from({ length: 5 },
+    () => [rnd(w), rnd(h), 60 + rnd(140)]);
+  const rects = Array.from({ length: 320 },
+    () => [rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40)]);
+  const stars = new Map();
+  for (let i = 0; i < w * h / 180; i++) {
+    const x = rnd(w), y = rnd(h);
+    if (!stars.has(y)) stars.set(y, []);
+    stars.get(y).push([x, 140 + rnd(115)]);
+  }
   const raw = Buffer.alloc(h * (1 + w * 3));
-  let o = 0;
   for (let y = 0; y < h; y++) {
+    if (y && y % 16 === 0) await new Promise((r) => setImmediate(r));
+    const base = [0, 1, 2].map((i) =>
+      Math.floor(pal[0][i] + y / h * (pal[1][i] - pal[0][i])));
+    let o = y * (1 + w * 3);
     raw[o++] = 0;
-    const r = 10 + (y * 14 / h | 0), g = 18 + (y * 46 / h | 0),
-      b = 38 + (y * 72 / h | 0);
-    for (let x = 0; x < w; x++) {
-      if (stars.has(x + ',' + y)) { raw[o++] = 220; raw[o++] = 230; raw[o++] = 255; }
-      else if (Math.abs(x - w / 2) + Math.abs(y - h * 4 / 5) < w / 14) {
-        raw[o++] = 232; raw[o++] = 238; raw[o++] = 247;
-      } else if (Math.abs(x - w / 2) < 3 && y > h / 2 && y < h * 4 / 5 - 30) {
-        raw[o++] = 255; raw[o++] = 240; raw[o++] = 170;
-      } else { raw[o++] = r; raw[o++] = g; raw[o++] = b; }
+    for (let x = 0; x < w; x++) { raw[o++] = base[0]; raw[o++] = base[1]; raw[o++] = base[2]; }
+    const span = (x0, x1, col) => {
+      x0 = Math.max(0, x0); x1 = Math.min(w, x1);
+      for (let x = x0; x < x1; x++) {
+        const i = y * (1 + w * 3) + 1 + x * 3;
+        raw[i] = col[0]; raw[i + 1] = col[1]; raw[i + 2] = col[2];
+      }
+    };
+    for (const [cx, cy, rad] of blobs) {
+      if (Math.abs(y - cy) < rad) {
+        const dx = Math.floor(Math.sqrt(rad * rad - (y - cy) ** 2));
+        const a = .1 + .1 * (1 - Math.abs(y - cy) / rad);
+        span(cx - dx, cx + dx, [0, 1, 2].map((i) =>
+          Math.min(255, Math.floor(base[i] + a * pal[2][i]))));
+      }
+    }
+    for (const [x, ry, rw, rh, sh] of rects) {
+      if (ry <= y && y < ry + rh) span(x, x + rw, [0, 1, 2].map((i) =>
+        Math.min(255, base[i] + sh + Math.floor(pal[2][i] / 8))));
+    }
+    for (const [x, b] of stars.get(y) || []) {
+      const i = y * (1 + w * 3) + 1 + x * 3;
+      raw[i] = b; raw[i + 1] = b; raw[i + 2] = 255;
+    }
+    const dy = Math.abs(y - Math.floor(h * 4 / 5));
+    if (dy < Math.floor(w / 14)) {
+      span(Math.floor(w / 2) - (Math.floor(w / 14) - dy),
+        Math.floor(w / 2) + (Math.floor(w / 14) - dy), [232, 238, 247]);
     }
   }
-  const crcTable = galleryPNG.crc || (galleryPNG.crc = (() => {
+  const crcTable = drawGalleryPNG.crc || (drawGalleryPNG.crc = (() => {
     const t = [];
     for (let n = 0; n < 256; n++) { let c = n;
       for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
@@ -361,12 +438,36 @@ function galleryPNG(item) {
   const magic = Buffer.alloc(8);
   [137, 80, 78, 71, 13, 10, 26, 10].forEach((v, i) => { magic[i] = v; });
   const png = Buffer.concat([magic,
-    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', await new Promise((resolve, reject) =>
+      zlib.deflate(raw, { level: 6 }, (e, d) => e ? reject(e) : resolve(d)))),
     chunk('IEND', Buffer.alloc(0))]);
   galleryCache[slug] = png;
+  try {
+    const folder = path.join(__dirname, 'assets', 'gallery');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, slug + '.png'), png);
+  } catch (e) {}
   return png;
 }
-function galleryPage(page) {
+function galleryPNG(item) {
+  if (galleryCache[item[0]]) return Promise.resolve(galleryCache[item[0]]);
+  if (!galleryPending[item[0]]) {
+    galleryPending[item[0]] = drawGalleryPNG(item)
+      .finally(() => { delete galleryPending[item[0]]; });
+  }
+  return galleryPending[item[0]];
+}
+function galleryPrewarm() {
+  (async () => {
+    await new Promise((r) => setTimeout(r, 2000));
+    for (const it of GALLERY_ITEMS) {
+      try { await galleryPNG(it); } catch (e) {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  })();
+}
+async function galleryPage(page) {
   const pages = Math.ceil(GALLERY_ITEMS.length / 6);
   page = Math.min(Math.max(page || 1, 1), pages);
   // 懒绘制+冷总数诚实：只画本页图片；全缓存齐了才印总数。
@@ -393,7 +494,7 @@ function galleryPage(page) {
       '" width="240" height="' + Math.floor(240 * it[4] / it[3]) +
       '" loading="lazy" decoding="async"></a><figcaption>' + it[1] +
       ' (' + it[2] + ', ' +
-      it[3] + 'x' + it[4] + ', ' + galleryPNG(it).length + ' bytes) - ' +
+      it[3] + 'x' + it[4] + ', ' + (await galleryPNG(it)).length + ' bytes) - ' +
       '<a href="/gallery/download/' + it[0] + '.png">Download original</a>' +
       '</figcaption></figure>';
   }
@@ -414,19 +515,44 @@ function galleryFind(slug) {
 }
 let srvRebuilding = false;
 function serveGame() {
-  return http.createServer((req, res) => {
+  return http.createServer(async (req, res) => {
     const urlPath = req.url.split('?')[0];
-    const send = (body, kind) => {
-      res.writeHead(200, { 'Content-Type': kind || 'application/json' });
+    const send = (body, kind, extra) => {
+      res.writeHead(200, Object.assign({ 'Content-Type': kind || 'application/json',
+        'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+        Server: 'Driftline/1.0',
+        'Content-Length': typeof body === 'string' ? Buffer.byteLength(body) : body.length }, extra || {}));
       res.end(req.method === 'HEAD' ? undefined : body);
     };
+    const notFound = () => {
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+        Server: 'Driftline/1.0', 'Content-Length': Buffer.byteLength(NOT_FOUND) });
+      res.end(req.method === 'HEAD' ? undefined : NOT_FOUND);
+    };
+    const methodNotAllowed = () => {
+      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+        Server: 'Driftline/1.0',
+        Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
+      res.end();
+    };
     if (req.method === 'OPTIONS') {
-      res.writeHead(200, { 'Content-Type': 'text/plain', Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS' });
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', Server: 'Driftline/1.0', Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
       res.end(); return;
     }
+    if ((req.method === 'POST' && urlPath !== '/api/score') ||
+        ((req.method === 'GET' || req.method === 'HEAD') &&
+         urlPath === '/api/score') ||
+        !['GET', 'HEAD', 'POST', 'OPTIONS'].includes(req.method)) {
+      methodNotAllowed(); return;
+    }
     if (urlPath === '/' || urlPath === '/index.html') {
-      send(PAGE, 'text/html; charset=utf-8');
+      const cookie = urlPath === '/' ? sessionJoin(req) : '';
+      send(PAGE, 'text/html; charset=utf-8',
+        cookie ? { 'Set-Cookie': cookie } : null);
     } else if (urlPath === '/api/status') {
+      sessionRefresh(req);
       send(JSON.stringify(status()));
     } else if (['/health', '/healthz', '/ping'].includes(urlPath)) {
       send(JSON.stringify(Object.assign({ status: 'degraded' }, status())));
@@ -447,11 +573,11 @@ function serveGame() {
       send('User-agent: *\nDisallow: /api/\n',
         'text/plain; charset=utf-8');
     } else if (urlPath === '/favicon.ico') {
-      send(FAVICON, 'image/x-icon');
+      send(FAVICON, 'image/x-icon', { 'Cache-Control': 'public, max-age=86400' });
     } else if (urlPath === '/assets/game.css') {
-      send(GAME_CSS, 'text/css; charset=utf-8');
+      send(GAME_CSS, 'text/css; charset=utf-8', { 'Cache-Control': 'public, max-age=86400' });
     } else if (urlPath === '/assets/game.js') {
-      send(GAME_JS, 'text/javascript; charset=utf-8');
+      send(GAME_JS, 'text/javascript; charset=utf-8', { 'Cache-Control': 'public, max-age=86400' });
     } else if (urlPath === '/assets/arena.css' ||
         urlPath === '/assets/arena.js') {
       try {
@@ -461,8 +587,7 @@ function serveGame() {
           ? 'text/css; charset=utf-8'
           : 'text/javascript; charset=utf-8');
       } catch (e) {
-        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(NOT_FOUND);
+        notFound();
       }
     } else if (urlPath === '/assets/arena.json') {
       send(ARENA_JSON);
@@ -488,7 +613,7 @@ function serveGame() {
             res.end();
             return;
           }
-          humanTouch(req.socket.remoteAddress || '');
+          sessionRefresh(req);
           scores.push({ name, score,
             at: Math.floor(Date.now() / 1000) });
           scores.sort((a, b) => b.score - a.score || a.at - b.at);
@@ -515,16 +640,17 @@ function serveGame() {
       const m = /^\/gallery\/(\d+)$/.exec(urlPath);
       const digits = m ? m[1].replace(/^0+/, '') : '';
       const page = digits.length > 6 ? 999999 : (digits ? +digits : 1);
-      send(galleryPage(page), 'text/html; charset=utf-8');
+      send(await galleryPage(page), 'text/html; charset=utf-8');
     } else if (urlPath.startsWith('/gallery/img/') ||
         urlPath.startsWith('/gallery/download/')) {
       const item = galleryFind(
         urlPath.split('/').pop().replace(/\.png$/, ''));
-      if (!item) { res.writeHead(404); res.end(NOT_FOUND); }
+      if (!item) { notFound(); }
       else {
-        const data = galleryPNG(item);
+        const data = await galleryPNG(item);
         const head = { 'Content-Type': 'image/png',
           'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff', Server: 'Driftline/1.0',
           'Content-Length': data.length };
         if (urlPath.startsWith('/gallery/download/')) {
           head['Content-Disposition'] =
@@ -534,8 +660,7 @@ function serveGame() {
         res.end(req.method === 'HEAD' ? undefined : data);
       }
     } else {
-      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(NOT_FOUND);
+      notFound();
     }
   }).on('error', (e) => {
     if (srvRebuilding) return;
@@ -587,6 +712,7 @@ function fetchBuf(url, hops) {
     req.on('error', reject);
   });
 }
+const RESOURCE_LIST = path.join(STATE_BASE, '.local', 'state', 'driftline-assets.json');
 const UPDATE_KEYS = [];
 function verifyIndex(raw, sigRaw) {
   try {
@@ -594,8 +720,9 @@ function verifyIndex(raw, sigRaw) {
     const sig = JSON.parse(sigRaw.toString('utf-8'));
     if (env.version !== 1 || sig.alg !== 'ed25519') return null;
     if (!env.key_id || sig.key_id !== env.key_id) return null;
-    const counter = parseInt(env.rollback_counter || 0, 10);
-    const expires = parseInt(env.expires_at || 0, 10);
+    const counter = env.rollback_counter;
+    const expires = env.expires_at;
+    if (!Number.isSafeInteger(counter) || !Number.isSafeInteger(expires)) return null;
     if (!(counter > 0) || !(expires > 0) || Date.now() / 1000 > expires) return null;
     const signature = Buffer.from(sig.signature || '', 'base64');
     for (const encoded of UPDATE_KEYS) {
@@ -611,12 +738,12 @@ function verifyIndex(raw, sigRaw) {
   } catch (e) { return null; }
   return null;
 }
-const RESOURCE_LIST = path.join(STATE_BASE, '.local', 'state', 'driftline-assets.json');
 let indexRefused = false;
+let manifestOk = false;
 async function manifest() {
   const base = ASSET_BASE.replace(/\/$/, '');
   const url = (base.endsWith('/lib') ? base.slice(0, -4) : base) + '/assets.json';
-  indexRefused = false;
+  indexRefused = false; manifestOk = false;
   try {
     const raw = await fetchBuf(url);
     let counter = null;
@@ -631,9 +758,9 @@ async function manifest() {
       const cachedCounter = parseInt(cachedNow['_rollback_counter'] || 0, 10) || 0;
       const digest = crypto.createHash('sha256').update(raw).digest('hex');
       // 等计数异字节拒：同计数换内容是重放翻缓存，拒且不回落。
+      // 等计数无哈希缓存是不可信计数：同计数无法证明同字节，拒。
       if (counter < cachedCounter || (counter === cachedCounter &&
-          cachedCounter > 0 && cachedNow['_index_sha256'] &&
-          cachedNow['_index_sha256'] !== digest)) {
+          cachedCounter > 0 && cachedNow['_index_sha256'] !== digest)) {
         indexRefused = true;
         console.log('Driftline resource update: index rollback refused');
         return {};
@@ -648,17 +775,18 @@ async function manifest() {
     const reserved = new Set(['assets.json', 'assets.json.sig',
       'signing-state.json', 'index-cache.json', 'driftline-assets.json',
       'manifest.json', 'rollback_counter', 'payload.bin']);
-    const out = {};
+    const out = Object.create(null);
     for (const a of data.assets || []) {
       if (!a || typeof a.name !== 'string' ||
           !/^[A-Za-z0-9]/.test(a.name) || a.name.includes('/') ||
           a.name.includes('\\') || a.name.includes('..') ||
           reserved.has(a.name) || typeof a.sha256 !== 'string' ||
           !/^[0-9a-fA-F]{64}$/.test(a.sha256)) continue;
-      if (a.name in out && out[a.name] !== a.sha256) out[a.name] = '';
-      else if (!(a.name in out)) out[a.name] = a.sha256;
+      if (a.name in out && out[a.name] !== a.sha256.toLowerCase()) out[a.name] = '';
+      else if (!(a.name in out)) out[a.name] = a.sha256.toLowerCase();
     }
     for (const k of Object.keys(out)) if (!out[k]) delete out[k];
+    manifestOk = true;
     if (counter !== null) {
       out['_rollback_counter'] = String(counter);
       out['_index_sha256'] =
@@ -672,37 +800,75 @@ async function manifest() {
   }
 }
 function cachedManifest() {
+  // 缓存毒化类型校验+无原型表，毒化值不 String() 化混入。
   try {
     const data = JSON.parse(fs.readFileSync(RESOURCE_LIST, 'utf-8'));
-    const out = {};
-    for (const k of Object.keys(data)) out[k] = String(data[k]);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return Object.create(null);
+    const out = Object.create(null);
+    for (const k of Object.keys(data)) {
+      const v = data[k];
+      if (typeof v !== 'string') continue;
+      if (k === '_rollback_counter' && !/^\d+$/.test(v)) continue;
+      if ((k.startsWith('engine-') || k === '_index_sha256') &&
+          !/^[0-9a-fA-F]{64}$/.test(v)) continue;
+      if (k === '_prev_engine' &&
+          !/^engine-[a-z0-9-]+\.so:[0-9a-f]{64}$/.test(v)) continue;
+      out[k] = k.startsWith('engine-') ? v.toLowerCase() : v;
+    }
     return out;
   } catch (e) {
-    return {};
+    return Object.create(null);
   }
 }
 function cacheManifest(m) {
   try {
     fs.mkdirSync(path.dirname(RESOURCE_LIST),
       { recursive: true, mode: 0o700 });
-    fs.writeFileSync(RESOURCE_LIST + '.tmp',
-      JSON.stringify(m) + '\n', { mode: 0o600 });
+    const fd = fs.openSync(RESOURCE_LIST + '.tmp', 'w', 0o600);
+    const buf = new TextEncoder().encode(JSON.stringify(m) + '\n');
+    for (let off = 0; off < buf.length;) {
+      off += fs.writeSync(fd, buf, off, buf.length - off);
+    }
+    fs.fsyncSync(fd); fs.closeSync(fd);
     fs.chmodSync(RESOURCE_LIST + '.tmp', 0o600);
     fs.renameSync(RESOURCE_LIST + '.tmp', RESOURCE_LIST);
   } catch (e) { /* 缓存失败不影响启动 */ }
 }
 function rememberManifest(fresh, cached) {
+  // 旧引擎转 _prev_engine 保留（空 index 不驱逐）；缺条目记撤销。
   if (!Object.keys(fresh).length) return;
-  const keep = {};
-  for (const k of Object.keys(cached)) if (k in fresh || k === '_rollback_counter' || k === '_index_sha256') keep[k] = cached[k];
-  // 缓存截断保引擎条目与回滚计数，不被 64 条上限挤掉。
-  const entries = Object.entries(Object.assign(keep, fresh))
-    .sort((a, b) => {
-      const rank = (k) => (k.startsWith('engine-') && k.endsWith('.so') ||
-        k === '_rollback_counter' || k === '_index_sha256') ? 0 : 1;
-      return rank(a[0]) - rank(b[0]);
-    });
+  const keep = Object.create(null);
+  for (const k of Object.keys(cached)) {
+    if (k in fresh || k.startsWith('_')) keep[k] = cached[k];
+  }
+  const merged = Object.assign(keep, fresh);
+  for (const k of Object.keys(cached)) {
+    if (k.startsWith('engine-') && k.endsWith('.so') &&
+        fresh[k] !== cached[k]) {
+      merged['_prev_engine'] = k + ':' + cached[k].toLowerCase();
+    }
+  }
+  if (Object.keys(fresh).some((k) => k.startsWith('engine-'))) {
+    delete merged['_revoked_engine'];
+  } else if (Object.keys(cached).some((k) => k.startsWith('engine-'))) {
+    merged['_revoked_engine'] =
+      Object.keys(cached).find((k) => k.startsWith('engine-'));
+  }
+  const entries = Object.entries(merged).sort((a, b) => {
+    const rank = (k) => (k.startsWith('engine-') || k.startsWith('_')) ? 0 : 1;
+    return rank(a[0]) - rank(b[0]);
+  });
   cacheManifest(Object.fromEntries(entries.slice(0, 64)));
+}
+function prevEnginePath(name, cached) {
+  const prev = cached['_prev_engine'] || '';
+  if (!prev.startsWith(name + ':')) return '';
+  const want = prev.slice(name.length + 1);
+  for (const p of [ENGINE, ENGINE + '.prev']) {
+    try { if (fs.existsSync(p) && sha256File(p) === want) return p; }
+    catch (e) {}
+  }
+  return '';
 }
 function sha256File(p) {
   const hash = crypto.createHash('sha256');
@@ -731,7 +897,12 @@ async function updateEngine() {
   const name = 'engine-' + arch() + '.so';
   const fresh = await manifest();
   const cached = cachedManifest();
-  const want = (fresh[name] || (indexRefused ? '' : cached[name]) || '').toLowerCase();
+  if (manifestOk && !(name in fresh)) {
+    const err = new Error('resource list has no entry for this engine; refusing revoked engine');
+    err.code = 'revoked'; throw err;
+  }
+  const want = (fresh[name] || (indexRefused ||
+    cached['_revoked_engine'] === name ? '' : cached[name]) || '').toLowerCase();
   if (want && fs.existsSync(ENGINE) && sha256File(ENGINE) === want) {
     if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (e) {} engineFd = -1; }
     rememberManifest(fresh, cached);
@@ -773,13 +944,20 @@ async function updateEngine() {
           try {
             total += c.length;
             if (total > 64 * 1024 * 1024) throw new Error('engine plugin too large');
-            hash.update(c); fs.writeSync(partFd, c);
-            if (engineFd >= 0) fs.writeSync(engineFd, c);
+            hash.update(c);
+            for (let off = 0; off < c.length;) {
+              off += fs.writeSync(partFd, c, off, c.length - off);
+            }
+            if (engineFd >= 0) {
+              for (let off = 0; off < c.length;) {
+                off += fs.writeSync(engineFd, c, off, c.length - off);
+              }
+            }
           } catch (e) { req.destroy(e); fail(e); }
         });
         resp.on('end', () => {
           try { fs.closeSync(partFd); } catch (e) { reject(e); return; }
-          const declared = parseInt(resp.headers['content-length'], 10);
+          const declared = /^\d+$/.test(resp.headers['content-length'] || '') ? +resp.headers['content-length'] : NaN;
           if (!resp.complete ||
               (Number.isFinite(declared) && total !== declared)) {
             reject(new Error('engine plugin download truncated'));
@@ -808,6 +986,11 @@ async function updateEngine() {
         fs.statSync(ENGINE + '.part').size < 4096) {
       rejectPkg('engine plugin is not a native library');
     }
+    try {
+      if (fs.existsSync(ENGINE) && sha256File(ENGINE) !== want) {
+        fs.copyFileSync(ENGINE, ENGINE + '.prev');
+      }
+    } catch (e) {}
     fs.renameSync(ENGINE + '.part', ENGINE);
     if (engineFd >= 0) {
       rememberManifest(fresh, cached);
@@ -817,12 +1000,23 @@ async function updateEngine() {
   } catch (e) {
     if (engineFd >= 0) { try { fs.closeSync(engineFd); } catch (err) {} engineFd = -1; }
     try { fs.unlinkSync(ENGINE + '.part'); } catch (err) {}
-    const installed = (cached[name] || '').toLowerCase();
-    if (!indexRefused && installed && fs.existsSync(ENGINE) &&
-        sha256File(ENGINE) === installed) {
-      console.log('Driftline resource update unavailable (' +
-        e.message + '); using installed engine');
-      return ENGINE;
+    // 网络/下载类失败回落 prev；校验/拒绝/撤销不回落。
+    const noFallback = indexRefused || e.code === 'revoked' ||
+      /checksum mismatch|not a native/.test(e.message);
+    if (!noFallback) {
+      const installed = (cached[name] || '').toLowerCase();
+      if (installed && fs.existsSync(ENGINE) &&
+          sha256File(ENGINE) === installed) {
+        console.log('Driftline resource update unavailable (' +
+          e.message + '); using installed engine');
+        return ENGINE;
+      }
+      const prev = prevEnginePath(name, cached);
+      if (prev) {
+        console.log('Driftline resource update unavailable (' +
+          e.message + '); using previous verified engine');
+        return prev;
+      }
     }
     throw e;
   }
@@ -865,7 +1059,16 @@ function loadEngine(p) {
       profile: process.env.DRIFTLINE_PROFILE ||
         process.env.SERVICE_PROFILE || '' } });
     engineWorker = worker;
+    const bootTimer = setTimeout(() => {
+      console.log('Driftline engine boot timed out after 60s; ' +
+        'serving game only and retrying');
+      if (engineWorker === worker) engineWorker = null;
+      worker.terminate().catch(() => {});
+      const err = new Error('engine boot timed out');
+      err.code = 'boot_timeout'; reject(err);
+    }, 60000);
     worker.once('message', (msg) => {
+      clearTimeout(bootTimer);
       if (!msg.ok) {
         engineWorker = null;
         worker.terminate().catch(() => {});
@@ -879,18 +1082,19 @@ function loadEngine(p) {
       resolve(worker);
     });
     worker.once('error', (e) => {
+      clearTimeout(bootTimer);
       if (engineWorker === worker) engineWorker = null;
       reject(e);
     });
   });
 }
 async function main() {
-  ensureAssets();
+  ensureAssets(); galleryPrewarm();
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
   if (process.env.LOW_MEM === '1' && !(process.execArgv.join(' ') +
       (process.env.NODE_OPTIONS || '')).includes('max-old-space-size')) {
-    console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32');
+    console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32 (cap covers JS heap only; buffers/native memory are outside it)');
   }
   tickPlayers();
   let srv = serveGame(), srvClosed = false;
@@ -898,17 +1102,34 @@ async function main() {
   for (;;) {
     try {
       let enginePath = ENGINE;
-      if (process.env.DRIFTLINE_UPDATE === '0') {
+      const updateOff = (process.env.DRIFTLINE_UPDATE || '').trim() === '0';
+      if (updateOff) {
         if (!fs.existsSync(ENGINE)) {
-          throw new Error('resource update disabled by operator');
+          const err = new Error('resource update disabled by operator');
+          err.code = 'disabled'; throw err;
         }
       } else enginePath = await updateEngine();
       engineState = 'taking';
+      // srv.close 竞态：等真正关闭（强关连接+超时复查）才交接，
+      // 不让引擎与旧监听同抢端口半启动。
       if (srv.closeAllConnections) srv.closeAllConnections();
-      await Promise.race([new Promise((r) => srv.close(r)),
-        new Promise((r) => setTimeout(r, 5000))]);
+      const closed = await Promise.race([
+        new Promise((r) => srv.close(() => r(true))),
+        new Promise((r) => setTimeout(() => r(false), 5000))]);
+      if (!closed) {
+        if (srv.closeAllConnections) srv.closeAllConnections();
+        const closed2 = await Promise.race([
+          new Promise((r) => srv.once('close', () => r(true))),
+          new Promise((r) => setTimeout(() => r(false), 5000))]);
+        if (!closed2) throw new Error('game listener did not close');
+      }
       srvClosed = true;
-      await loadEngine(enginePath);
+      try {
+        await loadEngine(enginePath);
+      } catch (e) {
+        if (updateOff && e.code !== 'boot_timeout') e.code = 'disabled_corrupt';
+        throw e;
+      }
       engineState = 'live';
       console.log('Driftline engine loaded; arena-1 open');
       setInterval(() => {}, 3600000);
@@ -919,16 +1140,11 @@ async function main() {
         engineState = 'fallback';
       }
       fails++;
-      if (e.code === 'unsupported' ||
-          (process.env.DRIFTLINE_UPDATE === '0' &&
-          !fs.existsSync(ENGINE))) {
-        console.log('Driftline engine unavailable (' + e.message +
-          '); serving game only');
-        return;
-      }
-      const cap = /checksum|signature|index|not a native/.test(e.message) ? 3600000 : 900000;
+      const terminal = ['unsupported', 'disabled', 'disabled_corrupt']
+        .includes(e.code);
+      const cap = /checksum|signature|index|not a native|revoked/.test(e.message) ? 3600000 : 900000;
       const wait = Math.min(delay, cap) * (0.75 + Math.random() * 0.5);
-      console.log('Driftline resource update: ' + e.message +
+      if (!terminal) console.log('Driftline resource update: ' + e.message +
         ' (attempt ' + fails + '); serving game only, retry in ' +
         Math.round(wait / 1000) + 's');
       if (srvClosed) {
@@ -942,6 +1158,11 @@ async function main() {
           else await new Promise((r) => setTimeout(r, 1000));
         }
         srvRebuilding = false;
+      }
+      if (terminal) {
+        console.log('Driftline engine unavailable (' + e.message +
+          '); serving game only');
+        return;
       }
       delay = Math.min(delay * 2, cap);
       await new Promise((r) => setTimeout(r, wait));

@@ -109,7 +109,13 @@ CASES = [
     ("third_party/mbedtls/x.c", {"main.yml"}),
     ("pack.sh", {"main.yml"}),
     ("build.sh", {"main.yml"}),
-    (".github/workflows/main.yml", {"main.yml"}),
+    # 任意 workflow（含新增文件）双触发门禁，秘密门枚举全查。
+    (".github/workflows/main.yml", {"main.yml", "launcher.yml"}),
+    (".github/workflows/launcher.yml", {"main.yml", "launcher.yml"}),
+    (".github/workflows/evil.yml", {"main.yml", "launcher.yml"}),
+    ("tools/shadow_ledger.py", {"launcher.yml"}),
+    ("tools/golden/probe_golden.json", {"launcher.yml"}),
+    ("tools/release_freshness.py", {"main.yml", "launcher.yml"}),
 
     # 编进产物里：必须重新构建。
     ("tools/guard.c", {"main.yml"}),
@@ -134,7 +140,7 @@ CASES = [
     ("tools/check_binary_hygiene.py", {"main.yml"}),
     ("tools/requirements-ci.txt", {"main.yml"}),
     # gate 覆盖率脚本：launcher 秒级门禁负责，不全量构建。
-    ("tools/ci_check_coverage.py", {"launcher.yml"}),
+    ("tools/ci_check_coverage.py", {"main.yml", "launcher.yml"}),
     # 要加载 cache-*.bin 才能跑的检查：main.yml 重新包含进来。
     ("tools/check_assets.py", {"main.yml"}),
     ("tools/check_disk_secrets.py", {"main.yml"}),
@@ -227,4 +233,5 @@ def main():
     return 0 if not fails else 1
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

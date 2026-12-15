@@ -177,7 +177,15 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 	if cfg.enabled {
 		departed = st.simAdvanceLocked(seed, cfg, now, humans)
 	} else if st.sim != nil {
+		// Off means off, and the clock stops with it: leaving
+		// lastTick behind made re-enabling replay up to two
+		// simulated hours in one read -- a burst of arrivals,
+		// departures and scores. Advance the tick, clear the
+		// room, and restart the cold-start grace on re-open.
 		st.sim.bots = nil
+		st.sim.lastTick = now
+		st.sim.started = now
+		st.sim.ou = 0
 	}
 	bots := 0
 	var botRooms [3]int
@@ -364,7 +372,12 @@ func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans
 			}
 		}
 		if sim.rng.Float64() < dt.Seconds()/120.0 {
-			sim.bots[earliest].leave = now.Add(time.Duration(30+sim.rng.Intn(90)) * time.Second)
+			// Accelerate only: replacing a leave that was
+			// already sooner with now+30..120s delayed the
+			// departure it meant to hasten.
+			if sooner := now.Add(time.Duration(30+sim.rng.Intn(90)) * time.Second); sooner.Before(sim.bots[earliest].leave) {
+				sim.bots[earliest].leave = sooner
+			}
 		}
 	}
 	sim.rebalanceRooms(now)
@@ -415,6 +428,11 @@ func (sim *simState) pickRoom() int {
 	} else if total >= 10 {
 		open = 2
 	}
+	// Room capacities partition the lobby (16+8+8): capping
+	// every room at 16 put up to 16 bots in an 8-seat room and
+	// the snapshot then spilled the excess into other rooms'
+	// counts, so placement and reporting disagreed.
+	roomCaps := [3]int{simRoomCapacity, 8, 8}
 	weights := make([]float64, open)
 	sum := 0.0
 	for i := 0; i < open; i++ {
@@ -424,7 +442,7 @@ func (sim *simState) pickRoom() int {
 				n++
 			}
 		}
-		if n >= simRoomCapacity {
+		if n >= roomCaps[i] {
 			continue
 		}
 		weights[i] = float64(n + 1)
@@ -478,7 +496,12 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	if !cfg.enabled {
 		return
 	}
-	local := now.In(cfg.loc)
+	// Night gate and daily budget key on the departure, not
+	// the catch-up read that happened to notice it: a bot that
+	// left at 03:00 does not score because someone polled at
+	// 07:00, and one that left at 23:00 is not silenced by a
+	// poll after midnight.
+	local := b.leave.In(cfg.loc)
 	if h := local.Hour(); h < 6 {
 		return
 	}

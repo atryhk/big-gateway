@@ -191,10 +191,17 @@ func cgroupMemoryLimit() int64 {
 // 128 MiB, ceiling 160 MiB). Below the floor the core heap
 // fraction drops to 0.28 and connections halve; the connector
 // share drops with it instead of staying at the 128 MiB tier's
-// 20 MiB. An explicit low-memory profile on a larger panel
-// scales up to a 32 MiB cap rather than pinning the connector to
-// the small-panel budget; an unreadable limit keeps the 128 MiB
-// tier value, which is the profile the operator asked for.
+// 20 MiB. Above the ceiling the profile is explicit-only, and
+// every cap stays at the top low-memory tier -- core heap
+// (lowMemHeapCap), 48 connections, 2 Ps here -- so the
+// connector heap caps at the same tier's 20 MiB instead of
+// scaling with the panel (the old limit/8-to-32 MiB rule was
+// the档内不一致 hunt6 flagged). An unreadable limit keeps the
+// 128 MiB tier value, which is the profile the operator asked
+// for. Small-tier arithmetic with the core floor
+// (lowMemMinHeapTarget 20.06 MiB): 48 MiB panel = 20.06 core +
+// 12 tunnel soft limits; 64 MiB the same 32.06; 71 MiB the
+// same, where the core previously got no limit at all.
 func tunnelMemLimit(limit int64) int64 {
 	switch {
 	case limit <= 0:
@@ -203,13 +210,8 @@ func tunnelMemLimit(limit int64) int64 {
 		return 12 << 20
 	case limit < 128<<20:
 		return 16 << 20
-	case limit <= 160<<20:
-		return 20 << 20
 	default:
-		if scaled := limit / 8; scaled < 32<<20 {
-			return scaled
-		}
-		return 32 << 20
+		return 20 << 20
 	}
 }
 
@@ -243,6 +245,16 @@ var (
 	// two connectors at once.
 	gen  int
 	done chan struct{}
+	// stopPendingDone/stopPendingGen track a cf_stop whose
+	// connector had not exited when the bounded inline wait
+	// gave up, so state() can say "stopping" instead of the
+	// dishonest "idle" while the old connector is still
+	// leaving (and still holds the redirected stdio).
+	// stopRestoreArmedGen dedupes the async restore goroutine
+	// across repeated waits for the same generation.
+	stopPendingDone     chan struct{}
+	stopPendingGen      int
+	stopRestoreArmedGen int
 	// buildInfoOnce guards the build_info gauge registration: see
 	// registerBuildInfoOnce.
 	buildInfoOnce sync.Once
@@ -1185,20 +1197,47 @@ func clearHostState() {
 
 // cfStopWait bounds how long cf_stop waits inline for the
 // connector to exit before handing the stdio restore to a
-// goroutine. A var so tests can shrink it.
-var cfStopWait = 5 * time.Second
+// goroutine and reporting the stop as still pending (rc 2,
+// state "stopping"). One second, not five: callers have held
+// relay locks across cf_stop (core off path, classic
+// relay_lock), and a graceful connector exit that needs longer
+// than this is exactly the case the pending state exists for --
+// start() still waits on the same done channel before
+// double-running, and drain keeps forwarding the game's lines
+// meanwhile. A var so tests can shrink it.
+var cfStopWait = 1 * time.Second
 
-//export cf_stop
-func cf_stop() C.int {
+// cfStopBegin is the non-blocking half of cf_stop: latch the
+// stopped state, clear the publishable hostname, close the
+// quit channel. It never waits for the connector to exit, so
+// it is safe under a caller's lock; cfStopWaitFor is the
+// bounded, interruptible-by-timeout half to run unlocked.
+// already=true means nothing was running or started (a repeat
+// stop, possibly while an earlier stop is still pending --
+// state() keeps saying "stopping" for that one).
+func cfStopBegin() (doneCh chan struct{}, oldGen int, wasRunning, already bool) {
 	mu.Lock()
 	q := quit
+	wasRunning = running
+	oldGen = gen
+	if q == nil && !wasRunning && !started {
+		// Repeat/never-started stop: do not bump gen, or a
+		// still-pending earlier stop would stop reading as
+		// "stopping" (its pending record keys off gen-1).
+		mu.Unlock()
+		clearHostState()
+		restoreStdioIfGen(oldGen)
+		return nil, oldGen, false, true
+	}
 	quit = nil
-	wasRunning := running
 	running = false
 	started = false
-	oldGen := gen
 	gen++
-	doneCh := done
+	doneCh = done
+	if wasRunning && doneCh != nil {
+		stopPendingDone = doneCh
+		stopPendingGen = oldGen
+	}
 	mu.Unlock()
 
 	// Clear the publishable hostname with the stop: leaving it set
@@ -1208,44 +1247,99 @@ func cf_stop() C.int {
 
 	if q == nil && !wasRunning {
 		restoreStdioIfGen(oldGen)
-		return 1
+		return nil, oldGen, false, true
 	}
 	// Order is load-bearing: closeQuit first, then wait for the
 	// connector to actually exit, then restore stdio. Restoring
 	// before the exit put its shutdown logging on the real
-	// console. The inline wait is bounded (graceful shutdown can
-	// take the upstream grace period, and callers hold their
-	// relay locks across cf_stop); on timeout the restore moves
-	// to a generation-tagged goroutine so a restart that takes
-	// the descriptors over is never restored over, and start()
-	// restores any leftover redirect before installing its own.
+	// console.
 	if q != nil {
 		closeQuit(q)
 	}
-	if wasRunning && doneCh != nil {
-		select {
-		case <-doneCh:
-			restoreStdioIfGen(oldGen)
-		case <-time.After(cfStopWait):
-			// Slow exit: restore ONLY when the
-			// connector actually leaves. The old
-			// 40s unconditional restore put fd 1/2
-			// back while a still-running connector
-			// kept writing -- its shutdown output
-			// landed on the real console. While we
-			// wait, drain keeps forwarding the
-			// game's own lines, and start() waits
-			// on the same done channel, so a
-			// restart cannot double-run.
-			go func() {
-				<-doneCh
-				restoreStdioIfGen(oldGen)
-			}()
-		}
-	} else {
-		restoreStdioIfGen(oldGen)
+	return doneCh, oldGen, wasRunning, false
+}
+
+func clearStopPending(doneCh chan struct{}, oldGen int) {
+	mu.Lock()
+	if stopPendingDone == doneCh && stopPendingGen == oldGen {
+		stopPendingDone = nil
 	}
-	return 0
+	mu.Unlock()
+}
+
+// cfStopWaitFor waits up to timeout for a begun stop to finish
+// exiting. Returns 0 when the connector has left and stdio is
+// restored, 2 when the wait timed out and the exit is still
+// pending (restore armed on a generation-tagged goroutine, so
+// a restart that takes the descriptors over is never restored
+// over; start() also restores any leftover redirect before
+// installing its own). The timeout is the caller's choice --
+// 0 polls -- which is what makes the stop interruptible for
+// lock-holding callers instead of a fixed inline stall.
+func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int {
+	if doneCh == nil {
+		restoreStdioIfGen(oldGen)
+		return 0
+	}
+	select {
+	case <-doneCh:
+		clearStopPending(doneCh, oldGen)
+		restoreStdioIfGen(oldGen)
+		return 0
+	case <-time.After(timeout):
+	}
+	// Slow exit: restore ONLY when the connector actually
+	// leaves. An unconditional timer restore put fd 1/2 back
+	// while a still-running connector kept writing -- its
+	// shutdown output landed on the real console.
+	mu.Lock()
+	arm := stopRestoreArmedGen != oldGen
+	if arm {
+		stopRestoreArmedGen = oldGen
+	}
+	mu.Unlock()
+	if arm {
+		go func() {
+			<-doneCh
+			clearStopPending(doneCh, oldGen)
+			restoreStdioIfGen(oldGen)
+		}()
+	}
+	return 2
+}
+
+//export cf_stop
+func cf_stop() C.int {
+	doneCh, oldGen, wasRunning, already := cfStopBegin()
+	if already {
+		return 1
+	}
+	if !wasRunning {
+		// Self-dead connector: nothing to wait for, cf_stop is
+		// the stdio-restore path.
+		restoreStdioIfGen(oldGen)
+		return 0
+	}
+	return C.int(cfStopWaitFor(doneCh, oldGen, cfStopWait))
+}
+
+// stopPending reports whether a begun stop's connector is
+// still exiting. The generation check keeps a stale record
+// from a superseded stop (a newer start has since bumped gen
+// past it) from claiming the current connector is stopping.
+func stopPending() bool {
+	mu.Lock()
+	doneCh, pendingGen, curGen := stopPendingDone, stopPendingGen, gen
+	mu.Unlock()
+	if doneCh == nil || pendingGen+1 != curGen {
+		return false
+	}
+	select {
+	case <-doneCh:
+		return false
+	default:
+		return true
+	}
 }
 
 // hostReady is the publishable hostname: known AND registered.
@@ -1385,6 +1479,11 @@ func state() string {
 	hostMu.Unlock()
 
 	switch {
+	case !runningNow && stopPending():
+		// cf_stop begun, connector still exiting: not idle,
+		// not stopped-clean. Callers polling for a restart
+		// window must not read this as "gone".
+		return "stopping"
 	case runningNow && h != "":
 		return "up"
 	case runningNow && known:

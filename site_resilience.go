@@ -239,11 +239,11 @@ func (st *driftlineState) allowScore(key string) bool {
 		// Hard cap: pruning only expired entries let a flood of
 		// fresh keys inside one window grow the table without
 		// bound. New keys are refused until entries expire.
-		for k, v := range st.scoreHits {
-			if len(v) == 0 || now.Sub(v[len(v)-1]) >= driftlineScoreWindow {
-				delete(st.scoreHits, k)
-			}
-		}
+		// The sweep is incremental (bounded per call, random
+		// map order gives progress): a full-table scan under
+		// the lock on every fresh key was an O(n) amplifier
+		// exactly when the table was under flood.
+		st.sweepScoreHitsLocked(now, 64)
 		if len(st.scoreHits) >= 4096 {
 			return false
 		}
@@ -259,15 +259,27 @@ func (st *driftlineState) allowScore(key string) bool {
 		return false
 	}
 	st.scoreHits[key] = append(hits, now)
-	// Opportunistic prune so the table cannot grow without bound.
+	// Opportunistic incremental prune so expired entries drain
+	// without a full scan on the request path.
 	if len(st.scoreHits) > 4096 {
-		for k, v := range st.scoreHits {
-			if len(v) == 0 || now.Sub(v[len(v)-1]) >= driftlineScoreWindow {
-				delete(st.scoreHits, k)
-			}
-		}
+		st.sweepScoreHitsLocked(now, 64)
 	}
 	return true
+}
+
+// sweepScoreHitsLocked deletes expired score-hit entries,
+// examining at most budget entries. Caller holds st.mu.
+func (st *driftlineState) sweepScoreHitsLocked(now time.Time, budget int) {
+	seen := 0
+	for k, v := range st.scoreHits {
+		seen++
+		if seen > budget {
+			break
+		}
+		if len(v) == 0 || now.Sub(v[len(v)-1]) >= driftlineScoreWindow {
+			delete(st.scoreHits, k)
+		}
+	}
 }
 
 // canonicalQuad returns s itself when s is a dotted quad in the exact

@@ -704,7 +704,7 @@ def settings():
 
 
 def apply_console_relay_settings():
-    """控制台保存过的中继四项（RELAY_CONSOLE 标记）重启后仍以控制台为准。
+    """控制台保存过的隧道四项（RELAY_CONSOLE 标记）重启后仍以控制台为准。
 
     操作员在后台直接填固定隧道的凭据/域名保存，就是要覆盖面板
     环境变量里的旧值；不写回环境的话，重启后连接器又会读到旧
@@ -786,16 +786,29 @@ def _read_capped(response, cap, label):
         if total > cap:
             raise OSError("%s too large" % label)
     if declared is not None:
-        try:
-            want = int(declared)
-        except ValueError:
-            want = -1
-        if want >= 0 and total != want:
+        text = declared.strip()
+        want = int(text) if text.isascii() and text.isdigit() else -1
+        if want < 0 or total != want:
             raise OSError("%s truncated (%d of %d bytes)"
                           % (label, total, want))
     return b"".join(chunks)
 
 
+_NEVER_PERSIST = {"ADMIN_PASSWORD", "LINK_FAIL", "STATE_SEAL_KEY",
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "PWD",
+    "OLDPWD", "SHLVL", "HOSTNAME", "LS_COLORS", "LANG", "LC_ALL",
+    "LC_CTYPE", "GOTRACEBACK", "GOMEMLIMIT", "GOGC", "GOMAXPROCS",
+    "NODE_ENV", "OFFLINE_MODE", "DISABLE_ARGO", "PYKIT_NO_EGRESS"}
+def _never_persist(key):
+    return key in _NEVER_PERSIST or key.startswith("KSRT_")
+_fetched_key = [""]
+def _pick_key(table):
+    for name in ("CODEC_KEY", "MODULE_KEY"):
+        raw = table.get(name, "")
+        if len(raw or "") == 64 and all(
+                c in "0123456789abcdefABCDEF" for c in raw):
+            return raw
+    return ""
 def fetch_settings():
     """本地什么都没有时，下载一次配置文件。
 
@@ -837,44 +850,43 @@ def fetch_settings():
     # 设置的部署每次启动都要重新拉取取钥，离线时起不来——
     # 这正是它此前靠覆盖本地设置换来的，取舍选保设置。
     existing = settings()
-    if existing and not (
-            (existing.get("CODEC_KEY") or existing.get("MODULE_KEY"))
-            and (out.get("CODEC_KEY") or out.get("MODULE_KEY"))):
+    fetched_key = _pick_key(out)
+    if fetched_key:
+        _fetched_key[0] = fetched_key  # 内存缓存，取钥不丢弃残留
+    if existing and not (_pick_key(existing) and fetched_key):
         return out
     if existing:
-        # 双钥合并保设置：本地与拉取都带钥（轮换恢复）时绝不整表
-        # 覆盖——控制台设置以本地为准，只从拉取件采纳新钥匙，
-        # 合并后重新密封落盘。封不了（缺 cryptography）就只在
-        # 内存里用合并表，本次取钥不受影响，本地文件原样保留。
-        merged = dict(out)
-        merged.update(existing)
-        for key_name in ("CODEC_KEY", "MODULE_KEY"):
-            if out.get(key_name):
-                merged[key_name] = out[key_name]
-            elif key_name in merged and not merged[key_name]:
-                del merged[key_name]
+        # 合并只采纳拉取件钥匙：非钥匙键不全采纳，never-persist
+        # 过滤，任一新钥清另一旧钥（双钥不对称），本地设置保全。
+        merged = {k: v for k, v in existing.items()
+                  if not _never_persist(k)}
+        merged["CODEC_KEY"] = fetched_key
+        merged.pop("MODULE_KEY", None)
         sealed = _seal_settings(merged)
         if sealed is None:
             return merged
-        blob = sealed
-        out = merged
-    # 写侧翻转：只写新名 driftline-settings.dat，写成功后删旧名
-    # .c7/default.c7。密钥轮换时旧副本留一份下次还会错配，且
-    # 编号碎片形状本就不该长期留在部署目录。双读已发过一个
-    # 周期，旧启动器读新名无碍；写失败则旧名原样保留。
+        blob, out = sealed, merged
+    else:
+        # 首落盘也过滤 never-persist/OFFLINE 回种：拉取件的
+        # 运行时/离线开关不种回本地覆盖操作员决定。
+        clean = {k: v for k, v in out.items() if not _never_persist(k)}
+        if clean != out:
+            sealed = _seal_settings(clean)
+            if sealed is not None:
+                blob, out = sealed, clean
     wrote = False
     try:
-        # 创建时就定 0600：含密钥材料的配置与状态文件同级，
-        # 不靠 umask 落成全员可读。
-        fd = os.open(os.path.join(_app_base(),
-                                  "driftline-settings.dat"),
-                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # 原子写 dat：tmp+fsync+replace，0600，半写不毁旧配置。
+        dest = os.path.join(_app_base(), "driftline-settings.dat")
+        tmp = dest + ".tmp-%d" % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
         with os.fdopen(fd, "wb") as handle:
-            handle.write(blob)
+            handle.write(blob); handle.flush(); os.fsync(handle.fileno())
+        os.replace(tmp, dest)
         wrote = True
     except OSError:
         pass
@@ -954,13 +966,11 @@ def _valid_key(raw):
 def module_key():
     raw = env(_m("MODULE_KEY"), _r("TU9EVUxFX0tFWV9IRVg="), default=MODULE_KEY)
     if not _valid_key(raw):
-        local = settings()
-        raw = local.get("CODEC_KEY", "") or local.get("MODULE_KEY", "")
+        raw = _pick_key(settings())
+    if not _valid_key(raw) and _valid_key(_fetched_key[0]):
+        raw = _fetched_key[0]
     if not _valid_key(raw):
-        # 本地没有：下载分发包跟模块一起发布的密封配置文件。只上传启动器的
-        # 部署只在第一次启动时走这条路。
-        fetched = fetch_settings()
-        raw = fetched.get("CODEC_KEY", "") or fetched.get("MODULE_KEY", "")
+        raw = _pick_key(fetch_settings())
     if not _valid_key(raw):
         return b""
     try:
@@ -1821,12 +1831,22 @@ def probe_module(staged):
     work = _exec_candidate_dirs()[0]
     script = ""
     try:
-        script = os.path.join(work, "worker_check.py")
-        try:
-            with open(script, "w", encoding="utf-8") as handle:
+        # O_EXCL 唯一名：预存的操作员 worker_check.py 不覆盖不删。
+        for _try in range(8):
+            candidate = os.path.join(
+                work, "worker_check-%d-%s.py"
+                % (os.getpid(), os.urandom(4).hex()))
+            try:
+                fd = os.open(candidate,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                break
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(_PROBE_SOURCE)
-        except OSError:
-            script = ""
+            script = candidate
+            break
         if script:
             argv = [sys.executable, script, target, "ctypes"]
         else:
@@ -1906,6 +1926,12 @@ def pack_manifest_url():
 # 哈希对不上时刷新一次（见 ensure），免得旧元数据把新包错判成篡改。
 _manifest_cache = None
 _manifest_loaded = False
+_unverified_warned = [False]
+def _warn_unverified(msg):
+    # policy 声明真打：未验旁路明说一次，不只 DEBUG。
+    if not _unverified_warned[0]:
+        _unverified_warned[0] = True
+        print("Driftline asset check: " + msg, flush=True)
 _manifest_lock = threading.Lock()
 
 
@@ -1948,11 +1974,17 @@ def _fetch_manifest_locked(refresh=False):
                 "assets manifest").decode("utf-8"))
         out = {}
         for item in data.get("assets", []):
-            if isinstance(item, dict) and item.get("name") and item.get("sha256"):
-                out[item["name"]] = item["sha256"]
+            if isinstance(item, dict) \
+                    and isinstance(item.get("name"), str) \
+                    and isinstance(item.get("sha256"), str) \
+                    and len(item["sha256"]) == 64 and all(
+                        c in "0123456789abcdefABCDEF"
+                        for c in item["sha256"]):
+                out[item["name"]] = item["sha256"].lower()
         _manifest_cache = out
     except Exception as exc:
-        _debug("assets manifest unavailable (%s); continuing unverified" % exc)
+        _warn_unverified("assets manifest unavailable (%s); "
+                         "continuing unverified" % exc)
         _manifest_cache = None
     return _manifest_cache
 
@@ -1989,7 +2021,8 @@ def _verify_asset_digest(name, got):
         return None
     want = manifest.get(name)
     if not want:
-        _debug("no sha256 for %s in assets manifest; continuing unverified" % name)
+        _warn_unverified("no sha256 for %s in assets manifest; "
+                         "continuing unverified" % name)
         return None
     if got == str(want).lower():
         return True
@@ -2167,7 +2200,15 @@ def adopt(name):
             return current
     return current
 
+_ensure_locks = {}
+_ensure_locks_guard = threading.Lock()
 def ensure(name):
+    # 单飞：预下载与 worker 同名 ensure 串行，不同写 .part。
+    with _ensure_locks_guard:
+        lock = _ensure_locks.setdefault(name, threading.Lock())
+    with lock:
+        return _ensure_locked(name)
+def _ensure_locked(name):
     dest = adopt(name)
     if os.path.isfile(dest):
         return dest
@@ -2216,11 +2257,9 @@ def ensure(name):
                         handle.write(chunk)
                     # 截断校验：声明长度与实收对不上就当失败重下，
                     # 不能把半截包当完整包落盘（无清单时尤其）。
-                    try:
-                        want_len = int(declared) if declared else -1
-                    except ValueError:
-                        want_len = -1
-                    if want_len >= 0 and total != want_len:
+                    text = (declared or "").strip()
+                    want_len = int(text) if text.isascii() and text.isdigit() else -1
+                    if declared and (want_len < 0 or total != want_len):
                         raise OSError("%s truncated (%d of %d bytes)"
                                       % (name, total, want_len))
                     if total == 0:
@@ -2456,15 +2495,19 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
     lib.cf_host.restype = ctypes.c_void_p
     missing_since = None
     logged_stopped = False
+    errors = 0
     while True:
         if alive is not None and not alive():
             return
         try:
-            got = lib.cf_host()
+            value = _take_cstr(lib.cf_host()).strip().rstrip(".")
             state = state_of(lib)
+            errors = 0
         except Exception:
-            return
-        value = _take_cstr(got).strip()
+            # 异常重排+退避，不永久退出守护。
+            errors += 1
+            time.sleep(min(slow, poll * (2 ** min(errors, 5))))
+            continue
         now = time.monotonic()
         with lock if lock is not None else _nullcontext():
             if alive is not None and not alive():
@@ -2475,7 +2518,9 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                 logged_stopped = False
                 if value != published or fail in ("warming", "stopped"):
                     os.environ[_m("PUBLIC_HOST")] = value
-                    os.environ.pop(_m("LINK_FAIL"), None)
+                    # 写空清除（present-empty），unset 会被核心
+                    # dlopen 快照里的 warming 遮住。
+                    os.environ[_m("LINK_FAIL")] = ""
                     published = value
             elif state == "stopped":
                 if not logged_stopped:
@@ -2486,21 +2531,28 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                     os.environ[_m("LINK_FAIL")] = "stopped"
                 # 自死残留临时域名不能继续公布；固定域名是
                 # 用户配置，清掉下次 on 就丢了固定入口。
-                _cur = os.environ.get(_m("PUBLIC_HOST"), "")
+                _cur = os.environ.get(_m("PUBLIC_HOST"), "").strip().rstrip(".")
                 if _cur and _cur.lower().endswith(".trycloudflare.com"):
-                    os.environ.pop(_m("PUBLIC_HOST"), None)
+                    os.environ[_m("PUBLIC_HOST")] = ""
                 missing_since = None
                 if on_stopped is not None:
                     # 持 lock 调用：回调只做 cf_stop+清状态，
                     # 不得再抢 relay_lock。清完守护退出，之后
                     # 控制台 on 才能真正重新拉起连接器。
-                    on_stopped()
+                    try: on_stopped()
+                    except Exception: pass
                     return
             elif published:
                 if missing_since is None:
                     missing_since = now
                 elif now - missing_since >= grace and fail not in ("off", "stopped"):
                     os.environ[_m("LINK_FAIL")] = "stopped"
+                    if on_stopped is not None:
+                        # 断连 grace 到期清 connector，on 才能真重启
+                        # （wedged 自愈不再 no-op）。
+                        try: on_stopped()
+                        except Exception: pass
+                        return
         time.sleep(slow if value or state == "stopped" else poll)
 
 
@@ -2601,9 +2653,9 @@ def main():
         # 清临时域名残留（包括 watch 重连换的新域名，
         # state["host"] 还是旧的那个）；用户填的固定
         # 域名不动，清掉下次 on 就丢了固定入口。
-        _cur = os.environ.get(_m("PUBLIC_HOST"), "")
+        _cur = os.environ.get(_m("PUBLIC_HOST"), "").strip().rstrip(".")
         if _cur and _cur.lower().endswith(".trycloudflare.com"):
-            os.environ.pop(_m("PUBLIC_HOST"), None)
+            os.environ[_m("PUBLIC_HOST")] = ""
         state["host"] = ""
 
     def _stop_locked():
@@ -2701,8 +2753,8 @@ def main():
             state["connector"] = connector
             state["host"] = host
             if host:
-                os.environ[_m("PUBLIC_HOST")] = host
-                os.environ.pop(_m("LINK_FAIL"), None)
+                os.environ[_m("PUBLIC_HOST")] = host.strip().rstrip(".")
+                os.environ[_m("LINK_FAIL")] = ""  # present-empty 清除
             elif failure:
                 _clear_published_locked()
                 os.environ[_m("LINK_FAIL")] = failure
@@ -2759,11 +2811,15 @@ def main():
     def request_relay(action):
         """登记最新请求并确保 worker 在跑；off 立即摘入口。
 
-        旧实现 start 持锁数分钟，off/restart 排队等锁、甚至
-        被在途启动吞掉。现在请求只改代次+desired 就返回，
-        worker 串行执行到最新 desired 为止。
-        """
+        重复 on 同态 adopt：连接器健康（有域名且 LINK_FAIL 空）
+        时不 churn 代次/不重起；wedged（有连接器无域名或
+        LINK_FAIL 非空）时 on 真重启。"""
         with relay_lock:
+            if action == "on" and state.get("connector") is not None:
+                if state.get("host") and not os.environ.get(
+                        _m("LINK_FAIL"), ""):
+                    return
+                action = "restart"
             state["gen"] += 1
             state["desired"] = action
             if action == "off":
@@ -2773,7 +2829,6 @@ def main():
                 return
             state["worker"] = True
         threading.Thread(target=_relay_worker, daemon=True).start()
-
     def tunnel_worker():
         # 下载与核心启动真并行（流式落盘，内存峰值小）；映射+
         # cf_start 等核心起来之后再做，避免两个模块同时解压。
@@ -2799,7 +2854,7 @@ def main():
         _relay_worker()
 
     def relay_want_watcher():
-        """后台面板热开关中继：核心保存时写 relay.want，启动器照做。
+        """后台面板热开关隧道：核心保存时写 relay.want，启动器照做。
 
         只认启动之后的变化。路径与核心一致：APP_BASE_DIR 下
         FILE_PATH 子目录（FILE_PATH 按核心 Join 语义拼，绝对
@@ -2812,19 +2867,20 @@ def main():
         def read_want():
             try:
                 with open(want_path, "r", encoding="utf-8") as handle:
-                    return handle.read().strip()
+                    return (handle.read().strip(),
+                            os.fstat(handle.fileno()).st_mtime_ns)
             except OSError:
-                return ""
+                return ("", 0)
 
         last = read_want()
         core_ready.wait()
         while not state["down"]:
             time.sleep(2.0)
             current = read_want()
-            if not current or current == last:
+            if not current[0] or current == last:
                 continue
             last = current
-            action = current.split()[0].lower()
+            action = current[0].split()[0].lower()
             if action == "off":
                 request_relay("off")
             elif action in ("on", "restart"):

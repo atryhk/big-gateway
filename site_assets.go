@@ -95,17 +95,26 @@ func materializeArenaAssets(baseDir string) {
 		write(name, body)
 	}
 	// Gallery pictures land beside the other assets so the disk
-	// listing matches the served library byte for byte. Drawing
-	// all twelve serially before listen cost ~350 ms of startup.
-	// Workers are capped by memory tier: one on low-memory (each
+	// listing matches the served library byte for byte. A disk
+	// copy already matching the expected hash is left alone
+	// WITHOUT drawing first: redrawing all twelve to discover
+	// nothing changed delayed listen on every restart. Workers
+	// are capped by memory tier: one on low-memory (each
 	// in-flight picture holds a full RGBA canvas, and four at
 	// once on a 128 MB box spiked RSS at the worst moment --
 	// startup), two otherwise. Still synchronous: the disk
 	// listing must agree with the served library from the first
-	// request, not eventually.
+	// request, not eventually. Low-memory tiers evict each
+	// picture after writing instead of keeping the whole
+	// library resident for a page nobody may open.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, galleryMaterializeWorkers())
 	for i := range galleryItems {
+		slug := galleryItems[i].Slug
+		if galleryDiskCurrent(slug,
+			filepath.Join(dir, "gallery", slug+".png")) {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(slug string) {
@@ -116,7 +125,15 @@ func materializeArenaAssets(baseDir string) {
 				return // never materialize an empty picture
 			}
 			write(filepath.Join("gallery", slug+".png"), data)
-		}(galleryItems[i].Slug)
+			if !lowMemWarmupAllowed() {
+				// Low-memory or undecided boot: the disk copy
+				// materializes (listing agreement) but the
+				// picture is not retained resident; the next
+				// request regenerates it. Only a decided
+				// roomy boot pre-warms the cache.
+				galleryEvict(slug)
+			}
+		}(slug)
 	}
 	wg.Wait()
 }

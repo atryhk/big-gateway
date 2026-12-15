@@ -61,41 +61,163 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
-// execEnvironValue reads one name from the kernel's exec-time
-// environ block. A panel variable is there; a value the classic
-// launcher setenv'd after exec (its LOW_MEM pre-write) is not --
-// it exists only in the live libc block.
-func execEnvironValue(key string) string {
+// execEnvironLookup reads one name from the kernel's exec-time
+// environ block. A panel variable is there; a value a launcher
+// setenv'd after exec (its LOW_MEM pre-write, or its 1/0
+// normalisation of a panel spelling) is not -- it exists only in
+// the live libc block. readable=false means the block could not
+// be read at all, which is NOT evidence of absence: callers that
+// distinguish panel variables from launcher publishes must fail
+// closed (panel-managed) on it.
+func execEnvironLookup(key string) (value string, readable bool) {
 	raw, err := os.ReadFile("/proc/self/environ")
 	if err != nil {
-		return ""
+		return "", false
 	}
 	for _, entry := range strings.Split(string(raw), "\x00") {
 		k, v, found := strings.Cut(entry, "=")
 		if found && k == key {
-			return strings.TrimSpace(v)
+			return strings.TrimSpace(v), true
 		}
+	}
+	return "", true
+}
+
+// launcherPublishedLowMemEvidence reports whether the live
+// LOW_MEM value is a launcher's pre-write rather than a panel
+// variable. Strong evidence is required, all three legs:
+//
+//   - the exec-time block is readable AND carries no non-empty
+//     LOW_MEM (an empty panel value is "auto", the same as
+//     absent; any other spelling -- true/off/128/garbage -- is a
+//     panel decision the launcher merely normalised to 1/0, and
+//     normalising it must not unlock the console field or let a
+//     console value override the panel);
+//   - the live value is the canonical 1/0 a launcher publishes;
+//   - it equals the decision derived without it
+//     (tier/settings/cgroup), so a stray setenv that disagrees
+//     with every other layer stays an explicit operator value.
+//
+// Only-RESOURCE_TIER=strict is the canonical true case: no
+// exec LOW_MEM, live 1, derived true. Panel LOW_MEM=true with a
+// console/tier/cgroup decision that also derives true is the
+// canonical false case the old "absent or different" test got
+// wrong.
+func launcherPublishedLowMemEvidence(execVal string, execReadable bool, liveVal string, derived bool) bool {
+	if !execReadable || strings.TrimSpace(execVal) != "" {
+		return false
+	}
+	if liveVal != "1" && liveVal != "0" {
+		return false
+	}
+	return (liveVal == "1") == derived
+}
+
+func launcherPublishedLowMem(execVal, liveVal string, derived bool) bool {
+	return launcherPublishedLowMemEvidence(execVal, true, liveVal, derived)
+}
+
+// lowMemSource names the layer that decided the boot profile.
+// The console (admin.go, A group) and the gallery warm-up
+// (gallery.go, C group) consume it through lowMemBootDecision /
+// lowMemDisplayValue / lowMemWarmupAllowed instead of
+// re-deriving provenance from the live environ, where a
+// launcher/core publish is indistinguishable from a panel
+// variable by value alone.
+type lowMemSource string
+
+const (
+	lowMemSourcePanel        lowMemSource = "panel"         // exec LOW_MEM, parseable
+	lowMemSourcePanelGarbage lowMemSource = "panel-garbage" // exec LOW_MEM, unparseable: blocks lower layers, cgroup decides
+	lowMemSourcePanelTier    lowMemSource = "panel-tier"    // exec RESOURCE_TIER strict/roomy
+	lowMemSourceConsole      lowMemSource = "console"       // settings LOW_MEM
+	lowMemSourceConsoleTier  lowMemSource = "console-tier"  // settings RESOURCE_TIER
+	lowMemSourceCgroup       lowMemSource = "cgroup"        // automatic
+)
+
+// Boot decision record, written once by lowMemWanted (the
+// tuneRuntime call) and read by the console/gallery interfaces
+// below. lowMemDecidedAtomic is the happens-before edge for
+// goroutines that start before tuneRuntime (gallery init):
+// lowMemMode itself is a plain bool assigned by tuneRuntime
+// after lowMemWanted returns, so early readers must use
+// lowMemModeReady, not lowMemMode.
+var (
+	lowMemBootOn         bool
+	lowMemBootExplicit   bool
+	lowMemBootSource     lowMemSource
+	lowMemBootPanelValue string // canonical 1/0 for panel source, else ""
+	lowMemDecidedAtomic  atomic.Bool
+	lowMemOnAtomic       atomic.Bool
+)
+
+func recordLowMemBoot(on, explicit bool, source lowMemSource, panelValue string) {
+	lowMemBootOn, lowMemBootExplicit = on, explicit
+	lowMemBootSource, lowMemBootPanelValue = source, panelValue
+	lowMemOnAtomic.Store(on)
+	lowMemDecidedAtomic.Store(true)
+}
+
+// lowMemBootDecision is the recorded boot decision for the
+// console: on/explicit/source. Before tuneRuntime it reports
+// the zero value with source "".
+func lowMemBootDecision() (on, explicit bool, source lowMemSource) {
+	return lowMemBootOn, lowMemBootExplicit, lowMemBootSource
+}
+
+// lowMemPanelManaged reports whether a panel LOW_MEM (parseable
+// or garbage) owns the field: the console must show it locked
+// and a console save must not pretend to override it. A panel
+// RESOURCE_TIER does not manage the LOW_MEM field itself (the
+// tier field carries that lock); it only outranks a console
+// LOW_MEM at boot, which the tier display makes visible.
+func lowMemPanelManaged() bool {
+	return lowMemBootSource == lowMemSourcePanel ||
+		lowMemBootSource == lowMemSourcePanelGarbage
+}
+
+// lowMemDisplayValue is the LOW_MEM select value the console
+// should render ("", "1", "0" = auto/on/off), given the
+// settings-layer value and whether the layer carries the key
+// at all. Panel-managed always shows the panel decision;
+// otherwise a saved console value shows as saved (pending
+// restart); otherwise auto -- including the only-tier-strict
+// and cgroup-auto boots whose live environ LOW_MEM=1 is a
+// publish, not an operator choice of "on" for this field.
+func lowMemDisplayValue(savedValue string, savedSet bool) string {
+	if lowMemPanelManaged() {
+		return lowMemBootPanelValue
+	}
+	if savedSet {
+		if v, set := parseLowMemRaw(savedValue); set {
+			if v {
+				return "1"
+			}
+			return "0"
+		}
+		return ""
 	}
 	return ""
 }
 
-// launcherPublishedLowMem reports whether the live LOW_MEM value
-// is the classic launcher's pre-write rather than a panel
-// variable: canonical 1/0 spelling, absent or different in the
-// exec-time block, and equal to the decision the core derives
-// without it (tier/settings/cgroup). A panel LOW_MEM that
-// happens to agree with the derived decision is in the exec
-// block and stays panel-managed.
-func launcherPublishedLowMem(execVal, liveVal string, derived bool) bool {
-	if liveVal != "1" && liveVal != "0" {
-		return false
-	}
-	if execVal == liveVal {
-		return false
-	}
-	return (liveVal == "1") == derived
+// lowMemModeReady is the race-safe early read for goroutines
+// started before tuneRuntime: decided=false until lowMemWanted
+// has run, so callers wait/retry instead of reading the
+// not-yet-assigned lowMemMode as "roomy".
+func lowMemModeReady() (on, decided bool) {
+	return lowMemOnAtomic.Load(), lowMemDecidedAtomic.Load()
+}
+
+// lowMemWarmupAllowed gates optional boot work that retains
+// memory (gallery pre-generation): only a decided roomy boot
+// may pre-warm; low-memory and undecided both refuse, so the
+// caller defers and re-checks rather than warming blind.
+func lowMemWarmupAllowed() bool {
+	on, decided := lowMemModeReady()
+	return decided && !on
 }
 
 const (
@@ -233,24 +355,38 @@ func lowMemDecision(saved map[string]string) (on, explicit, publish bool) {
 // from tier/settings so the console field stays editable and a
 // console change can actually take effect next boot.
 func lowMemDecisionMode(saved map[string]string, ignoreEnvLowMem bool) (on, explicit, publish bool) {
+	on, explicit, publish, _ = lowMemDecisionSource(saved, ignoreEnvLowMem)
+	return on, explicit, publish
+}
+
+// lowMemDecisionSource is lowMemDecisionMode plus provenance.
+// Garbage spellings keep one口径 across core/launcher/tunnel:
+// a garbage env LOW_MEM blocks every lower layer and falls
+// back to cgroup auto (source panel-garbage, not explicit);
+// garbage in lower layers (console LOW_MEM, either
+// RESOURCE_TIER) is simply not a decision and the next layer
+// speaks. The tunnel runtime mirrors the env half
+// (lowMemDecisionTier): garbage LOW_MEM blocks the tier there
+// too, and console decisions reach it via the publish below.
+func lowMemDecisionSource(saved map[string]string, ignoreEnvLowMem bool) (on, explicit, publish bool, source lowMemSource) {
 	if raw := bootEnvRaw("LOW_MEM"); raw != "" && !ignoreEnvLowMem {
 		if v, set := parseLowMemRaw(raw); set {
-			return v, true, false
+			return v, true, false, lowMemSourcePanel
 		}
 		// 环境里写了看不懂的值：按旧口径退回自动，不让控制台
 		// 的值悄悄顶替一个操作员以为生效了的面板变量。
-		return false, false, false
+		return false, false, false, lowMemSourcePanelGarbage
 	}
 	if v, set := parseResourceTierRaw(bootEnvRaw("RESOURCE_TIER")); set {
-		return v, true, true
+		return v, true, true, lowMemSourcePanelTier
 	}
 	if v, set := parseLowMemRaw(saved["LOW_MEM"]); set {
-		return v, true, true
+		return v, true, true, lowMemSourceConsole
 	}
 	if v, set := parseResourceTierRaw(saved["RESOURCE_TIER"]); set {
-		return v, true, true
+		return v, true, true, lowMemSourceConsoleTier
 	}
-	return false, false, false
+	return false, false, false, lowMemSourceCgroup
 }
 
 // lowMemExplicit 解析显式低内存决定（环境 + 控制台 settings）。
@@ -401,12 +537,14 @@ func lowMemWanted(limit int64) bool {
 		if !derivedExplicit {
 			derived = limit > 0 && limit <= lowMemCeiling
 		}
-		if launcherPublishedLowMem(execEnvironValue("LOW_MEM"), live, derived) {
+		execVal, execReadable := execEnvironLookup("LOW_MEM")
+		if launcherPublishedLowMemEvidence(execVal, execReadable, live, derived) {
 			ignoreEnvLowMem = true
 			noteSelfPublishedEnv("LOW_MEM", live)
 		}
 	}
-	if on, explicit, publish := lowMemDecisionMode(saved, ignoreEnvLowMem); explicit {
+	on, explicit, publish, source := lowMemDecisionSource(saved, ignoreEnvLowMem)
+	if explicit {
 		if publish {
 			// For the tunnel runtime only; recording the
 			// publish keeps the console LOW_MEM field editable
@@ -419,21 +557,83 @@ func lowMemWanted(limit int64) bool {
 				noteSelfPublishedEnv("LOW_MEM", "0")
 			}
 		}
+		panelValue := ""
+		if source == lowMemSourcePanel {
+			if on {
+				panelValue = "1"
+			} else {
+				panelValue = "0"
+			}
+		}
+		recordLowMemBoot(on, true, source, panelValue)
 		return on
 	}
-	return limit > 0 && limit <= lowMemCeiling
+	auto := limit > 0 && limit <= lowMemCeiling
+	// source is cgroup, or panel-garbage (garbage panel value
+	// blocked the lower layers and cgroup decided): record it
+	// verbatim so the console can lock/show honestly.
+	recordLowMemBoot(auto, false, source, "")
+	return auto
 }
 
 // lowMemTier 把限额分成三档，返回堆比例 / GOGC / 连接上限。
 //
 // 三档的分界不是拍脑袋：96 MB 以下连核心镜像加启动器都快占满，
 // 128-160 MB 是“刚好够”的区间，160 MB 以上交回原来的分段表。
+const (
+	// lowMemHeapCap caps the core heap target at the top
+	// low-memory tier's value (0.34 x 160 MiB), however large
+	// the panel is. Explicit LOW_MEM=1 on a big machine is a
+	// request for the whole 128 MB profile -- 48 connections,
+	// 2 Ps, tunnel heap capped at the same tier (tunnelwrap
+	// tunnelMemLimit) -- so the heap must not keep scaling
+	// with the limit (0.34 x 512 MiB = 174 MiB of heap behind
+	// 48 connections was the档内不一致 hunt6 flagged).
+	lowMemHeapCap = lowMemCeiling * 34 / 100
+	// lowMemMinHeapTarget floors the small-tier heap target
+	// just above core.go's minHeapTarget gate (20 MiB: targets
+	// at or under it are not applied at all). Without the
+	// floor, 71 MiB x 0.28 = 19.88 MiB got NO GOMEMLIMIT --
+	// the smaller the machine, the less protection -- while
+	// 72 MiB got one. The floor is a soft limit, not a
+	// reservation: at 48 MiB it bounds GC instead of leaving
+	// the heap unbounded next to the tunnel's 12 MiB soft
+	// limit (48 MiB arithmetic: core 20.06 + tunnel 12 =
+	// 32.06 MiB of soft limits, the rest is images/launcher/
+	// stacks; such a panel is degraded/tunnel-skip territory,
+	// but bounded). If core.go's gate moves, move this too.
+	lowMemMinHeapTarget = (20 << 20) + (64 << 10)
+)
+
+// lowMemHeapTarget is the core GOMEMLIMIT target lowMemTier's
+// fraction produces for a limit, for arithmetic checks:
+// 48/64/71 MiB all floor at lowMemMinHeapTarget, 128 MiB is
+// 0.34x, and anything above the 160 MiB ceiling caps at
+// lowMemHeapCap. limit<=0 is the explicit-profile/no-cgroup
+// shape core.go sizes as 128 MiB.
+func lowMemHeapTarget(limit int64) int64 {
+	effective := limit
+	if effective <= 0 {
+		effective = lowMemHard
+	}
+	fraction, _, _ := lowMemTier(limit)
+	return int64(float64(effective) * fraction)
+}
+
 func lowMemTier(limit int64) (fraction float64, gogc int, conns int) {
 	switch {
 	case limit > 0 && limit < lowMemFloor:
-		return 0.28, 30, 24
+		fraction = 0.28
+		if int64(float64(limit)*fraction) <= 20<<20 {
+			fraction = float64(lowMemMinHeapTarget) / float64(limit)
+		}
+		return fraction, 30, 24
 	case limit > 0 && limit < lowMemHard:
 		return 0.30, 40, 32
+	case limit > lowMemCeiling:
+		// Explicit profile on a big panel: same tier as
+		// conn/GOMAXPROCS/tunnel caps, heap included.
+		return float64(lowMemHeapCap) / float64(limit), 50, 48
 	default:
 		return 0.34, 50, 48
 	}

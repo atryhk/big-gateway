@@ -82,6 +82,11 @@ type mediaRuntime struct {
 	// addHits bounds desk adds (each add probes upstream, so an
 	// unbounded add loop is an outbound fetch amplifier).
 	addHits []time.Time
+	// addMu serialises the commit half of mediaAdd (append +
+	// evict + persist + rollback). Probes still run parallel;
+	// without it one add's rollback restored a snapshot taken
+	// before a concurrent add succeeded, silently un-adding it.
+	addMu sync.Mutex
 	// Save debounce + write serialisation: stats used to marshal
 	// and write the whole state under rt.mu on every segment.
 	lastSave   time.Time
@@ -189,6 +194,15 @@ func (s *runtimeState) mediaLoad() *mediaState {
 				consoleLogPush("[warn] 媒体库恢复后回写失败：" + err.Error())
 			}
 			return rt.st
+		}
+		// Corrupt backup: quarantine it before minting a fresh
+		// key, whose first save would otherwise overwrite the
+		// only recovery copy.
+		bad := path + ".bak.bad-" +
+			strconv.FormatInt(time.Now().Unix(), 10)
+		if err := os.Rename(path+".bak", bad); err == nil {
+			_ = os.Chmod(bad, 0600)
+			consoleLogPush("[warn] 媒体库备份损坏，原件已隔离为 " + bad)
 		}
 	}
 	key := make([]byte, 32)
@@ -493,8 +507,22 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			loc := resp.Header.Get("Location")
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			// Bounded drain with a deadline: a slow-drip
+			// redirect body held the stream slot for the
+			// whole fetch context (6 h on the prog route).
+			drained := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard,
+					io.LimitReader(resp.Body, 64<<10))
+				close(drained)
+			}()
+			select {
+			case <-drained:
+			case <-time.After(mediaRedirectDrainTimeout):
+			case <-ctx.Done():
+			}
 			_ = resp.Body.Close()
+			<-drained
 			if loc == "" || hop == 5 {
 				return nil, "", fmt.Errorf("redirect limit")
 			}
@@ -519,6 +547,9 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 	}
 	return nil, "", fmt.Errorf("redirect limit")
 }
+
+// mediaRedirectDrainTimeout bounds draining a redirect body.
+var mediaRedirectDrainTimeout = 10 * time.Second
 
 // --- streaming --------------------------------------------------------
 
@@ -975,9 +1006,32 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 		}
 		_ = writeResponse(bw, req, 200, jsonContent, s.mediaStatsJSON(), nil, keep)
 	default:
-		s.writeError(bw, req, 404, keep)
+		// Method matrix, aligned with the retired forms and
+		// the rest of the cover: a known media route with the
+		// wrong method is a 405, an unknown path is a 404.
+		// (POST /media used to 404 here while POST /gallery
+		// 405'd in the same engine.)
+		if mediaKnownPath(path) {
+			s.writeError(bw, req, 405, keep)
+		} else {
+			s.writeError(bw, req, 404, keep)
+		}
 	}
 	return keep
+}
+
+// mediaKnownPath reports whether path is a media route shape
+// (any method), for the 405/404 split above.
+func mediaKnownPath(path string) bool {
+	switch path {
+	case "/media", "/media/enter", "/media/desk",
+		"/media/entry/rotate", "/media/add", "/media/img",
+		"/media/stats":
+		return true
+	}
+	return strings.HasPrefix(path, "/media/item/") ||
+		strings.HasPrefix(path, "/media/stream/") ||
+		strings.HasPrefix(path, "/media/hls/")
 }
 
 // mediaFacePage is the public /media face: what the library is
@@ -1142,7 +1196,10 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		}
 		// Drain a bounded prefix so a playlist body can confirm
 		// HLS even with a generic content type, then close.
-		prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		// Line-start scan to the sniff cap: 512 bytes of
+		// padding before #EXTM3U misclassified the item as
+		// prog and streamed the playlist raw.
+		_, sniffed, _ := mediaReadSniffPrefix(resp.Body, nil)
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return false
@@ -1164,8 +1221,7 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		item.Kind = mediaClassifyKind(ct, finalPath)
-		if strings.HasPrefix(strings.TrimSpace(
-			strings.TrimPrefix(string(prefix), "\ufeff")), "#EXTM3U") {
+		if sniffed {
 			item.Kind = "hls"
 		}
 		item.Unverified = false
@@ -1190,6 +1246,8 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 			item.Title = u.Hostname()
 		}
 	}
+	rt.addMu.Lock()
+	defer rt.addMu.Unlock()
 	rt.mu.Lock()
 	// Re-check dedupe after the probe: a concurrent add of the
 	// same (possibly redirected) URL wins, this one returns it.
@@ -1219,7 +1277,11 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 	}
 	// Snapshot before append+evict: rolling back only the new
 	// item on a persist failure used to lose whatever the
-	// eviction had just dropped, permanently.
+	// eviction had just dropped, permanently. The commit is
+	// serialised by addMu, so no concurrent add can be caught
+	// in the snapshot; a stats save may still have marshalled
+	// a newer generation containing this item, which the
+	// generation check below detects and re-persists corrected.
 	savedItems := append([]*mediaItem(nil), st.Items...)
 	st.Items = append(st.Items, item)
 	mediaEvictLocked(st)
@@ -1229,11 +1291,38 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		merr = s.mediaPersist(gen, raw)
 	}
 	if merr != nil {
-		// Roll back: an item that did not reach disk must not
-		// look added (it would vanish on restart).
+		// Roll back only this add: remove the new item and
+		// restore whatever its eviction dropped that is not
+		// back already. Restoring the whole snapshot used to
+		// un-add a concurrent successful add.
 		rt.mu.Lock()
-		st.Items = savedItems
+		kept := st.Items[:0]
+		for _, it := range st.Items {
+			if it.ID != item.ID {
+				kept = append(kept, it)
+			}
+		}
+		st.Items = kept
+		present := map[string]bool{}
+		for _, it := range st.Items {
+			present[it.ID] = true
+		}
+		for _, it := range savedItems {
+			if !present[it.ID] {
+				st.Items = append(st.Items, it)
+			}
+		}
+		mediaEvictLocked(st)
+		genChanged := rt.saveGen != gen
+		var gen2 int64
+		var raw2 []byte
+		if genChanged {
+			gen2, raw2, _ = s.mediaMarshalLocked(rt)
+		}
 		rt.mu.Unlock()
+		if genChanged && raw2 != nil {
+			_ = s.mediaPersist(gen2, raw2)
+		}
 		return nil, fmt.Errorf("状态保存失败，条目未添加：%v", merr)
 	}
 	cp := *item
@@ -1400,15 +1489,34 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		isPlaylist := mediaHLSIsPlaylist(ct, final, nil)
 		var prefix []byte
+		// Head probe only for a real ranged slice; an upstream
+		// ignoring Range answers 200 from byte 0 and that body
+		// is sniffed in place below (it used to stream raw).
 		if !isPlaylist && mediaRangeSkipsHead(req.headers["range"]) &&
 			resp.StatusCode == 206 && mediaGenericCT(ct) {
-			isPlaylist = s.mediaSniffPlaylist(ctx, item, item.URL, 0)
+			isPlaylist = s.mediaSniffPlaylist(ctx, cancel, item,
+				item.URL, 0)
 		}
-		if !isPlaylist && !mediaRangeSkipsHead(req.headers["range"]) {
-			prefix, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+		if !isPlaylist && (resp.StatusCode != 206 ||
+			!mediaRangeSkipsHead(req.headers["range"])) {
+			var sniffed bool
+			var sniffErr error
+			prefix, sniffed, sniffErr = mediaReadSniffPrefix(
+				resp.Body, cancel)
+			if sniffErr != nil && !sniffed {
+				_ = resp.Body.Close()
+				s.mediaRecord(mediaStat{At: start.Unix(), Item: id,
+					Kind: "prog", Entry: mediaEntryKind(s, req),
+					In:     int64(len(prefix)),
+					Ms:     time.Since(start).Milliseconds(),
+					Status: 502})
+				_ = writeResponse(bw, req, 502, plainContent,
+					[]byte("源站取回失败"), nil, keep)
+				return keep
+			}
 			resp.Body = io.NopCloser(io.MultiReader(
 				bytes.NewReader(prefix), resp.Body))
-			isPlaylist = mediaHLSIsPlaylist(ct, final, prefix)
+			isPlaylist = sniffed
 		}
 		if isPlaylist {
 			if prefix == nil {
@@ -1416,8 +1524,8 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 				return s.mediaHLSPlaylist(bw, req, keep, item,
 					item.URL, 0, exp)
 			}
-			return s.mediaHLSPlaylistResp(bw, req, keep, item, final,
-				0, exp, resp, start)
+			return s.mediaHLSPlaylistRespCancel(bw, req, keep, item,
+				final, 0, exp, resp, start, cancel)
 		}
 	}
 	defer resp.Body.Close()

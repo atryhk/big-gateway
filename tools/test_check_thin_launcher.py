@@ -23,6 +23,8 @@ class TestMemfdWhitelistGate(unittest.TestCase):
             for name in ("check_thin_launcher.py", "clean_engine.c",
                          "signing_policy.json"):
                 shutil.copy(ROOT / "tools" / name, root / "tools" / name)
+            for name in ("console_page.go", "console_text.go"):
+                shutil.copy(ROOT / name, root / name)
             if mutate:
                 thin = root / "launcher/python/thin/app.py"
                 thin.write_text(

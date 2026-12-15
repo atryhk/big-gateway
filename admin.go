@@ -42,7 +42,6 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -76,6 +75,27 @@ const (
 	relayWantName      = "relay.want"
 )
 
+// adminPathCollides reports whether two absolute paths are the
+// same or one nests under the other, in either direction: an
+// operator door above the subscription/hook/channel path swallows
+// it (adminScope matches the prefix first), and one below it is
+// swallowed by it.
+func adminPathCollides(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if !strings.HasPrefix(a, "/") {
+		a = "/" + a
+	}
+	if !strings.HasPrefix(b, "/") {
+		b = "/" + b
+	}
+	a = strings.TrimSuffix(a, "/")
+	b = strings.TrimSuffix(b, "/")
+	return a == b || strings.HasPrefix(a, b+"/") ||
+		strings.HasPrefix(b, a+"/")
+}
+
 // adminPathProblem reports why a configured ADMIN_PATH cannot be
 // the operator door ("" = usable). A colliding or malformed path
 // used to fail silently: the door simply never matched and the
@@ -92,9 +112,25 @@ func (s *runtimeState) adminPathProblem(v string) string {
 	if v == "" || v == "/" {
 		return "ADMIN_PATH 不能是根路径"
 	}
-	if strings.ContainsAny(v, " \\?#%") || strings.Contains(v, "//") ||
-		strings.Contains(v, "..") {
-		return "ADMIN_PATH 含非法字符"
+	if len(v) > 128 {
+		return "ADMIN_PATH 过长（最多 128 字符）"
+	}
+	// Strict charset: quotes/angle brackets/tab/CRLF in the path
+	// break the login-form href and header shapes the door is
+	// rendered into, and dot segments normalise away from the
+	// configured spelling so the door never matches.
+	for _, seg := range strings.Split(strings.TrimPrefix(v, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "ADMIN_PATH 含非法段（不要带 .、.. 或空段）"
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_' ||
+				c == '.' || c == '~') {
+				return "ADMIN_PATH 只能含字母、数字、-、_、.、~ 和 /"
+			}
+		}
 	}
 	first := strings.Split(strings.TrimPrefix(v, "/"), "/")[0]
 	switch first {
@@ -106,8 +142,16 @@ func (s *runtimeState) adminPathProblem(v string) string {
 	s.mu.RLock()
 	sub := strings.TrimLeft(s.subPath, "/")
 	s.mu.RUnlock()
-	if sub != "" && (v == "/"+sub || strings.HasPrefix(v, "/"+sub+"/")) {
+	if sub != "" && adminPathCollides(v, "/"+sub) {
 		return "ADMIN_PATH 与订阅路径冲突"
+	}
+	if hook := reachHookPath(s); hook != "" && adminPathCollides(v, hook) {
+		return "ADMIN_PATH 与业务接收路径冲突"
+	}
+	for _, ws := range reachWSPaths(s) {
+		if adminPathCollides(v, ws) {
+			return "ADMIN_PATH 与通道路径冲突"
+		}
 	}
 	return ""
 }
@@ -236,6 +280,7 @@ type adminSession struct {
 	scope   string
 	csrf    string
 	expires time.Time
+	seq     uint64
 }
 
 type adminGuard struct {
@@ -250,6 +295,12 @@ type adminGuard struct {
 	// passwords, zero 429s, 24 scrypt allocations).
 	inflight      map[string]int
 	inflightTotal int
+	// successes bounds successful-login rate per merged key: the
+	// failure budget alone let a known (default) password mint
+	// sessions without limit from one address.
+	successes map[string]*adminFailure
+	seq       uint64
+	lastSweep time.Time
 }
 
 type adminFailure struct {
@@ -259,9 +310,33 @@ type adminFailure struct {
 }
 
 var adminState = &adminGuard{
-	sessions: make(map[string]*adminSession),
-	failures: make(map[string]*adminFailure),
-	inflight: make(map[string]int),
+	sessions:  make(map[string]*adminSession),
+	failures:  make(map[string]*adminFailure),
+	inflight:  make(map[string]int),
+	successes: make(map[string]*adminFailure),
+}
+
+// Hard caps for the guard tables. A rotating-source flood used to
+// grow failures/sessions without bound inside their windows (the
+// sweep only dropped stale entries); at the cap new keys are
+// refused and the oldest sessions evicted, so memory stays flat
+// and established keys keep working.
+const (
+	adminMaxSessions   = 256
+	adminMaxFailures   = 4096
+	adminMaxSuccesses  = 4096
+	adminSuccessLimit  = 30
+	adminSuccessWindow = 10 * time.Minute
+)
+
+// adminMergeLockKey folds the two doors into one lockout bucket:
+// both doors share one password, so per-scope counters let an
+// attacker guess at the ordinary door's weaker rate and alternate
+// doors to wash the count.
+func adminMergeLockKey(key string) string {
+	key = strings.TrimSuffix(key, "|admin")
+	key = strings.TrimSuffix(key, "|secret")
+	return key
 }
 
 // adminLoginGlobalCap bounds concurrent verifications across all
@@ -272,22 +347,34 @@ const adminLoginGlobalCap = 8
 // false when the key is locked, its failure budget is already
 // fully reserved by in-flight attempts, or the global cap is
 // reached. The caller must call endLogin exactly once.
-// sweepFailuresLocked drops stale failure entries so the table
-// cannot grow without bound under a rotating-source flood. An
-// entry still inside its lock window is never swept.
+// sweepFailuresLocked drops stale failure/success entries so the
+// tables cannot grow without bound under a rotating-source flood.
+// An entry still inside its lock window is never swept. Sweeps are
+// rate-limited to one per second: a flood that keeps the table
+// full of fresh entries must not turn every login into a full scan.
 func (g *adminGuard) sweepFailuresLocked(now time.Time) {
-	if len(g.failures) <= 1024 {
+	if len(g.failures) <= 1024 && len(g.successes) <= 1024 {
 		return
 	}
+	if now.Sub(g.lastSweep) < time.Second {
+		return
+	}
+	g.lastSweep = now
 	for k, f := range g.failures {
 		if now.Sub(f.last) > time.Hour && !now.Before(f.lockedUntil) {
 			delete(g.failures, k)
+		}
+	}
+	for k, f := range g.successes {
+		if now.Sub(f.last) > adminSuccessWindow {
+			delete(g.successes, k)
 		}
 	}
 }
 
 func (g *adminGuard) beginLogin(key, scope string) bool {
 	limit, _ := adminLockLimit(scope)
+	key = adminMergeLockKey(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sweepFailuresLocked(time.Now())
@@ -295,6 +382,9 @@ func (g *adminGuard) beginLogin(key, scope string) bool {
 		g.inflight = make(map[string]int)
 	}
 	f := g.failures[key]
+	if f == nil && len(g.failures) >= adminMaxFailures {
+		return false // hard cap: refuse new keys, keep known ones
+	}
 	if f != nil && time.Now().Before(f.lockedUntil) {
 		return false
 	}
@@ -314,6 +404,7 @@ func (g *adminGuard) beginLogin(key, scope string) bool {
 }
 
 func (g *adminGuard) endLogin(key string) {
+	key = adminMergeLockKey(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.inflight[key] > 0 {
@@ -322,6 +413,35 @@ func (g *adminGuard) endLogin(key string) {
 	if g.inflightTotal > 0 {
 		g.inflightTotal--
 	}
+}
+
+// recordSuccess counts one successful login against the per-key
+// success budget; false means the budget (or the table cap for a
+// new key) is exhausted and no session may be minted.
+func (g *adminGuard) recordSuccess(key string) bool {
+	key = adminMergeLockKey(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sweepFailuresLocked(time.Now())
+	if g.successes == nil {
+		g.successes = make(map[string]*adminFailure)
+	}
+	f := g.successes[key]
+	if f == nil || time.Since(f.last) > adminSuccessWindow {
+		if f == nil && len(g.successes) >= adminMaxSuccesses {
+			return false
+		}
+		// last is the fixed window start, not the latest
+		// success: a sliding stamp would lock out a steady
+		// legitimate login rhythm forever.
+		f = &adminFailure{last: time.Now()}
+		g.successes[key] = f
+	}
+	if f.count >= adminSuccessLimit {
+		return false
+	}
+	f.count++
+	return true
 }
 
 // Test seam: lockout delay is real in production, zero in tests.
@@ -333,29 +453,64 @@ var adminFailDelay = func(count int) {
 	time.Sleep(d)
 }
 
-func adminRandomToken() string {
+// adminRandRead is a test seam for the entropy failure path.
+var adminRandRead = rand.Read
+
+// adminRandomToken mints a session/CSRF token. An entropy failure
+// is an error, never a time-derived fallback: a guessable session
+// id is worse than a refused login.
+func adminRandomToken() (string, error) {
 	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
-		sum := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10)))
-		return hex.EncodeToString(sum[:24])
+	if _, err := adminRandRead(b); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(b), nil
 }
 
 func (g *adminGuard) newSession(scope string) (id string, sess *adminSession) {
-	id = adminRandomToken()
-	sess = &adminSession{scope: scope, csrf: adminRandomToken(),
-		expires: time.Now().Add(adminSessionIdle)}
+	id, err := adminRandomToken()
+	if err != nil {
+		return "", nil
+	}
+	csrf, err := adminRandomToken()
+	if err != nil {
+		return "", nil
+	}
 	g.mu.Lock()
-	// Opportunistic sweep so the table cannot grow without bound.
+	defer g.mu.Unlock()
+	if g.sessions == nil {
+		g.sessions = make(map[string]*adminSession)
+	}
+	// Incremental sweep: examine a bounded slice of the table per
+	// login instead of scanning it whole (the full scan made
+	// session minting O(n^2) under a default-password flood).
 	now := time.Now()
+	examined := 0
 	for k, v := range g.sessions {
+		if examined >= 32 {
+			break
+		}
+		examined++
 		if now.After(v.expires) {
 			delete(g.sessions, k)
 		}
 	}
+	// Hard cap: evict oldest-created until there is room. The
+	// scan is bounded by the cap itself.
+	for len(g.sessions) >= adminMaxSessions {
+		oldestID := ""
+		var oldestSeq uint64
+		for k, v := range g.sessions {
+			if oldestID == "" || v.seq < oldestSeq {
+				oldestID, oldestSeq = k, v.seq
+			}
+		}
+		delete(g.sessions, oldestID)
+	}
+	g.seq++
+	sess = &adminSession{scope: scope, csrf: csrf,
+		expires: now.Add(adminSessionIdle), seq: g.seq}
 	g.sessions[id] = sess
-	g.mu.Unlock()
 	return id, sess
 }
 
@@ -384,16 +539,15 @@ func (g *adminGuard) dropAllSessions() {
 	g.mu.Unlock()
 }
 
-// lockout limits: ordinary door 10 failures / 15 min, operator door
-// 5 failures / 60 min.
+// Lockout limit: 5 failures / 60 min on BOTH doors. The doors
+// share one password, so a weaker ordinary-door limit was simply
+// the guessing rate for the operator door too.
 func adminLockLimit(scope string) (int, time.Duration) {
-	if scope == "secret" {
-		return 5, 60 * time.Minute
-	}
-	return 10, 15 * time.Minute
+	return 5, 60 * time.Minute
 }
 
 func (g *adminGuard) locked(key, scope string) bool {
+	key = adminMergeLockKey(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	f := g.failures[key]
@@ -402,10 +556,14 @@ func (g *adminGuard) locked(key, scope string) bool {
 
 func (g *adminGuard) recordFailure(key, scope string) int {
 	limit, lockFor := adminLockLimit(scope)
+	key = adminMergeLockKey(key)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.sweepFailuresLocked(time.Now())
 	f := g.failures[key]
+	if f == nil && len(g.failures) >= adminMaxFailures {
+		return limit // hard cap: new key refused, max delay
+	}
 	if f == nil || time.Since(f.last) > time.Hour {
 		f = &adminFailure{}
 		g.failures[key] = f
@@ -420,6 +578,7 @@ func (g *adminGuard) recordFailure(key, scope string) int {
 }
 
 func (g *adminGuard) clearFailures(key string) {
+	key = adminMergeLockKey(key)
 	g.mu.Lock()
 	delete(g.failures, key)
 	g.mu.Unlock()
@@ -660,9 +819,56 @@ var adminPersistMu sync.Mutex
 var environSnapshotMu sync.Mutex
 var environSnapshotKeys = map[*runtimeState]map[string]bool{}
 
+// environSnapshotValues keeps the snapshot copy of the bounded
+// console-owned family names (and their aliases) as it was at
+// snapshot time, before the settings/profile layers overwrote
+// envOverrides. Key presence alone cannot tell a panel copy from
+// a console value that later replaced it in the merged view:
+// heal adopted the stock copy, and the panel-token record read
+// "-" for a late-setenv token the scrub had already removed from
+// the live environ. Values make both judgements exact.
+var environSnapshotValues = map[*runtimeState]map[string]string{}
+
+// profileSnapshotValues is the same record for the launcher
+// profile layer (classic file-header / advanced defaults blob),
+// which loadProfileLocked merges over the settings layer with no
+// provenance at all. The loader must call noteProfileSnapshotKeys
+// with the entries it applied (core.go); until it does, heal's
+// newly-owned guard is the profile defence.
+var profileSnapshotValues = map[*runtimeState]map[string]string{}
+
+// snapshotValueKey bounds which names get a value record: the
+// three console-owned families plus their alias spellings.
+func snapshotValueKey(name string) bool {
+	switch name {
+	case "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE",
+		"ARGO_AUTH", "TUNNEL_TOKEN", "ARGO_DOMAIN",
+		"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API",
+		"NOTIFY_NAME", "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_NOTIFY",
+		"TG_API_BASE", "INSTANCE_NAME",
+		"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+		"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL",
+		"HONEYPOT_TOKEN", "SUB_TOKEN":
+		return true
+	}
+	return false
+}
+
 func noteEnvironSnapshotKeys(s *runtimeState, keys map[string]bool) {
 	if s == nil || len(keys) == 0 {
 		return
+	}
+	// Capture values before taking the registry lock. The caller
+	// (snapshotEnv) holds s.mu and envOverrides still holds the
+	// pure snapshot at this point; taking s.mu here would
+	// self-deadlock, and no other goroutine writes the map yet.
+	vals := make(map[string]string)
+	for k := range keys {
+		if snapshotValueKey(k) {
+			if v := strings.TrimSpace(s.envOverrides[k]); v != "" {
+				vals[k] = v
+			}
+		}
 	}
 	environSnapshotMu.Lock()
 	defer environSnapshotMu.Unlock()
@@ -674,12 +880,88 @@ func noteEnvironSnapshotKeys(s *runtimeState, keys map[string]bool) {
 	for k := range keys {
 		dst[k] = true
 	}
+	if len(vals) > 0 {
+		vdst := environSnapshotValues[s]
+		if vdst == nil {
+			vdst = make(map[string]string, len(vals))
+			environSnapshotValues[s] = vdst
+		}
+		for k, v := range vals {
+			vdst[k] = v
+		}
+	}
 }
 
 func (s *runtimeState) environSnapshotHas(name string) bool {
 	environSnapshotMu.Lock()
 	defer environSnapshotMu.Unlock()
 	return environSnapshotKeys[s][name]
+}
+
+func (s *runtimeState) environSnapshotValue(name string) (string, bool) {
+	environSnapshotMu.Lock()
+	defer environSnapshotMu.Unlock()
+	v, ok := environSnapshotValues[s][name]
+	return v, ok
+}
+
+// noteProfileSnapshotKeys records the profile-layer entries the
+// loader applied, for heal/filter provenance. Called by
+// loadProfileLocked (core.go) with the profile map it merged.
+func noteProfileSnapshotKeys(s *runtimeState, values map[string]string) {
+	if s == nil || len(values) == 0 {
+		return
+	}
+	environSnapshotMu.Lock()
+	defer environSnapshotMu.Unlock()
+	dst := profileSnapshotValues[s]
+	if dst == nil {
+		dst = make(map[string]string, len(values))
+		profileSnapshotValues[s] = dst
+	}
+	for k, v := range values {
+		if snapshotValueKey(k) && strings.TrimSpace(v) != "" {
+			dst[k] = strings.TrimSpace(v)
+		}
+	}
+}
+
+func (s *runtimeState) profileSnapshotValue(name string) (string, bool) {
+	environSnapshotMu.Lock()
+	defer environSnapshotMu.Unlock()
+	v, ok := profileSnapshotValues[s][name]
+	return v, ok
+}
+
+// sourceCopyValue reports whether v is exactly a non-settings
+// source copy for key: the boot environ snapshot (any spelling),
+// the launcher profile layer (any spelling), or the live environ
+// (any spelling, self-published excluded). Such a value in the
+// merged view is stock, not a console decision, and neither
+// filter nor heal may seal it under a console ownership marker.
+func (s *runtimeState) sourceCopyValue(key, v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, name := range settingsKeyNames(key) {
+		if sv, ok := s.environSnapshotValue(name); ok && sv == v {
+			return true
+		}
+		if pv, ok := s.profileSnapshotValue(name); ok && pv == v {
+			return true
+		}
+		if environValueOf(name) == v && !isSelfPublishedEnv(name, v) {
+			return true
+		}
+	}
+	// Snapshot presence without a captured value (a name noted
+	// before value capture existed): exact-name presence is
+	// still a panel copy claim heal must not adopt.
+	if _, captured := s.environSnapshotValue(key); !captured &&
+		s.environSnapshotHas(key) {
+		return true
+	}
+	return false
 }
 
 // envClearedKeys records names this process deliberately unset
@@ -994,11 +1276,11 @@ func readSettingsLayer(path string) map[string]string {
 // entries, and a settings-sourced ADMIN_PASSWORD (an environ one
 // stays live -- it is the operator's current password source, it
 // just never reaches disk).
-func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (kept map[string]string, purgeMemory []string, relayOwned, rotationOwned, notifyOwned bool, stripped []string) {
+func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (kept map[string]string, purgeMemory []string, relayOwned, rotationOwned, notifyOwned, escape bool, stripped []string) {
 	relayOwned = layer["RELAY_CONSOLE"] == "1" || updates["RELAY_CONSOLE"] == "1" || s.relayConsoleOwned()
 	// A genuine fresh-panel-token escape retires the whole
 	// rotated set on this persist; the burned fingerprints stay.
-	escape := s.rotationEscape(layer, updates)
+	escape = s.rotationEscape(layer, updates)
 	rotationOwned = !escape && (layer["ACCESS_TOKEN_ROTATED"] == "1" ||
 		updates["ACCESS_TOKEN_ROTATED"] == "1" || s.rotationOwned())
 	notifyOwned = layer["NOTIFY_CONSOLE"] == "1" || updates["NOTIFY_CONSOLE"] == "1" || s.notifyConsoleOwned()
@@ -1049,7 +1331,7 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 		case v != "" && ((relayNewly && relayConsoleKey(k)) ||
 			(notifyNewly && notifyConsoleKey(k)) ||
 			(rotationNewly && rotationKey(k))) &&
-			s.envSourceLayer(k) == "env":
+			(s.envSourceLayer(k) == "env" || s.sourceCopyValue(k, v)):
 			stripped = append(stripped, k)
 			// The in-memory copy is the stock settings value,
 			// not the panel snapshot: once the marker lands it
@@ -1087,7 +1369,23 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 			kept[k] = v
 		}
 	}
-	return kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, stripped
+	if escape {
+		// Retire the rotated set completely: empty tombstones
+		// press the panel's old decoy/grace values, which
+		// otherwise resurrect the moment the rotated entries
+		// are purged (the panel variable is still there).
+		// ACCESS_TOKEN itself gets no tombstone -- the fresh
+		// panel token is the live credential now. A key this
+		// save explicitly sets wins over its tombstone.
+		for _, k := range []string{"ACCESS_TOKEN_PREV",
+			"ACCESS_TOKEN_PREV_UNTIL", "ACCESS_TOKEN_PREV2",
+			"ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN"} {
+			if _, inUpdates := updates[k]; !inUpdates {
+				kept[k] = ""
+			}
+		}
+	}
+	return kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, escape, stripped
 }
 
 // healSettingsLayer restores the bounded set of settings-owned
@@ -1147,29 +1445,35 @@ func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayO
 		if (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED" || k == "NOTIFY_CONSOLE") && v != "1" {
 			continue
 		}
-		// Never heal a value that is exactly what the live
-		// environ carries: memory is a merged view, and an
-		// ownership marker alone does not prove the in-memory
-		// copy came from settings rather than the panel
-		// snapshot. Sealing the panel copy is the original bug
-		// arriving through the heal path.
-		if v != "" && environValueOf(k) == v && !isSelfPublishedEnv(k, v) {
+		// Never heal a stock copy: a value identical to the boot
+		// environ snapshot, the launcher profile layer or the
+		// live environ (any spelling) is panel/profile stock
+		// the merged view happens to hold, not a console value
+		// the disk lost. This is the filter's ownership guard
+		// applied to the heal path, which used to bypass it
+		// whenever the environ had been scrubbed after the
+		// snapshot (late-setenv / classic file-header shape).
+		if s.sourceCopyValue(k, v) {
 			continue
 		}
-		// Same guard across alias spellings: a panel alias value
-		// mirrored into memory under the canonical name is still
-		// a panel copy, not a console value to heal.
-		aliasCopy := false
-		if v != "" {
+		// A secret identical to a compiled/launcher default is
+		// likewise stock: sealing it would pin the default
+		// into settings and override later default rotation.
+		switch k {
+		case "TUNNEL_SECRET", "PUBLIC_HOST", "NOTIFY_TOKEN",
+			"NOTIFY_CHAT", "NOTIFY_API", "ACCESS_TOKEN",
+			"ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2",
+			"HONEYPOT_TOKEN", "ADMIN_PASSWORD_HASH":
+			stock := false
 			for _, name := range settingsKeyNames(k) {
-				if name != k && environValueOf(name) == v &&
-					!isSelfPublishedEnv(name, v) {
-					aliasCopy = true
+				if dv, ok := buildDefaultValue(name); ok &&
+					strings.TrimSpace(dv) == v {
+					stock = true
 				}
 			}
-		}
-		if aliasCopy {
-			continue
+			if stock {
+				continue
+			}
 		}
 		if k == "PUBLIC_HOST" && isTempRelayHost(v) {
 			continue
@@ -1218,11 +1522,58 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 	}
 	path := filepath.Join(baseDir, "driftline-settings.dat")
 	layer := readSettingsLayer(path)
-	kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, stripped :=
+	kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, escape, stripped :=
 		s.filterSettingsLayer(layer, updates)
 	strippedSet := make(map[string]bool, len(stripped))
 	for _, k := range stripped {
 		strippedSet[k] = true
+	}
+	// Ownership taken by THIS persist: untouched family entries
+	// whose live source is the panel/profile must not heal back
+	// from memory either -- the filter stripped the disk copy,
+	// and memory holds the same stock value when the disk layer
+	// never carried it (snapshot/profile/classic-header shape).
+	{
+		newly := map[string]bool{}
+		if updates["RELAY_CONSOLE"] == "1" && layer["RELAY_CONSOLE"] != "1" &&
+			!s.relayConsoleOwned() {
+			for _, k := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET",
+				"PUBLIC_HOST", "TUNNEL_MODE"} {
+				newly[k] = true
+			}
+		}
+		if updates["NOTIFY_CONSOLE"] == "1" && layer["NOTIFY_CONSOLE"] != "1" &&
+			!s.notifyConsoleOwned() {
+			for _, k := range []string{"NOTIFY_ON", "NOTIFY_TOKEN",
+				"NOTIFY_CHAT", "NOTIFY_API", "NOTIFY_NAME"} {
+				newly[k] = true
+			}
+		}
+		if !escape && updates["ACCESS_TOKEN_ROTATED"] == "1" &&
+			layer["ACCESS_TOKEN_ROTATED"] != "1" && !s.rotationOwned() {
+			for _, k := range []string{"ACCESS_TOKEN", "ACCESS_TOKEN_PREV",
+				"ACCESS_TOKEN_PREV_UNTIL", "ACCESS_TOKEN_PREV2",
+				"ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN"} {
+				newly[k] = true
+			}
+		}
+		if len(newly) > 0 {
+			s.mu.RLock()
+			mem := make(map[string]string, len(newly))
+			for k := range newly {
+				mem[k] = strings.TrimSpace(s.envOverrides[k])
+			}
+			s.mu.RUnlock()
+			for k := range newly {
+				if _, touched := updates[k]; touched {
+					continue
+				}
+				if s.envSourceLayer(k) == "env" ||
+					s.sourceCopyValue(k, mem[k]) {
+					strippedSet[k] = true
+				}
+			}
+		}
 	}
 	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned, notifyOwned, strippedSet)
 	for k, v := range updates {
@@ -1251,8 +1602,25 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 			delete(s.envOverrides, k)
 		}
 		for _, k := range purgeMemory {
-			if _, inUpdates := updates[k]; !inUpdates {
+			if _, inUpdates := updates[k]; inUpdates {
+				continue
+			}
+			if escape && tombstoneSettingsKey(k) && k != "ACCESS_TOKEN" {
+				// Escape tombstone in memory too: deleting the
+				// entry would let the panel decoy/grace value
+				// straight back into the merged view.
+				s.envOverrides[k] = ""
+			} else {
 				delete(s.envOverrides, k)
+			}
+		}
+		if escape {
+			for _, k := range []string{"ACCESS_TOKEN_PREV",
+				"ACCESS_TOKEN_PREV_UNTIL", "ACCESS_TOKEN_PREV2",
+				"ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN"} {
+				if _, inUpdates := updates[k]; !inUpdates {
+					s.envOverrides[k] = ""
+				}
 			}
 		}
 		for k, v := range updates {
@@ -1441,6 +1809,14 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 	rest := strings.TrimPrefix(req.path, base)
 	ipKey := s.adminLockKey(req, scope)
 	sess := adminState.session(adminCookieValue(req), scope)
+	if body.tooLarge && req.method == "POST" {
+		// Oversized body: the stored bytes are a truncated
+		// prefix (chunked) or nothing (content-length).
+		// Parsing either would silently save a partial form
+		// and report success; refuse the whole request.
+		return s.adminWrite(bw, req, 413, adminPage("请求过大",
+			"<p class=\"err\">表单过大，未保存任何设置。</p>"), nil, keep)
+	}
 
 	switch {
 	case rest == "/login" && req.method == "POST":
@@ -1460,9 +1836,18 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			return s.adminWrite(bw, req, 401, adminPage("登录",
 				"<p class=\"err\">口令不正确。</p>"+adminLoginForm(base)), nil, keep)
 		}
+		if !adminState.recordSuccess(ipKey) {
+			adminState.endLogin(ipKey)
+			return s.adminWrite(bw, req, 429, adminPage("登录",
+				"<p class=\"err\">登录过于频繁，请稍后再试。</p>"), nil, keep)
+		}
 		adminState.clearFailures(ipKey)
 		adminState.endLogin(ipKey)
 		id, _ := adminState.newSession(scope)
+		if id == "" {
+			return s.adminWrite(bw, req, 500, adminPage("登录",
+				"<p class=\"err\">会话创建失败，请重试。</p>"), nil, keep)
+		}
 		return s.adminWrite(bw, req, 303, adminPage("已登录", "<p>正在进入后台…</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case rest == "/logout" && req.method == "POST":
@@ -1503,11 +1888,23 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 		if !s.adminCSRFOK(sess, form) {
 			return s.adminWrite(bw, req, 403, adminPage("已拒绝", "<p class=\"err\">表单已过期，请刷新重试。</p>"), nil, keep)
 		}
+		// Current-password guessing here is the same guessing as
+		// login (a stolen/default session must not get an
+		// unlimited oracle): same merged lockout bucket.
+		if !adminState.beginLogin(ipKey, scope) {
+			return s.adminWrite(bw, req, 429, adminPage("修改管理员口令",
+				"<p class=\"err\">尝试次数过多，请稍后再试。</p>"), nil, keep)
+		}
 		if !s.checkAdminPassword(form.Get("current_password")) {
+			n := adminState.recordFailure(ipKey, scope)
+			adminState.endLogin(ipKey)
+			adminFailDelay(n)
 			return s.adminWrite(bw, req, 403, adminPage("修改管理员口令",
 				"<p class=\"err\">当前口令不正确。</p>"+
 					adminPasswordForm(base, sess.csrf)), nil, keep)
 		}
+		adminState.clearFailures(ipKey)
+		adminState.endLogin(ipKey)
 		pw := form.Get("new_password")
 		if len(pw) < 8 || pw == adminDefaultPassword {
 			return s.adminWrite(bw, req, 400, adminPage("修改管理员口令",
@@ -1528,6 +1925,10 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 		consoleLogPush("[ok] 管理员口令已修改，全部会话已踢掉")
 		adminState.dropAllSessions()
 		id, _ := adminState.newSession(scope)
+		if id == "" {
+			return s.adminWrite(bw, req, 500, adminPage("已修改",
+				"<p class=\"err\">口令已修改，但会话创建失败，请重新登录。</p>"), nil, keep)
+		}
 		return s.adminWrite(bw, req, 303, adminPage("已修改", "<p>口令已修改。</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case (rest == "" || rest == "/") && (req.method == "GET" || req.method == "HEAD"):
@@ -1560,8 +1961,12 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			consoleLogPush("[ok] 控制台配置已保存")
 		}
 		if err != nil {
+			msg := err.Error()
+			if !strings.Contains(msg, "未保存") {
+				msg += "（未保存）"
+			}
 			return s.adminWrite(bw, req, 500, adminPage("保存失败",
-				"<p class=\"err\">保存失败："+html.EscapeString(err.Error())+"</p>"), nil, keep)
+				"<p class=\"err\">保存失败："+html.EscapeString(msg)+"</p>"), nil, keep)
 		}
 		loc := base + "?saved=1"
 		if restart {
@@ -1656,7 +2061,7 @@ func adminFields(scope string) []adminField {
 			{"DNS_FINAL", "出口 DNS", "text", nil, "节点出口解析用的 DNS（如 1.1.1.1、udp:1.1.1.1 或 https:1.1.1.1）；留空自动。重启后生效。", true},
 			{"AS_TAG", "节点地区标签", "text", nil, "订阅节点名地区标签，填 0 关闭自动探测；留空自动。保存即刷新订阅。", false},
 			{"NOTIFY_API", "通知接口", "text", nil, "通知接口基地址（自建反代时填）；留空官方。保存即生效。", false},
-			{"UUID", "节点身份 UUID", "secret", nil, "全部节点共用身份（v4 UUID）；改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
+			{"UUID", "节点身份 UUID", "secret", nil, "全部节点共用身份（v4 UUID）；身份持久保存、不能清除，换身份直接填新 UUID。改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
 			{"DEBUG_LOG", "调试日志", "select", []string{"", "1", "0"}, "详细诊断日志开关；排查问题时开。重启后生效。", true},
 		}
 	}
@@ -1697,6 +2102,26 @@ func (s *runtimeState) adminFieldValue(f adminField) string {
 		}
 	}
 	v := strings.TrimSpace(s.getEnv(f.key, ""))
+	if f.key == "LOW_MEM" {
+		// Display口径 lives in lowmem.go: panel-managed shows
+		// the panel decision, a saved console value shows as
+		// saved, and our own environ publish (derived tier)
+		// shows auto instead of pinning itself on save.
+		s.mu.RLock()
+		baseDir := s.baseDir
+		s.mu.RUnlock()
+		if baseDir != "" {
+			layer := readSettingsLayer(filepath.Join(baseDir, "driftline-settings.dat"))
+			saved, savedSet := layer["LOW_MEM"]
+			return lowMemDisplayValue(saved, savedSet)
+		}
+		if lowMemPanelManaged() {
+			return lowMemDisplayValue("", false)
+		}
+		if v != "" && isSelfPublishedEnv(f.key, v) {
+			return ""
+		}
+	}
 	if f.key == "CONN_LIMIT" && v != "" && isSelfPublishedEnv(f.key, v) {
 		// Derived tier value we published ourselves: show the
 		// field as unset (placeholder explains the default)
@@ -1730,7 +2155,7 @@ func (s *runtimeState) cleanSettingsIfContaminated() error {
 		baseDir = s.resolveBaseDir()
 	}
 	layer := readSettingsLayer(filepath.Join(baseDir, "driftline-settings.dat"))
-	kept, purge, _, _, _, stripped := s.filterSettingsLayer(layer, nil)
+	kept, purge, _, _, _, _, stripped := s.filterSettingsLayer(layer, nil)
 	adminPersistMu.Unlock()
 	if len(layer) == len(kept) && len(purge) == 0 && len(stripped) == 0 {
 		same := true
@@ -2030,9 +2455,16 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 				html.EscapeString(val) + `" autocomplete="off"` + dis + `>` +
 				`<button type="button" class="revealbtn ghost">点开显示</button>` +
 				`<button type="button" class="copybtn ghost">复制</button></div>`)
-			if val != "" && !managed {
+			if val != "" && !managed && f.key != "UUID" {
+				clearLabel := "清除此秘密（保存后生效）"
+				switch f.key {
+				case "ACCESS_TOKEN":
+					clearLabel = "清除此秘密（保存后生效；清除后订阅不再需要令牌，拿到订阅地址即可拉取）"
+				case "HONEYPOT_TOKEN":
+					clearLabel = "清除此秘密（保存后生效；清除后诱饵停用，不再自动轮换告警）"
+				}
 				b.WriteString(`<label class="hint"><input type="checkbox" name="` +
-					f.key + `__clear" value="1"> 清除此秘密（保存后生效）</label>`)
+					f.key + `__clear" value="1"> ` + clearLabel + `</label>`)
 			}
 		default:
 			ph := ""
@@ -2214,6 +2646,15 @@ func (s *runtimeState) validateAdminFieldValue(f adminField, v string) (string, 
 				strings.HasPrefix(sp, p+"/")) {
 			return "", fmt.Errorf("订阅路径与后台路径冲突，请换一个")
 		}
+		if hook := reachHookPath(s); hook != "" &&
+			adminPathCollides("/"+p, hook) {
+			return "", fmt.Errorf("订阅路径与业务接收路径冲突，请换一个")
+		}
+		for _, ws := range reachWSPaths(s) {
+			if adminPathCollides("/"+p, ws) {
+				return "", fmt.Errorf("订阅路径与通道路径冲突，请换一个")
+			}
+		}
 		return p, nil
 	case "DNS_FINAL":
 		if t, srv, ok := parseDNSFinal(v); ok {
@@ -2345,7 +2786,12 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	// （bug-hunt P0-6）。applyRelayToggle 只驱动连接器，不重算 form。
 	reachKeys := []string{"NODE_TCP", "NODE_UDP",
 		"NODE_WS", "NODE_HOST", "NODE_PORT", "DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE",
-		"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST"}
+		"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST",
+		// Gate/channel keys rebuild the form on save too: a
+		// hot UDP/HY2/channel change used to wait for restart
+		// or an unrelated node save (bug-hunt6 team4/18).
+		"UDP_GAME", "UDP_MASK", "HY2_OBFS",
+		"CHANNEL_MODE", "CHANNEL_PROTOCOL"}
 	reachBefore := make(map[string]string, len(reachKeys))
 	for _, k := range reachKeys {
 		v := s.getEnv(k, "")
@@ -2358,7 +2804,18 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	updates := make(map[string]string)
 	restart := false
 	relayOn := s.tunnelRequested()
+	// Mode-aware request fact (heying caliber): TUNNEL_MODE=off
+	// means not requested even when a fixed pair is present, and
+	// quick/fixed means requested even without the pair. The
+	// plain tunnelRequested ignores the mode on small/big, which
+	// pinned TUNNEL_ENABLE=1 latently on a mode-off pair clear.
 	wasRequested := relayOn
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("TUNNEL_MODE", ""))) {
+	case "off", "none", "disabled":
+		wasRequested = false
+	case "quick", "fixed", "on":
+		wasRequested = !s.tunnelIntent().offline
+	}
 	for _, f := range adminFields(scope) {
 		if s.envManaged(f.key) && !relayConsoleKey(f.key) {
 			continue
@@ -2370,6 +2827,16 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 		v := strings.TrimSpace(raw[0])
 		if f.kind == "secret" && len(form[f.key+"__clear"]) > 0 &&
 			form[f.key+"__clear"][0] == "1" {
+			if f.key == "UUID" {
+				// Identity persists in the state file (.c4):
+				// clearing the settings entry only resurrects
+				// the same UUID at restart. Refuse honestly;
+				// changing identity means filling a new UUID.
+				return restart, fmt.Errorf("节点身份 UUID 不能清除（身份持久保存，清除后重启仍是原身份）；换身份请直接填新 UUID，未保存")
+			}
+			if v != "" && v != s.adminFieldCurrent(f) {
+				return restart, fmt.Errorf("%s 同时勾选清除又填了新值，二选一后重新保存，未保存", f.label)
+			}
 			// Explicit clear: empty alone means keep, so clearing
 			// a secret needs its own unambiguous signal.
 			updates[f.key] = ""
@@ -2523,7 +2990,15 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 				strings.EqualFold(strings.TrimSpace(s.getEnv("TUNNEL_MODE", "")), "fixed") {
 				updates["TUNNEL_MODE"] = "quick"
 			}
-			if wasRequested && !relayToggled {
+			explicitOff := false
+			switch strings.ToLower(strings.TrimSpace(updates["TUNNEL_MODE"])) {
+			case "off", "none", "disabled":
+				explicitOff = true
+			}
+			if envTruthy(updates["OFFLINE_MODE"]) {
+				explicitOff = true
+			}
+			if wasRequested && !relayToggled && !explicitOff {
 				updates["TUNNEL_ENABLE"] = "1"
 				relayOn = true
 				relayToggled = true
@@ -2557,7 +3032,7 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			// Record the panel token this console decision
 			// overrides, so only a genuinely fresh panel
 			// token can later hand ownership back.
-			if panel := panelAccessToken(); panel != "" {
+			if panel := s.panelAccessToken(); panel != "" {
 				updates["ACCESS_TOKEN_PANEL_FP"] = tokenFingerprint(panel)
 			} else {
 				updates["ACCESS_TOKEN_PANEL_FP"] = "-"
@@ -2579,7 +3054,14 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 				continue
 			}
 			if other, dup := seen[v]; dup {
-				return restart, fmt.Errorf("诱饵凭据与订阅令牌（含宽限旧令牌）不能相同（%s 与 %s 相同则诱饵不触发或旧令牌复活）", other, k)
+				// Only a duplicate this save touches refuses:
+				// untouched stock duplicates must not block
+				// unrelated edits forever.
+				_, touchedK := updates[k]
+				_, touchedOther := updates[other]
+				if touchedK || touchedOther {
+					return restart, fmt.Errorf("诱饵凭据与订阅令牌（含宽限旧令牌）不能相同（%s 与 %s 相同则诱饵不触发或旧令牌复活），未保存", other, k)
+				}
 			}
 			seen[v] = k
 			// All four token fields refuse a burned credential:
@@ -2590,7 +3072,14 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			// unrelated edits.
 			if tokenBurned(s, v) {
 				if _, changed := updates[k]; changed {
-					return restart, fmt.Errorf("该凭据已被安全轮换烧掉，不能再设回订阅令牌/宽限令牌/诱饵凭据，请换一个新令牌")
+					return restart, fmt.Errorf("该凭据已被安全轮换烧掉，不能再设回订阅令牌/宽限令牌/诱饵凭据，请换一个新令牌，未保存")
+				}
+				// Extending only the grace deadline resurrects a
+				// burned grace token just as surely as re-typing
+				// it: the paired UNTIL change is judged too.
+				if _, untilChanged := updates[k+"_UNTIL"]; untilChanged &&
+					(k == "ACCESS_TOKEN_PREV" || k == "ACCESS_TOKEN_PREV2") {
+					return restart, fmt.Errorf("该宽限令牌已被安全轮换烧掉，延长宽限截止会让它复活，未保存；请换一个新令牌")
 				}
 			}
 		}
@@ -2661,4 +3150,45 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 		}
 	}
 	return restart, nil
+}
+
+// channelRebuildRetry coalesces a channel/direct rebuild that
+// found the rebuild slot busy: one pending retry per state waits
+// for the slot and rebuilds with the then-current configuration,
+// instead of dropping the change until restart or the next save.
+var channelRebuildRetryMu sync.Mutex
+var channelRebuildPending = map[*runtimeState]bool{}
+var channelRebuildInterval = 500 * time.Millisecond
+var channelRebuildFn = func(s *runtimeState, live bool) {
+	s.rebuildArgoInbound(live)
+}
+
+func scheduleChannelRebuildRetry(s *runtimeState) {
+	channelRebuildRetryMu.Lock()
+	if channelRebuildPending[s] {
+		channelRebuildRetryMu.Unlock()
+		return
+	}
+	channelRebuildPending[s] = true
+	channelRebuildRetryMu.Unlock()
+	go func() {
+		defer func() {
+			channelRebuildRetryMu.Lock()
+			delete(channelRebuildPending, s)
+			channelRebuildRetryMu.Unlock()
+		}()
+		// Bounded wait (~5 minutes at the default interval): a
+		// rebuild slot stuck longer than that is a wedged
+		// engine, and the next save/refresh reconciles anyway.
+		for i := 0; i < 600; i++ {
+			time.Sleep(channelRebuildInterval)
+			if s.claimArgoRebuild() {
+				s.mu.RLock()
+				live := s.argoInboundLive
+				s.mu.RUnlock()
+				channelRebuildFn(s, live)
+				return
+			}
+		}
+	}()
 }

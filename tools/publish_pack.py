@@ -353,6 +353,36 @@ def launcher_update_keys(root: Path | None = None) -> list[set]:
     return sets
 
 
+def go_pubkey_sets(root: Path | None = None) -> list[set]:
+    """Go 引擎侧公钥表（releaseKeys / manifestPubKeys）集合。
+
+    G1 通电门（bug-hunt6 第15队）：启动器 UPDATE_KEYS 填了
+    钥、Go 侧 releaseKeys 漏填时，引擎清单验签仍是哈希-only，
+    两条渠道口径不一致。发布器对账：Go 表非空必须含签名
+    公钥；为空是已声明的空钥期（hash-only 明说），不拦但
+    在 sign_manifest 里打印声明。文件不存在（合影旧脚本
+    形态/临时副本）返回空集合同口径。
+    """
+    import re
+    root = root or Path(__file__).resolve().parent.parent
+    sets = []
+    for rel, pattern in (
+            ("net_verify.go",
+             r"(?ms)^var releaseKeys = \[\]string\{(.*?)\}"),
+            ("heying_manifest.go",
+             r"(?ms)^var manifestPubKeys = \[\]string\{(.*?)\}")):
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            sets.append(set())
+            continue
+        match = re.search(pattern, text)
+        block = match.group(1) if match else ""
+        sets.append(set(re.findall(
+            r"['\"]([A-Za-z0-9+/]{43}=)['\"]", block)))
+    return sets
+
+
 def derived_key_id(pub: bytes) -> str:
     """key_id 绑定公钥：前缀 + 公钥 sha256 指纹前 12 hex。
 
@@ -444,6 +474,19 @@ def sign_manifest(manifest, floor: int = 0):
     pub = ed25519_pubkey(seed)
     pub_b64 = base64.b64encode(pub).decode()
     allowlists = launcher_update_keys()
+    go_sets = go_pubkey_sets()
+    if any(allowed and pub_b64 not in allowed
+           for allowed in go_sets):
+        raise SystemExit(
+            "signing public key is not in the Go engine pubkey "
+            "allowlist (releaseKeys/manifestPubKeys); refusing "
+            "to publish (G1 key embedding must fill launcher "
+            "UPDATE_KEYS and Go releaseKeys in the same change)")
+    if not any(go_sets):
+        print("::warning::Go releaseKeys/manifestPubKeys empty "
+              "(declared hash-only era for the engine manifest "
+              "channel); launcher UPDATE_KEYS still enforced",
+              file=sys.stderr)
     if not all(pub_b64 in allowed for allowed in allowlists):
         raise SystemExit(
             "signing public key is not in both thin launchers' "

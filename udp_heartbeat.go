@@ -29,6 +29,7 @@ type udpHeartbeat struct {
 	requests int64
 	replies  int64
 	watching bool
+	watchGen int
 }
 
 var udpHeartbeats sync.Map // *runtimeState -> *udpHeartbeat
@@ -137,7 +138,21 @@ func (s *runtimeState) udpHeartbeatLoop(conn *net.UDPConn) {
 	for {
 		n, addr, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			return // closed by sync (form change) or fatal read error
+			// Honest state: if this loop's socket is still
+			// the recorded one, the listener is dead --
+			// clear it and record why, so status stops
+			// claiming to listen and the watcher rebinds.
+			// A socket sync/stop already replaced or
+			// cleared is a deliberate close, not an error.
+			h := s.heartbeat()
+			h.mu.Lock()
+			if h.conn == conn {
+				h.conn = nil
+				h.port = 0
+				h.err = "read: " + err.Error()
+			}
+			h.mu.Unlock()
+			return
 		}
 		pkt := append([]byte(nil), buf[:n]...)
 		h := s.heartbeat()
@@ -151,6 +166,7 @@ func (s *runtimeState) udpHeartbeatLoop(conn *net.UDPConn) {
 		if _, err := conn.WriteToUDP(reply, addr); err == nil {
 			h.mu.Lock()
 			h.replies++
+			h.err = "" // a past write error is not current state
 			h.mu.Unlock()
 		} else {
 			h.mu.Lock()
@@ -185,23 +201,36 @@ func (s *runtimeState) stopUDPHeartbeat() {
 func (s *runtimeState) watchUDPHeartbeat() {
 	h := s.heartbeat()
 	h.mu.Lock()
-	if h.watching {
-		h.mu.Unlock()
-		return
-	}
+	// Generation, not a bool: a re-arm that landed while the
+	// old watcher was on its way out (rt1 tick in flight) used
+	// to see watching=true, spawn nothing, and then the old
+	// watcher cleared the flag and exited -- no watcher at
+	// all. Each call supersedes the previous generation; the
+	// old watcher exits at its next tick without touching
+	// state the new one owns.
+	h.watchGen++
+	gen := h.watchGen
 	h.watching = true
 	h.mu.Unlock()
 	go func() {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
 		for range t.C {
+			h.mu.Lock()
+			current := gen == h.watchGen
+			h.mu.Unlock()
+			if !current {
+				return
+			}
 			if s.reachStopped() {
 				// rt1: watcher and socket stop with
 				// the runtime; the next rt0 re-arms
 				// via connectorLoop/applyForm.
 				s.stopUDPHeartbeat()
 				h.mu.Lock()
-				h.watching = false
+				if gen == h.watchGen {
+					h.watching = false
+				}
 				h.mu.Unlock()
 				return
 			}

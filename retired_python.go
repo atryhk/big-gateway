@@ -111,6 +111,10 @@ _lobby = {}               # lobby key -> last game/status/score activity
 _next_session = [1]
 _scores = []              # [{"name": str, "score": int, "at": int}]
 _score_posts = {}         # client ip -> deque of submission times
+_LOBBY_MAX = 4 * CAPACITY   # hard cap: rotating keys cannot grow it
+_SCORE_POSTS_MAX = 1024     # hard cap on tracked score clients
+_udp_hits = {}              # client ip -> [window start, replies]
+_UDP_HITS_MAX = 1024
 _telemetry_count = [0]    # well-formed UDP telemetry datagrams seen
 _overflow_slots = threading.BoundedSemaphore(CAPACITY)
 _asset_entries = {        # cached asset-pack verification, by name
@@ -215,23 +219,53 @@ def _read_scores(path):
     for row in rows:
         if not isinstance(row, dict):
             continue
+        # int(float('inf')) raises OverflowError, which used to
+        # crash startup on a board containing Infinity; clamp
+        # non-finite values by sign instead, and timestamps to
+        # [0, now].
         try:
-            score = int(row.get("score", 0))
-            at = int(row.get("at", 0) or 0)
-        except (TypeError, ValueError):
+            raw_score = float(row.get("score", 0))
+            raw_at = float(row.get("at", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
             continue
+        if math.isnan(raw_score):
+            continue
+        score = SCORE_MAX if raw_score == math.inf else \
+            0 if raw_score == -math.inf else \
+            max(0, min(int(raw_score), SCORE_MAX))
+        now = int(time.time())
+        at = now if raw_at == math.inf else \
+            0 if math.isnan(raw_at) or raw_at < 0 else \
+            min(int(raw_at), now)
         cleaned.append({
             "name": sanitize_name(row.get("name")),
-            "score": max(0, min(score, SCORE_MAX)),
+            "score": score,
             "at": at,
         })
     cleaned.sort(key=lambda item: (-item["score"], item["at"]))
     return cleaned[:SCORE_KEEP]
 
 
+def _quarantine(path):
+    # Move a corrupt copy aside (.bad-<time>, counter-suffixed so
+    # two corruptions in one second keep both), never overwrite.
+    base = path + ".bad-%d" % int(time.time())
+    target = base
+    counter = 1
+    while os.path.exists(target):
+        counter += 1
+        target = "%s-%d" % (base, counter)
+    try:
+        os.replace(path, target)
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
 def load_scores():
     # 损坏榜原件隔离 .bad-<time> 并从 .bak 恢复，绝不清零后
-    # 被第一次落盘覆盖掉恢复机会。
+    # 被第一次落盘覆盖掉恢复机会。损坏的 .bak 同样隔离，
+    # 不能让第一次落盘把它毁掉。
     global _scores
     try:
         os.chmod(STATE_PATH, 0o600)
@@ -239,15 +273,14 @@ def load_scores():
         return
     except FileNotFoundError:
         pass
-    except (OSError, ValueError):
-        try:
-            os.replace(STATE_PATH,
-                       STATE_PATH + ".bad-%d" % int(time.time()))
-        except OSError:
-            pass
+    except (OSError, ValueError, OverflowError):
+        _quarantine(STATE_PATH)
     try:
         _scores = _read_scores(STATE_PATH + ".bak")
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        _scores = []
+    except (OSError, ValueError, OverflowError):
+        _quarantine(STATE_PATH + ".bak")
         _scores = []
 
 
@@ -283,6 +316,18 @@ def _cookie_value(request):
     return None
 
 
+def _sweep_lobby_locked(now, budget=64):
+    # Incremental sweep: rotate at most budget entries, dropping
+    # expired ones. A full scan on every touch past the cap made
+    # a rotating-key flood O(n^2); the hard cap bounds the table
+    # and the rotation guarantees progress. Caller holds _lock.
+    for _ in range(min(budget, len(_lobby))):
+        key = next(iter(_lobby))
+        seen = _lobby.pop(key)
+        if now - seen <= LOBBY_TTL:
+            _lobby[key] = seen
+
+
 def touch_lobby(conn, request, cookie_value=None, create=False):
     """Record lobby presence for one browser.
 
@@ -305,14 +350,16 @@ def touch_lobby(conn, request, cookie_value=None, create=False):
             _lobby.pop("ip:" + conn.ip, None)
         seen = _lobby.get(key)
         if create or (seen is not None and now - seen <= LOBBY_TTL):
-            _lobby[key] = now
+            if key not in _lobby and len(_lobby) >= _LOBBY_MAX:
+                _sweep_lobby_locked(now, _LOBBY_MAX)
+            # Hard cap, refuse the newcomer: evicting the oldest
+            # let rotating forged cookies push legitimate pilots
+            # out; refusal only costs the newcomer its count.
+            if key in _lobby or len(_lobby) < _LOBBY_MAX:
+                _lobby[key] = now
         elif seen is not None:
             _lobby.pop(key, None)
-        if len(_lobby) > 4 * CAPACITY:
-            stale = [k for k, seen in _lobby.items()
-                     if now - seen > LOBBY_TTL]
-            for k in stale:
-                _lobby.pop(k, None)
+        _sweep_lobby_locked(now)
     return key
 
 
@@ -413,9 +460,9 @@ SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"
     "<a href=\"/leaderboard\">Leaderboard</a> - "
     "<a href=\"/media\">Media</a> - <a href=\"/gallery\">Gallery</a> - "
     "<a href=\"/about\">About</a></p><script>"
-    "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('"
+    "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;var ctl=window.AbortController?new AbortController():null;var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;fetch('/api/spectate',ctl?{signal:ctl.signal}:undefined).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('"
     "s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()"
-    "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{busy=false;setTimeout(poll,delay)})}poll()"
+    "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{clearTimeout(timer);busy=false;setTimeout(poll,delay)})}poll()"
     "</script></body></html>")
 
 MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -1226,12 +1273,23 @@ def run_websocket(conn, request, internal=False):
         _cookie = _cookie_value(request)
         _key = ("cookie:" + _cookie) if _cookie else (
             None if internal else "ip:" + conn.ip)
+        _now = time.monotonic()
+        for _k in [k for k, seen in _lobby.items()
+                   if _now - seen > LOBBY_TTL]:
+            _lobby.pop(_k, None)
         _known = set(_lobby)
+        _session_keys = set()
         for _other in _sessions.values():
             if _other.lobby_key:
                 _known.add(_other.lobby_key)
-        full = _key is not None and _key not in _known and \
-            len(_known) >= CAPACITY
+                _session_keys.add(_other.lobby_key)
+        # The already-known branch still checks capacity: a
+        # forged lobby session must not open sockets past the
+        # room's distinct-pilot cap.
+        full = _key is not None and (
+            (_key not in _known and len(_known) >= CAPACITY) or
+            (_key not in _session_keys and
+             len(_session_keys) >= CAPACITY))
     if full:
         if internal:
             send_bare(conn, 503)
@@ -1257,6 +1315,7 @@ def run_websocket(conn, request, internal=False):
 
     session = Session(conn)
     upgrade_at = time.monotonic()
+    joined_at = [None]
     last_frame_at = upgrade_at
     last_ping_at = upgrade_at
     frame_times = deque()
@@ -1276,6 +1335,11 @@ def run_websocket(conn, request, internal=False):
                     session.close_with(1008, "join timeout")
                 else:
                     session.close_with(1001, "idle timeout")
+                break
+            if joined_at[0] is not None and now - joined_at[0] > 1800.0:
+                # Lifetime rotation: the client reconnects with
+                # backoff; no socket holds its slot forever.
+                session.close_with(1001, "rotate")
                 break
             if session.id is not None \
                     and now - last_ping_at >= WS_PING_INTERVAL:
@@ -1377,7 +1441,14 @@ def run_websocket(conn, request, internal=False):
                             known.add(other.lobby_key)
                     same_key = sum(1 for other in _sessions.values()
                                    if other.lobby_key == lobby_key)
-                    if same_key >= 8 or (
+                    same_ip = sum(1 for other in _sessions.values()
+                                  if other.conn.ip == conn.ip)
+                    session_keys = {other.lobby_key
+                                    for other in _sessions.values()
+                                    if other.lobby_key}
+                    if same_key >= 8 or same_ip >= 32 or (
+                            lobby_key not in session_keys
+                            and len(session_keys) >= CAPACITY) or (
                             lobby_key not in known
                             and len(known) >= CAPACITY):
                         session_id = None
@@ -1389,6 +1460,7 @@ def run_websocket(conn, request, internal=False):
                         session.lobby_key = lobby_key or (
                             "ws:%d" % session_id)
                         _sessions[session_id] = session
+                        joined_at[0] = time.monotonic()
                 if session_id is None:
                     # The room filled between upgrade and join.
                     session.close_with(1013, "room full")
@@ -1483,17 +1555,28 @@ def handle_score(conn, request, keep_alive):
         return keep_alive
     now = time.monotonic()
     with _lock:
-        posts = _score_posts.setdefault(conn.ip, deque())
-        while posts and posts[0] < now - 60.0:
-            posts.popleft()
-        limited = len(posts) >= SCORE_RATE_PER_MINUTE
-        if not limited:
-            posts.append(now)
-        # Keep the per-address table bounded.
-        if len(_score_posts) > 4096:
-            stale = [ip for ip, times in _score_posts.items() if not times]
-            for ip in stale[:1024]:
-                _score_posts.pop(ip, None)
+        if conn.ip not in _score_posts and \
+                len(_score_posts) >= _SCORE_POSTS_MAX:
+            # Incremental sweep (rotate a bounded slice, drop
+            # expired); a full scan per post past the threshold
+            # was O(n^2) and empty-only pruning never shrank a
+            # table of stale non-empty deques.
+            for _ in range(min(256, len(_score_posts))):
+                _ip = next(iter(_score_posts))
+                _times = _score_posts.pop(_ip)
+                if _times and _times[-1] >= now - 60.0:
+                    _score_posts[_ip] = _times
+        if conn.ip not in _score_posts and \
+                len(_score_posts) >= _SCORE_POSTS_MAX:
+            posts = None
+            limited = True  # hard cap: new keys wait for expiry
+        else:
+            posts = _score_posts.setdefault(conn.ip, deque())
+            while posts and posts[0] < now - 60.0:
+                posts.popleft()
+            limited = len(posts) >= SCORE_RATE_PER_MINUTE
+            if not limited:
+                posts.append(now)
     if limited:
         send_json(conn, 429, {"error": "too many requests"},
                   keep_alive=keep_alive, extra=[("Retry-After", "60")])
@@ -1515,8 +1598,12 @@ def handle_score(conn, request, keep_alive):
         except OSError:
             persisted = False
             log("score store write failed")
+        # Trimmed straight off a full board is not saved.
+        saved = any(item is row for item in _scores)
+        if not saved:
+            persisted = False
     _budgeted_log(_score_budget, "score submitted score=%d" % score)
-    send_json(conn, 201, {"saved": persisted, "persisted": persisted,
+    send_json(conn, 201, {"saved": saved, "persisted": persisted,
                           "name": name, "score": score},
               keep_alive=keep_alive)
     log_access(conn.ip, "POST", "/api/score", 201)
@@ -1638,8 +1725,10 @@ def route_request(conn, request, service):
         send_json(conn, 200, spectate_obj(), head_only=head_only,
                   keep_alive=alive)
         status = 200
-    elif path == "/gallery" or (path.startswith("/gallery/")
-            and path[9:].isascii() and path[9:].isdigit()):
+    elif (path == "/gallery" or (path.startswith("/gallery/")
+            and path[9:].isascii() and path[9:].isdigit())) and \
+            request.get("raw_path") == path and \
+            not request.get("authority"):
         # ASCII digits only, saturating parse: str.isdigit() also
         # accepts superscripts (int() then raises) and a 5000-digit
         # page hit the int conversion limit -- both crashed the
@@ -1652,7 +1741,14 @@ def route_request(conn, request, service):
         status = 200
     elif path.startswith("/gallery/img/") or \
             path.startswith("/gallery/download/"):
-        item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
+        # Exact spelling checked before any drawing, and only
+        # the canonical <slug>.png form serves -- matching the
+        # engine route matrix.
+        _m = re.fullmatch(r"/gallery/(?:img|download)/([a-z0-9-]+)\.png",
+                          path)
+        item = _gallery_find(_m.group(1)) if _m and \
+            request.get("raw_path") == path and \
+            not request.get("authority") else None
         if item is None:
             send_error(conn, 404, path, head_only=head_only,
                        keep_alive=alive)
@@ -1965,9 +2061,33 @@ def udp_game_reply(data, addr):
         return None
     if zlib.crc32(data[:-4]) & 0xFFFFFFFF != struct.unpack(">I", data[-4:])[0]:
         return None
+    # Rate limit per client address (not IP:port -- rotating
+    # ports minted a fresh budget), hard-capped table, global
+    # ceiling: replies are work inside the receive loop.
+    now = time.monotonic()
+    with _lock:
+        if addr[0] not in _udp_hits and len(_udp_hits) >= _UDP_HITS_MAX:
+            for _ in range(min(256, len(_udp_hits))):
+                _ip = next(iter(_udp_hits))
+                _win = _udp_hits.pop(_ip)
+                if now - _win[0] < 1.0:
+                    _udp_hits[_ip] = _win
+        win = _udp_hits.get(addr[0])
+        if win is None or now - win[0] >= 1.0:
+            if win is None and len(_udp_hits) >= _UDP_HITS_MAX:
+                return None
+            win = [now, 0]
+            _udp_hits[addr[0]] = win
+        if win[1] >= 60:
+            return None
+        win[1] += 1
     if typ in (2, 3):
         with _lock:
-            _lobby["udp:%s:%d" % addr] = time.monotonic()
+            key = "udp:" + addr[0]
+            if key not in _lobby and len(_lobby) >= _LOBBY_MAX:
+                _sweep_lobby_locked(now, _LOBBY_MAX)
+            if key in _lobby or len(_lobby) < _LOBBY_MAX:
+                _lobby[key] = now
     reply = bytearray(40)
     reply[0:4] = b"DLG1"
     reply[4] = 1

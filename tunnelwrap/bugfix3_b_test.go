@@ -106,8 +106,8 @@ func TestBugfix3BStopSlowExitNoForceRestore(t *testing.T) {
 	done = make(chan struct{})
 	doneCh := done
 	mu.Unlock()
-	if rc := cf_stop(); rc != 0 {
-		t.Fatalf("cf_stop rc=%d", rc)
+	if rc := cf_stop(); rc != 2 {
+		t.Fatalf("cf_stop rc=%d, want 2 (still exiting)", rc)
 	}
 	// Well past cfStopWait, connector still exiting: no restore.
 	time.Sleep(120 * time.Millisecond)

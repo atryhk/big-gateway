@@ -75,3 +75,35 @@ launcher/*/thin/assets/
 launcher/*/offline/assets/
 .c7
 .c7.bak
+
+# 实例身份/状态文件全族（bug-hunt6 第1队：旧表只有 .c7，
+# .c1-.c6/.c8/default.c7/*.dat 等漏网，本地跑一遍就可能把
+# 身份文件误提交）。无斜杠模式任意深度生效。
+.c1
+.c2
+.c3
+.c4
+.c5
+.c6
+.c8
+*.c7
+*.c7.bak
+default.c7
+*.dat
+*.dat.bak
+arena.json
+driftline.json
+driftline.json.bak
+driftline-store.json*
+driftline-store.db*
+driftline-cache*.db
+driftline-assets.json
+driftline-settings.dat*
+signing-state.json
+index-cache.json
+assets.json
+assets.json.sig
+_rollback_counter
+session.dat
+reach.dat
+media.dat

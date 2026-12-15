@@ -463,16 +463,23 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 	case "restart":
 		switch proto {
 		case "ws":
+			// Decision + write under relayDecisionMu as one
+			// step: checking explicit-off/role before the
+			// lock let a save's "off" land between check
+			// and write, and this restart then resurrected
+			// the connector behind the operator's off.
+			relayDecisionMu.Lock()
 			in := s.currentFormInput()
 			if in.intent.explicitOff {
+				relayDecisionMu.Unlock()
 				return reject(409, "隧道已显式关闭，重启未执行。")
 			}
-			if deriveForm(s.currentFormInput()).role == roleOff {
+			if deriveForm(in).role == roleOff {
+				relayDecisionMu.Unlock()
 				return reject(409, "隧道未开启，重启未执行；先启动隧道节点或开隧道接入。")
 			}
 			// Signal only: the launcher owns the connector, so this
 			// is queued, not applied. Temporary domain may change.
-			relayDecisionMu.Lock()
 			s.writeRelayWant("restart")
 			relayDecisionMu.Unlock()
 			resultTitle, resultBody, resultLoc = "重启信号已发出", "连接器重启已排队，临时域名可能变化，稍后刷新确认。", base+"?saved=queued"
@@ -499,6 +506,19 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			if !s.claimArgoRebuild() {
 				return reject(409, "引擎重建忙，重启未执行，稍后再试。")
 			}
+			// Re-check under the claim: the node may have
+			// been switched off (or rt1 landed) between
+			// the first check and the claim; restarting
+			// then would rebuild a form nobody wants.
+			f2 := deriveForm(s.currentFormInput())
+			if proto == "tcp" && !f2.runTCP || proto == "udp" && !f2.runUDP ||
+				s.reachStopped() {
+				s.mu.Lock()
+				s.argoRebuildBusy = false
+				s.mu.Unlock()
+				return reject(409, "该节点已停用/运行时已停止，重启未执行。")
+			}
+			f = f2
 			// Synchronous: the 303 below is only sent after the
 			// rebuild actually ran; failure is a real 500.
 			s.syncArgoInboundLive()

@@ -169,6 +169,11 @@ func TestBugfix4CEngineCorruptBakPreserved(t *testing.T) {
 	}
 }
 
+// Source-face pin (auxiliary): launcher faces are Python/JS
+// and cannot be exercised from Go tests; this only guards
+// against a face silently dropping a shared behaviour
+// marker. Behaviour itself is pinned by the launcher
+// syntax/gate suite and the Go-side face tests.
 func TestBugfix4CLauncherFaces(t *testing.T) {
 	for _, name := range []string{
 		"launcher/python/thin/app.py", "launcher/python/offline/app.py",
@@ -179,8 +184,14 @@ func TestBugfix4CLauncherFaces(t *testing.T) {
 			t.Fatal(err)
 		}
 		src := string(raw)
-		for _, want := range []string{"max-age=86400", "AbortController",
-			"document.hidden", "1024", "4096", "1200"} {
+		wants := []string{"max-age=86400", "AbortController",
+			"document.hidden", "4096", "1200"}
+		if strings.Contains(name, "/thin/") {
+			// 1024 = thin fetch-size cap (4*1024*1024);
+			// offline has no fetch channel, so no cap to pin.
+			wants = append(wants, "1024")
+		}
+		for _, want := range wants {
 			if !strings.Contains(src, want) {
 				t.Errorf("%s missing %q", name, want)
 			}

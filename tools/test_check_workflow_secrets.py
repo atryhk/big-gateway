@@ -189,6 +189,38 @@ jobs: {gate: {runs-on: ubuntu-24.04, steps: [{run: "true"}]}}
                                       "'import secrets; "
                                       "print(secrets.token_hex(4))'"})), [])
 
+    def test_spaced_and_case_variant_refs(self):
+        # bug-hunt6 第14队：secrets . X / SECRETS.X 是真引用，
+        # 旧正则全放行。gate job 内一律拒，release 内白名单名
+        # 的大小写/空白变体仍合法（归一后判）。
+        for expr in ("${{ secrets . EDGE_TOKEN }}",
+                     "${{ SECRETS.EDGE_TOKEN }}",
+                     "${{ Secrets . edge_token }}",
+                     "${{ secrets['edge_token'] }}",
+                     "${{ SECRETS [ 'EDGE_TOKEN' ] }}",
+                     "${{ github . token }}",
+                     "${{ GitHub['Token'] }}",
+                     "${{ VARS . FOO }}",
+                     "${{ vars . FOO }}",
+                     "${{ inputs . evil }}",
+                     "${{ github . event . inputs . EVIL }}",
+                     "${{ SECRETS . * }}",
+                     "${{ toJSON(SECRETS) }}"):
+            fails = mutated(lambda d, e=expr: d["jobs"]["gate"]
+                            ["steps"].append({"run": "echo " + e}))
+            self.assertTrue(fails, expr)
+        # release 内等价变体放行（不是把合法引用误杀）。
+        for expr in ("${{ secrets . EDGE_TOKEN }}",
+                     "${{ Secrets.edge_token }}",
+                     "${{ github . token }}"):
+            self.assertEqual(mutated(
+                lambda d, e=expr: d["jobs"]["release"]["steps"]
+                .append({"env": {"T": e}, "run": "x"})), [], expr)
+        # 顶层变体同样拒。
+        self.assertTrue(mutated(
+            lambda d: d.update(
+                {"run-name": "${{ SECRETS . EDGE_TOKEN }}"})))
+
     def test_release_if_must_match_exactly(self):
         for cond in ("github.event_name == 'push' || true",
                      "github.event_name == 'push' || "

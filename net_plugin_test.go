@@ -1,11 +1,11 @@
 package main
 
 import (
-	"sync"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 

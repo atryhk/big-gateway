@@ -9,7 +9,13 @@ import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-PORT = next((int(v) for v in (os.environ.get("SERVER_PORT", ""), os.environ.get("PORT", "")) if v.isascii() and v.isdigit() and len(v) <= 5 and 1 <= int(v) <= 65535), 3000)
+def _port():
+    for v in (os.environ.get("SERVER_PORT", ""), os.environ.get("PORT", "")):
+        v = v.strip()
+        if v.isascii() and v.isdigit() and len(v) <= 5 and 1 <= int(v) <= 65535:
+            return int(v)
+    return 3000
+PORT = _port()
 BASE = os.path.dirname(os.path.abspath(__file__))
 # 状态目录与引擎对齐：APP_BASE_DIR 优先，未设脚本目录，写回 environ。
 STATE_BASE = os.path.abspath(os.path.expanduser(os.environ.get("APP_BASE_DIR", "").strip() or BASE))
@@ -52,21 +58,52 @@ def _sim_now():
     except Exception:
         return time.localtime()
 def _human_count():
-    # 加锁+封顶：处理线程写、tick 线程遍历（字典遍历中改大小），
-    # 且大量不同地址会让表无界增长。
+    # 与引擎同口径：游戏页建会话，TTL 45 秒，表封顶 128。
     now = time.time()
     with _humans_lock:
-        for k in [k for k, t in _humans.items() if now - t > 600]:
+        for k in [k for k, t in _humans.items() if now - t > 45]:
             del _humans[k]
         return len(_humans)
-def _human_touch(key):
+def _human_touch(key, create=False):
     now = time.time()
     with _humans_lock:
-        for k in [k for k, t in _humans.items() if now - t > 600]:
+        for k in [k for k, t in _humans.items() if now - t > 45]:
             del _humans[k]
-        if key not in _humans and len(_humans) >= 1024:
-            del _humans[min(_humans, key=_humans.get)]
+        if key not in _humans:
+            if not create: return
+            if len(_humans) >= 128:
+                del _humans[min(_humans, key=_humans.get)]
         _humans[key] = now
+def _session_cookie(handler):
+    for pair in handler.headers.get("Cookie", "").split(";"):
+        name, _, value = pair.strip().lstrip(",").partition("=")
+        value = value.strip()
+        if name.strip() == "driftline_session" and len(value) == 32 \
+                and all(c in "0123456789abcdef" for c in value):
+            return value
+    return ""
+def _session_join(handler):
+    # 游戏页：有 cookie 按 cookie 计并退地址条目；无则按地址计
+    # 并发 cookie（与引擎 sessionKey 同序，不双计）。
+    addr, sid = handler.client_address[0], _session_cookie(handler)
+    if sid:
+        with _humans_lock: _humans.pop(addr, None)
+        _human_touch("c:" + sid, True); return ""
+    _human_touch(addr, True)
+    return "driftline_session=%s; Path=/; HttpOnly; SameSite=Lax" \
+        % os.urandom(16).hex()
+def _session_refresh(handler):
+    # 状态轮询/收分只刷新已有 cookie 会话，探针不造真人。
+    sid = _session_cookie(handler)
+    if sid: _human_touch("c:" + sid)
+_tier = os.environ.get("RESOURCE_TIER", "").strip().lower()
+_lm = os.environ.get("LOW_MEM", "").strip().lower()
+if _lm in ("1", "true", "on", "yes", "y") or (_lm.isascii() and _lm.isdigit() and len(_lm) <= 9 and int(_lm) > 0):
+    os.environ["LOW_MEM"] = "1"
+elif _lm in ("0", "false", "off", "no", "n"):
+    os.environ["LOW_MEM"] = "0"
+if not _lm and _tier in ("strict", "128", "roomy", "full"):
+    os.environ["LOW_MEM"] = "1" if _tier in ("strict", "128") else "0"
 def _score_allowed(key):
     now = time.time()
     with _score_lock:
@@ -105,33 +142,35 @@ def _read_scores(path):
         except Exception:
             continue
     return sorted(out, key=lambda r: (-r["score"], r["at"]))[:100]
+def _quarantine(path):
+    # 损坏文件隔离保留，绝不被后续保存覆盖销毁。
+    try:
+        os.replace(path, path + ".bad-%d-%d" % (int(time.time()), os.getpid()))
+    except OSError:
+        pass
 def _load_scores():
     try:
         os.chmod(_SCORE_FILE, 0o600)
         return _read_scores(_SCORE_FILE)
     except FileNotFoundError:
-        try:
-            return _read_scores(_SCORE_FILE + ".bak")
-        except Exception:
-            pass
-        try:
-            os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
-            fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write('{"scores": []}' + chr(10))
-        except OSError:
-            pass
-        return []
+        pass
     except Exception:
-        try:
-            os.replace(_SCORE_FILE, _SCORE_FILE + ".bad-%d" % int(time.time()))
-        except OSError:
-            pass
-        try:
-            return _read_scores(_SCORE_FILE + ".bak")
-        except Exception:
-            return []
+        _quarantine(_SCORE_FILE)
+    try:
+        return _read_scores(_SCORE_FILE + ".bak")
+    except FileNotFoundError:
+        pass
+    except Exception:
+        _quarantine(_SCORE_FILE + ".bak")
+    try:
+        os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
+        fd = os.open(_SCORE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write('{"scores": []}' + chr(10))
+    except OSError:
+        pass
+    return []
 def _save_scores():
     with _scores_lock:
         if _engine_live[0]:
@@ -151,6 +190,13 @@ def _save_scores():
         except OSError:
             return False
 _scores = _load_scores()
+# bot 预算持久口径：今日已落榜的 pilot 分计入 24 分预算，
+# 首分至少等启动后 20 分钟（grace），重启不重置爆发。
+_bot_today = [r for r in _scores if re.fullmatch(r"pilot-\d\d", r["name"])
+              and time.strftime("%Y-%m-%d", time.localtime(r["at"]))
+              == time.strftime("%Y-%m-%d", time.localtime())]
+_bot_day = [time.strftime("%Y-%m-%d", time.localtime()), len(_bot_today),
+            max(START, max([r["at"] for r in _bot_today], default=0))]
 _engine_live = [False]
 def _tick_players():
     global _players
@@ -309,56 +355,96 @@ GALLERY_ITEMS = [
     ("wallpaper-dusk", "Dusk patrol wallpaper", "wallpaper", 960, 540, 113),
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
-_gallery_cache = {}
+_gallery_cache, _gallery_locks = {}, {}
 _gallery_lock = threading.Lock()
+_GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
+    ((16,10,40),(70,40,120),(255,158,94)),
+    ((6,26,30),(16,90,92),(140,255,210)),
+    ((34,12,20),(110,36,52),(255,209,121)),
+    ((12,16,48),(44,52,140),(190,200,255)),
+    ((24,20,8),(96,74,24),(255,240,170)))
 def _draw_gallery_png(item):
-    slug, _title, _kind, w, h, seed = item
-    if slug in _gallery_cache:
-        return _gallery_cache[slug]
+    # 行跨度绘制（渐变/星云/碎片/星/船），不再逐像素排队；
+    # 画面体积与引擎同量级，目录与引擎一致。
+    slug, _t, _k, w, h, seed = item
     import struct, zlib
+    pal = _GAL_PAL[[it[0] for it in GALLERY_ITEMS].index(slug) % 6]
     s = (seed * 2654435761 + 97) & 0xFFFFFFFF
     def rnd(n):
         nonlocal s
         s ^= (s << 13) & 0xFFFFFFFF; s ^= s >> 17
         s ^= (s << 5) & 0xFFFFFFFF; s &= 0xFFFFFFFF
         return s % n
+    blobs = [(rnd(w), rnd(h), 60 + rnd(140)) for _ in range(5)]
+    rects = [(rnd(w), rnd(h), 4 + rnd(36), 2 + rnd(10), rnd(40))
+             for _ in range(320)]
+    stars = {}
+    for _ in range(w * h // 180):
+        x, y = rnd(w), rnd(h)
+        stars.setdefault(y, []).append((x, 140 + rnd(115)))
     rows = []
-    stars = {(rnd(w), rnd(h)) for _ in range(w * h // 900)}
     for y in range(h):
-        row = bytearray(b"\x00")
-        r = 10 + y * 14 // h; g = 18 + y * 46 // h; b = 38 + y * 72 // h
-        for x in range(w):
-            if (x, y) in stars:
-                row += bytes((220, 230, 255))
-            elif abs(x - w // 2) + abs(y - h * 4 // 5) < w // 14:
-                row += bytes((232, 238, 247))
-            elif abs(x - w // 2) < 3 and h // 2 < y < h * 4 // 5 - 30:
-                row += bytes((255, 240, 170))
-            else:
-                row += bytes((r, g, b))
+        base = bytes(int(pal[0][i] + y / h * (pal[1][i] - pal[0][i]))
+                     for i in range(3))
+        row = bytearray(b"\x00" + base * w)
+        def span(x0, x1, col):
+            x0, x1 = max(0, x0), min(w, x1)
+            if x1 > x0: row[1 + x0 * 3:1 + x1 * 3] = bytes(col) * (x1 - x0)
+        for cx, cy, rad in blobs:
+            if abs(y - cy) < rad:
+                dx = int((rad * rad - (y - cy) ** 2) ** .5)
+                a = .1 + .1 * (1 - abs(y - cy) / rad)
+                span(cx - dx, cx + dx, tuple(
+                    min(255, int(base[i] + a * pal[2][i])) for i in range(3)))
+        for x, ry, rw, rh, sh in rects:
+            if ry <= y < ry + rh:
+                span(x, x + rw, tuple(min(255, base[i] + sh + pal[2][i] // 8)
+                                      for i in range(3)))
+        for x, b in stars.get(y, ()):
+            row[1 + x * 3:4 + x * 3] = bytes((b, b, 255))
+        dy = abs(y - h * 4 // 5)
+        if dy < w // 14:
+            span(w // 2 - (w // 14 - dy), w // 2 + (w // 14 - dy),
+                 (232, 238, 247))
         rows.append(bytes(row))
     def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
-           + chunk(b"IEND", b""))
-    _gallery_cache[slug] = png
-    return png
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+            + chunk(b"IEND", b""))
 def _gallery_png(item):
+    # 逐图锁：冷生成只挡本图请求，不再全库串行排队。
     with _gallery_lock:
-        if item[0] in _gallery_cache:
-            return _gallery_cache[item[0]]
-        return _draw_gallery_png(item)
+        lock = _gallery_locks.setdefault(item[0], threading.Lock())
+    with lock:
+        if item[0] not in _gallery_cache:
+            _gallery_cache[item[0]] = _draw_gallery_png(item)
+            try:  # 与引擎同落 assets/gallery/，交接后引擎覆盖同名
+                folder = os.path.join(BASE, "assets", "gallery")
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, item[0] + ".png"), "wb") as fh:
+                    fh.write(_gallery_cache[item[0]])
+            except OSError:
+                pass
+        return _gallery_cache[item[0]]
+def _gallery_prewarm():
+    # 启动后台逐张预热（让出 GIL 间隔），首访不冷生成。
+    def run():
+        time.sleep(2)
+        for it in GALLERY_ITEMS:
+            try: _gallery_png(it)
+            except Exception: pass
+            time.sleep(.05)
+    threading.Thread(target=run, daemon=True).start()
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
     # 懒绘制+冷总数诚实：只画本页图片；全库缓存齐了才印
     # 总数（首访曾为总数把十二张全画）。
-    with _gallery_lock:
-        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
-                  if it[0] in _gallery_cache]
+    cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
+              if it[0] in _gallery_cache]
     if len(cached) == len(GALLERY_ITEMS):
         total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
             len(GALLERY_ITEMS), sum(cached), page, pages)
@@ -410,11 +496,15 @@ class Handler(BaseHTTPRequestHandler):
         return "Driftline/1.0"
     def log_message(self, *args):
         pass
-    def _send(self, body, kind="application/json", head=False):
+    def _send(self, body, kind="application/json", head=False,
+              extra=(), cache="no-cache"):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in extra: self.send_header(name, value)
         self.end_headers()
         if not head:
             self.wfile.write(data)
@@ -423,9 +513,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if not head:
             self.wfile.write(data)
+    def _method_not_allowed(self):
+        # 与引擎方法门同口径：写方法只许收分，其余 405。
+        path = self.path.split("?", 1)[0]
+        self.send_response(405)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Allow", "POST, OPTIONS" if path == "/api/score"
+                         else "GET, HEAD, OPTIONS")
+        self.end_headers()
+    do_PUT = do_DELETE = do_PATCH = _method_not_allowed
     def do_OPTIONS(self):
         path = self.path.split("?", 1)[0]
         self.send_response(200)
@@ -435,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/api/score":
-            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+            self._method_not_allowed(); return
         try:
             length = max(0, min(int(self.headers.get("Content-Length") or 0), 4096))
             data = json.loads(self.rfile.read(length) or b"{}")
@@ -452,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Retry-After", "2"); self.end_headers(); return
             if not _score_allowed(self.client_address[0]):
                 self.send_response(429); self.send_header("Content-Length", "0"); self.end_headers(); return
-            _human_touch(self.client_address[0])
+            _session_refresh(self)
             _scores.append({"name": name, "score": score, "at": int(time.time())})
             _scores.sort(key=lambda r: (-r["score"], r["at"])); del _scores[100:]
             if not _save_scores():
@@ -468,9 +572,14 @@ class Handler(BaseHTTPRequestHandler):
         self._route(True)
     def _route(self, head):
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            self._send(PAGE, "text/html; charset=utf-8", head)
+        if path == "/api/score":
+            self._method_not_allowed()
+        elif path in ("/", "/index.html"):
+            cookie = _session_join(self) if path == "/" else ""
+            self._send(PAGE, "text/html; charset=utf-8", head,
+                       (("Set-Cookie", cookie),) if cookie else ())
         elif path == "/api/status":
+            _session_refresh(self)
             self._send(json.dumps(status()), head=head)
         elif path == "/api/assets":
             try: size = os.path.getsize(ENGINE)
@@ -491,11 +600,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/robots.txt":
             self._send("User-agent: *\nDisallow: /api/\n", "text/plain; charset=utf-8", head)
         elif path == "/favicon.ico":
-            self._send(FAVICON, "image/x-icon", head)
+            self._send(FAVICON, "image/x-icon", head, cache="public, max-age=86400")
         elif path == "/assets/game.css":
-            self._send(GAME_CSS, "text/css; charset=utf-8", head)
+            self._send(GAME_CSS, "text/css; charset=utf-8", head, cache="public, max-age=86400")
         elif path == "/assets/game.js":
-            self._send(GAME_JS, "text/javascript; charset=utf-8", head)
+            self._send(GAME_JS, "text/javascript; charset=utf-8", head, cache="public, max-age=86400")
         elif path in ("/assets/arena.css", "/assets/arena.js"):
             try:
                 with open(os.path.join(BASE, "assets", path.rsplit("/", 1)[1]), "rb") as handle:
@@ -534,6 +643,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(data)))
                 if path.startswith("/gallery/download/"):
                     self.send_header("Content-Disposition", 'attachment; filename="%s.png"' % item[0])
@@ -560,6 +670,28 @@ def check_engine():
             "driftline-engine.so not found next to app.py; place the "
             "%s engine build beside app.py and restart" % arch)
     return ENGINE
+_boot_pending = []
+def _boot_with_timeout(boot):
+    # boot 超时+重试：线程里跑，60 秒未回判超时并记日志；
+    # 在途 boot 不重复启动，下轮先等它结果（迟到成功照用）。
+    if _boot_pending:
+        thread, box = _boot_pending[0]
+    else:
+        box = {}
+        def run():
+            try: box["err"] = boot((os.environ.get("DRIFTLINE_PROFILE")
+                or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
+            except BaseException as exc: box["exc"] = exc
+        thread = threading.Thread(target=run, daemon=True)
+        _boot_pending.append((thread, box)); thread.start()
+    thread.join(60)
+    if thread.is_alive():
+        print("Driftline engine boot timed out after 60s; "
+              "serving game only and retrying", flush=True)
+        raise RuntimeError("engine boot timed out")
+    _boot_pending.clear()
+    if "exc" in box: raise box["exc"]
+    return box.get("err")
 def load_engine(path):
     """普通加载本地引擎文件。"""
     os.environ["DRIFTLINE_ENGINE_MODE"] = "offline"
@@ -575,7 +707,7 @@ def load_engine(path):
         raise RuntimeError("engine file has no entry point")
     boot.argtypes = [ctypes.c_char_p]
     boot.restype = ctypes.c_char_p
-    boot_error = boot((os.environ.get("DRIFTLINE_PROFILE") or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
+    boot_error = _boot_with_timeout(boot)
     if boot_error:
         raise RuntimeError("engine failed to start: %s"
                            % boot_error.decode("utf-8", "replace"))
@@ -591,7 +723,7 @@ def load_engine(path):
               "serving anyway" % flags, flush=True)
     return engine
 def main():
-    _ensure_assets()
+    _ensure_assets(); _gallery_prewarm()
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
     try:
@@ -605,11 +737,18 @@ def main():
         print("Driftline engine unavailable (%s); serving game only" % exc,
               flush=True)
         _tick_players()
-        try:
-            ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
-        except OSError as bind_exc:
-            print("Driftline cannot listen on port %d (%s); exiting"
-                  % (PORT, bind_exc), flush=True)
-            os._exit(1)
+        # 半启动引擎可能暂占端口：重绑重试（对齐 thin），
+        # 不因一次 bind 失败整站退出；退避封顶持续重试。
+        delay = 1
+        while True:
+            try:
+                srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+                srv.daemon_threads, srv.request_queue_size = True, 128
+                srv.serve_forever()
+            except OSError as bind_exc:
+                print("Driftline cannot listen on port %d (%s); "
+                      "retrying in %ds" % (PORT, bind_exc, delay),
+                      flush=True)
+                time.sleep(delay); delay = min(delay * 2, 30)
 if __name__ == "__main__":
     main()

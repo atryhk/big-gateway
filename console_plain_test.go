@@ -1,8 +1,10 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Plain backend wording gate (user ruling 2026-12-15): the
@@ -28,10 +30,32 @@ func TestConsolePlainWording(t *testing.T) {
 		"notify mark":    notifyMarkPrefix,
 		"alert head":     alertHeadLine,
 		"alert lock":     alertLockLine,
+		"role solo":      roleLabelSolo,
+		"role combo":     roleLabelCombo,
+		"quick suffix":   quickTunnelSuffix,
+		"notify ident":   s.notifyIdentityAt(time.Unix(0, 0)),
+		"tg card done":   s.honeypotCardResult(time.Unix(0, 0), rotateDone, 0),
+		"tg card merged": s.honeypotCardResult(time.Unix(0, 0), rotateDebounced, 3),
+		"tg card failed": s.honeypotCardResult(time.Unix(0, 0), rotateFailed, 0),
 	}
 	for _, scope := range []string{"secret", "game"} {
 		for _, f := range adminFields(scope) {
 			surfaces["field "+f.key] = f.label + " " + f.note
+		}
+	}
+	// Console log lines are literals at their push sites; scan
+	// those source lines so a jargon log line cannot slip past
+	// the rendered-surface checks above.
+	for _, file := range []string{"admin.go", "industrial.go",
+		"reach_admin.go", "core.go"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(line, "consoleLogPush(") {
+				surfaces[file+" log: "+line] = line
+			}
 		}
 	}
 	for name, text := range surfaces {

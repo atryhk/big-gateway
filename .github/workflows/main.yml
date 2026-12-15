@@ -24,7 +24,9 @@ on:
       - 'third_party/**'
       - 'pack.sh'
       - 'build.sh'
-      - '.github/workflows/main.yml'
+      # 任意 workflow 文件（含新增的）都触发门禁：新文件
+      # 不过秘密门就等于绕过（bug-hunt6 第14队）。
+      - '.github/workflows/**'
       # tools/ 只列真进产物或本流水线真跑的（build.sh/pack.sh/main.yml
       # 引用的并集）。以前是 tools/** 通配再排除 check_*，改一个手动
       # 审计脚本也全量重建双架构。gate 类检查脚本由 launcher.yml 秒级
@@ -73,6 +75,8 @@ on:
       - 'tools/requirements-classic-ci.txt'
       - 'tools/signing_policy.json'
       - 'tools/validate_dispatch_inputs.py'
+      - 'tools/release_freshness.py'
+      - 'tools/ci_check_coverage.py'
       - 'tools/rtc.c'
       - 'tools/rtc.h'
       - 'tools/rtc_selftest.c'
@@ -121,8 +125,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # cancel-in-progress 必须 false：true 会在新 push 时中途
+  # 取消正在上传 latest/pack 的 release（混合资产）。排队
+  # 的旧 run 由 release 新鲜度门跳过发布，不降级。
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   # CI/test instances must never notify the operator. The
@@ -215,7 +222,7 @@ jobs:
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
           python3 tools/check_source_credentials.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -398,6 +405,16 @@ jobs:
       - name: Install garble
         if: steps.garble-cache.outputs.cache-hit != 'true'
         run: go install mvdan.cc/garble@${{ env.GARBLE_VERSION }}
+
+      - name: Verify garble binary (cache or fresh install)
+        # 缓存命中的 garble 也要验版本+模块来源：缓存条目被
+        # 污染/串版时不能静默拿来构建发布产物。
+        run: |
+          set -euo pipefail
+          ~/go/bin/garble version
+          ~/go/bin/garble version | grep -F "${{ env.GARBLE_VERSION }}"
+          go version -m ~/go/bin/garble | grep -E 'mod[[:space:]]+mvdan.cc/garble[[:space:]]+${{ env.GARBLE_VERSION }}'
+          sha256sum ~/go/bin/garble
 
       - name: Run unit tests
         # The 180s TTL expiry test is excluded here on purpose: it runs in
@@ -1338,6 +1355,10 @@ jobs:
           # archive). Bumping the prefix once is what escapes it; the go.mod and
           # go.sum digests keep it correct from here on.
           key: so-v2-${{ runner.os }}-${{ hashFiles('tunnelwrap/go.mod', 'tunnelwrap/go.sum') }}
+          # restore-keys 口径：只许 go mod/build 缓存前缀复用
+          # （go.sum 校验模块、build cache 按内容寻址，旧条目
+          # 不会冒充新代码）；garble/pip 缓存无 restore-keys，
+          # 精确 key 命中才用。
           restore-keys: so-v2-${{ runner.os }}-
 
       - name: Cross-compile the tunnel helper for both hosts
@@ -1511,6 +1532,7 @@ jobs:
           retention-days: 1
           compression-level: 0
           name: helpers
+          if-no-files-found: error
           path: |
             fetch-x86.bin
             fetch-arm.bin
@@ -1531,7 +1553,9 @@ jobs:
     # cancel-in-progress stays false here on purpose: a queued release waits
     # for the running one instead of cancelling it mid-upload.
     concurrency:
-      group: release-${{ github.ref }}
+      # 与 launcher.yml 的 release 同组互斥：两边同抢 latest
+      # 时串行，绝不交错上传。
+      group: latest-release-${{ github.ref }}
       cancel-in-progress: false
     # Every variant publishes on main.
     #
@@ -1559,6 +1583,12 @@ jobs:
           path: ~/.cache/pip
           key: pip-${{ runner.os }}-${{ hashFiles('tools/requirements-ci.txt') }}
 
+      - name: Release freshness (old run must not downgrade)
+        id: fresh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/release_freshness.py main.yml
+
       # packed-* 含 loader+clean（segments 落在 artifacts/work/ 下，
       # 发布清单不取它，无害）。
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1579,6 +1609,7 @@ jobs:
           path: artifacts
 
       - name: Publish Release
+        if: steps.fresh.outputs.fresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1714,6 +1745,7 @@ jobs:
       # publishes unsigned with a summary warning; required or a
       # previously signed pack refuses).
       - name: Publish to the pack repository
+        if: steps.fresh.outputs.fresh == 'true'
         env:
           EDGE_TOKEN: ${{ secrets.EDGE_TOKEN }}
           MANIFEST_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY }}

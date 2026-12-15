@@ -127,7 +127,7 @@ SERVER_PORT=8080 python3 app.py
 mkdir -p lrt && cd lrt
 # 从仓库 launcher/node/classic/（或 thin/、offline/）拿 index.js 和 package.json
 npm install
-SERVER_PORT=8080 node index.js
+SERVER_PORT=8080 node --max-old-space-size=32 index.js
 ```
 
 `package.json` 和 `index.js` 必须同级：`npm start` 按 `main` 字段找文件，

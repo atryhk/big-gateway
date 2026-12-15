@@ -384,10 +384,9 @@ func TestEnvUUIDInvalidFallsThroughToNextKey(t *testing.T) {
 	}
 }
 
-// A stale .c4 written by an older boot still wins as-is: the file branch is
-// deliberately unvalidated ("whatever is in it wins"), so an invalid value
-// already on disk is only fixed by deleting .c4. This pins that behaviour
-// rather than pretending the env check covers it.
+// A stale invalid .c4 no longer wins: disk identity is
+// shape-validated (bug-hunt6 team20) and an invalid stored
+// UUID self-heals by derivation instead of reaching nodes.
 func TestStaleInvalidUUIDOnDiskStillWins(t *testing.T) {
 	base := tempDirRetry(t)
 	boot := func(env map[string]string) *runtimeState {
@@ -413,8 +412,13 @@ func TestStaleInvalidUUIDOnDiskStillWins(t *testing.T) {
 		t.Fatalf("seed .c4: %v", err)
 	}
 	s2 := boot(map[string]string{"UUID": "also-not-a-uuid"})
-	if s2.uuid != "not-a-uuid" {
-		t.Fatalf("stale invalid .c4: got %q, want the on-disk value", s2.uuid)
+	if s2.uuid == "not-a-uuid" || !isValidUUIDv4(s2.uuid) {
+		t.Fatalf("stale invalid .c4 not self-healed: got %q", s2.uuid)
+	}
+	// Derived identity is stable across boots (same inputs).
+	s3 := boot(map[string]string{"UUID": "also-not-a-uuid"})
+	if s3.uuid != s2.uuid {
+		t.Fatalf("derived uuid unstable: %q -> %q", s2.uuid, s3.uuid)
 	}
 }
 

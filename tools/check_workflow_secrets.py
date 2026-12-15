@@ -75,8 +75,11 @@ ALLOWED_INPUTS = {
 ALLOWED_SECRETS = {
     "EDGE_TOKEN": {"release", "publish"},
     "MANIFEST_SIGNING_KEY": {"release", "publish"},
-    "GH_TOKEN": {"release"},
-    "GITHUB_TOKEN": {"release"},
+    # GH_TOKEN/github.token 只许发布类 job：release 上传 latest、
+    # publish（合影）查分支头新鲜度+推 pack。普通 job 拿到
+    # contents:write 等价令牌即泄漏面。
+    "GH_TOKEN": {"release", "publish"},
+    "GITHUB_TOKEN": {"release", "publish"},
 }
 PUBLISH_JOBS = {"release", "publish"}
 # release/publish 的 if 白名单（归一后精确匹配，见 _norm_cond）。
@@ -87,26 +90,35 @@ ALLOWED_RELEASE_IFS = {
     "github.ref == 'refs/heads/master')",
 }
 # 引用形态：点语法与索引语法同判；裸上下文/动态索引单独抓。
-SECRET_DOT = re.compile(r"(?<![\w.])secrets\.([A-Za-z_][A-Za-z0-9_]*)")
+# GitHub 表达式上下文名与属性名大小写不敏感、点号两侧可有
+# 空白（secrets . X / SECRETS.X / Secrets . edge_token 都是
+# 真引用，bug-hunt6 第14队实测旧正则全放行）。故上下文名
+# (?i:...)、点号 \s*\.\s*，secret 名归一上界、input 名
+# 归一小写后再比白名单。
+SECRET_DOT = re.compile(
+    r"(?<![\w.])(?i:secrets)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)")
 SECRET_INDEX = re.compile(
-    r"(?<![\w.])secrets\s*\[\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]")
-INPUT_DOT = re.compile(
-    r"(?<![\w.])(?:github\.event\.)?inputs\.([A-Za-z_][A-Za-z0-9_]*)")
-INPUT_INDEX = re.compile(
-    r"(?<![\w.])(?:github\.event\.)?inputs\s*\[\s*(['\"])"
+    r"(?<![\w.])(?i:secrets)\s*\[\s*(['\"])"
     r"([A-Za-z_][A-Za-z0-9_]*)\1\s*\]")
+INPUT_DOT = re.compile(
+    r"(?<![\w.])(?:(?i:github)\s*\.\s*(?i:event)\s*\.\s*)?"
+    r"(?i:inputs)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)")
+INPUT_INDEX = re.compile(
+    r"(?<![\w.])(?:(?i:github)\s*\.\s*(?i:event)\s*\.\s*)?"
+    r"(?i:inputs)\s*\[\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]")
 GITHUB_TOKEN = re.compile(
-    r"(?<![\w.])github(?:\.token|\s*\[\s*(['\"])token\1\s*\])")
+    r"(?<![\w.])(?i:github)(?:\s*\.\s*(?i:token)"
+    r"|\s*\[\s*(['\"])(?i:token)\1\s*\])")
 # 裸上下文：secrets/inputs/vars 后面不是 .名字 或 ['名字'] 的
 # 静态引用（toJSON(secrets)、secrets.*、secrets[expr]、format
-# 拼接等）。只扫值不扫键，`secrets: inherit` 的键不误伤，
-# 该形态另有专门检查。
+# 拼接等）。大小写/点号空白同上归一：SECRETS . * 仍是裸。
+# 只扫值不扫键，`secrets: inherit` 的键不误伤，该形态另查。
 BARE_CONTEXT = re.compile(
-    r"(?<![\w.])(secrets|inputs|vars)(?![\w])"
+    r"(?<![\w.])(?i:(secrets|inputs|vars))(?![\w])"
     r"(?!\s*\.\s*[A-Za-z_])"
     r"(?!\s*\[\s*['\"][A-Za-z_][A-Za-z0-9_]*['\"]\s*\])")
 VARS_REF = re.compile(
-    r"(?<![\w.])vars(?:\.([A-Za-z_][A-Za-z0-9_]*)"
+    r"(?<![\w.])(?i:vars)(?:\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)"
     r"|\s*\[\s*(['\"])([A-Za-z_][A-Za-z0-9_]*)\2\s*\])")
 # 默认值/自由文本里的凭据形：与 check_binary_hygiene 同族，宁误拦。
 CREDENTIAL_SHAPES = (
@@ -155,25 +167,47 @@ def _refs(text):
     # secrets.token_hex 这类同名模块调用。
     exprs = re.findall(r"\$\{\{(.*?)\}\}", text, re.S)
     secrets, inputs = [], []
+
+    def add_secret(name):
+        # secret 名大小写不敏感：edge_token == EDGE_TOKEN。
+        name = name.upper()
+        if name not in secrets:
+            secrets.append(name)
+
+    def add_input(name):
+        name = name.lower()
+        if name not in inputs:
+            inputs.append(name)
+
     for expr in exprs:
-        secrets += SECRET_DOT.findall(expr)
-        secrets += [n for _q, n in SECRET_INDEX.findall(expr)]
-        inputs += INPUT_DOT.findall(expr)
-        inputs += [n for _q, n in INPUT_INDEX.findall(expr)]
-    secrets += [n for n in SECRET_DOT.findall(text)
-                if n == n.upper() and n not in secrets]
-    secrets += [n for _q, n in SECRET_INDEX.findall(text)
-                if n == n.upper() and n not in secrets]
-    inputs += [n for n in INPUT_DOT.findall(text) if n not in inputs]
-    inputs += [n for _q, n in INPUT_INDEX.findall(text)
-               if n not in inputs]
+        for name in SECRET_DOT.findall(expr):
+            add_secret(name)
+        for _q, name in SECRET_INDEX.findall(expr):
+            add_secret(name)
+        for name in INPUT_DOT.findall(expr):
+            add_input(name)
+        for _q, name in INPUT_INDEX.findall(expr):
+            add_input(name)
+    # 表达式外：只认大写 secret 名形（secrets . EDGE_TOKEN 也
+    # 算，防把引用拆出 ${{ }} 拼接），小写形是 Python secrets
+    # 模块等普通代码，不误伤。上下文名大小写仍不敏感。
+    for name in SECRET_DOT.findall(text):
+        if name == name.upper():
+            add_secret(name)
+    for _q, name in SECRET_INDEX.findall(text):
+        if name == name.upper():
+            add_secret(name)
+    for name in INPUT_DOT.findall(text):
+        add_input(name)
+    for _q, name in INPUT_INDEX.findall(text):
+        add_input(name)
     if GITHUB_TOKEN.search(text):
         secrets.append("GITHUB_TOKEN")
     # 裸上下文/vars 只在 ${{ }} 表达式内才有语义：step 名
     # "No secrets readable"、run 脚本里的普通英文词不误伤。
     bare = []
     for expr in exprs:
-        bare += BARE_CONTEXT.findall(expr)
+        bare += [c.lower() for c in BARE_CONTEXT.findall(expr)]
         # vars.X 静态引用仍拒：BARE_CONTEXT 放行了它，这里补抓。
         if VARS_REF.search(expr):
             bare.append("vars")

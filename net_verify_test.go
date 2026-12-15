@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -10,14 +12,16 @@ import (
 
 func TestVerifyManifest(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
+	sum := sha256.Sum256(pub)
+	keyID := "driftline-release-big-" + hex.EncodeToString(sum[:])[:12]
 	raw, _ := json.Marshal(map[string]interface{}{
-		"version": 1, "key_id": "driftline-release-test-1",
+		"version": 1, "key_id": keyID,
 		"rollback_counter": time.Now().Unix(),
 		"expires_at":       time.Now().Add(time.Hour).Unix(),
 		"assets":           map[string]string{},
 	})
 	sig, _ := json.Marshal(map[string]string{
-		"alg": "ed25519", "key_id": "driftline-release-test-1",
+		"alg": "ed25519", "key_id": keyID,
 		"signature": base64.StdEncoding.EncodeToString(
 			ed25519.Sign(priv, raw)),
 	})
@@ -41,7 +45,7 @@ func TestVerifyManifest(t *testing.T) {
 	}
 	_, otherPriv, _ := ed25519.GenerateKey(nil)
 	badSig, _ := json.Marshal(map[string]string{
-		"alg": "ed25519", "key_id": "driftline-release-test-1",
+		"alg": "ed25519", "key_id": keyID,
 		"signature": base64.StdEncoding.EncodeToString(
 			ed25519.Sign(otherPriv, raw)),
 	})
