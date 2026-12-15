@@ -776,6 +776,7 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 		s.mu.Lock()
 		s.disableArgo = true
 		s.tunnelUp = false
+		s.linkGen++
 		s.mu.Unlock()
 		return
 	}
@@ -800,6 +801,7 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 			s.tunnelUp = false
 			s.argoDomain = ""
 			s.tunnelHost = ""
+			s.linkGen++
 			s.mu.Unlock()
 			drive("restart")
 			go s.refreshSubscription()
@@ -838,6 +840,7 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 		s.mu.Lock()
 		s.disableArgo = true
 		s.tunnelUp = false
+		s.linkGen++
 		if pairCleared {
 			// The cleared pair's domain is dead credential
 			// residue; keeping it lets a later LINK_FAIL

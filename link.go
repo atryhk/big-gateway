@@ -198,6 +198,8 @@ func linkSuppressesRelay(reason, domain string) bool {
 func (s *runtimeState) adoptRelayHost() {
 	s.mu.RLock()
 	disabled := s.disableArgo
+	gen := s.linkGen
+	hook := s.adoptHook
 	s.mu.RUnlock()
 	if disabled && !s.currentForm().wantConnector {
 		return
@@ -215,6 +217,9 @@ func (s *runtimeState) adoptRelayHost() {
 	s.mu.RLock()
 	held := s.argoDomain
 	s.mu.RUnlock()
+	if hook != nil {
+		hook()
+	}
 	effective := host
 	if effective == "" {
 		effective = held
@@ -227,7 +232,7 @@ func (s *runtimeState) adoptRelayHost() {
 		// itself is kept: a connector that comes back with the
 		// same name re-adopts below without a restart.
 		s.mu.Lock()
-		if s.tunnelUp {
+		if gen == s.linkGen && s.tunnelUp {
 			s.tunnelUp = false
 			s.tunnelErr = reason
 		}
@@ -242,14 +247,24 @@ func (s *runtimeState) adoptRelayHost() {
 		// change that will never come.
 		if s.linkFailure() == "warming" && isTempRelayHost(held) {
 			s.mu.Lock()
-			s.tunnelUp = true
-			s.tunnelHost = held
-			s.tunnelErr = ""
+			if gen == s.linkGen {
+				s.tunnelUp = true
+				s.tunnelHost = held
+				s.tunnelErr = ""
+			}
 			s.mu.Unlock()
 		}
 		return
 	}
 	s.mu.Lock()
+	if gen != s.linkGen {
+		// A clear/off transition landed while this snapshot was
+		// being read; it is authoritative and this stale host
+		// must not be written back over it. The refresh that
+		// transition spawned re-reads the current state.
+		s.mu.Unlock()
+		return
+	}
 	if s.argoDomain != host {
 		s.argoDomain = host
 		s.tunnelHost = host

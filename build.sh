@@ -336,7 +336,12 @@ fi
 # Credential-shape scan of the shipped artifact: a secret that got
 # compiled in (build defaults, a stray literal) must fail the build,
 # not publish. Shapes only -- the scan never prints a match.
-if grep -aqE '[0-9]{8,10}:[A-Za-z0-9_-]{35}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----' "$OUT"; then
+# The PEM shape requires key material (base64 body), not the header
+# alone: core.go PEM-encodes its runtime-generated EC key, so the
+# BEGIN/END literals are in every artifact's .rodata and a
+# header-only pattern refused every build. See
+# tools/check_binary_hygiene.py CREDENTIAL_SHAPES.
+if ! python3 tools/check_binary_hygiene.py --credentials-only "$OUT"; then
 	echo "FATAL: credential-shaped string found in $OUT; refusing to ship" >&2
 	exit 1
 fi

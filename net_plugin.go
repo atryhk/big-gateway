@@ -269,6 +269,7 @@ func (m *netManager) clearPublishedHostLocked() {
 	}
 	m.s.mu.Lock()
 	m.s.tunnelUp = false
+	m.s.linkGen++
 	if host != "" && m.s.argoDomain == host {
 		m.s.argoDomain = ""
 		m.s.tunnelHost = ""

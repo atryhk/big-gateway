@@ -133,6 +133,17 @@ type runtimeState struct {
 	tunnelMode      string // "quick" | "fixed" | "" (disabled)
 	tunnelUp        bool
 	tunnelHost      string
+	// linkGen is bumped under mu by every synchronous link-state
+	// clear/off transition. adoptRelayHost snapshots it before
+	// reading the environ and writes back only if it is unchanged,
+	// so a refresh that was already in flight when the operator
+	// cleared the credential pair (or switched the tunnel off)
+	// cannot resurrect the dead domain / up flag afterwards.
+	linkGen uint64
+	// adoptHook, when set (tests), runs in adoptRelayHost
+	// after the host snapshot and before any write-back, with no
+	// lock held.
+	adoptHook       func()
 	cfIP            string
 	cfPort          int
 	nodeTag         string

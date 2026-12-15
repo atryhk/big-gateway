@@ -943,6 +943,7 @@ func (s *runtimeState) applyRelayToggle(on bool, restart bool) {
 	}
 	s.mu.Lock()
 	s.disableArgo = !on
+	s.linkGen++
 	if !on {
 		s.tunnelUp = false
 		s.tunnelErr = "off"

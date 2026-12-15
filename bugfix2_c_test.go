@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -93,6 +94,70 @@ func TestBugfix2ClearPairNotifiesOff(t *testing.T) {
 	m.apply("on")
 	if fake.started != 0 {
 		t.Fatalf("cleared tunnel resurrected, started=%d", fake.started)
+	}
+}
+
+// A refresh already inside adoptRelayHost when the pair is
+// cleared holds a pre-clear host snapshot; its write-back must
+// not resurrect the dead domain / up flag over the synchronous
+// clear (the aarch64 CI flake: disabled=true up=true
+// domain=fixed.example.test). Deterministic: the snapshot hook
+// parks the in-flight refresh until the clear has landed.
+func TestBugfix2ClearPairStaleAdoptDoesNotResurrect(t *testing.T) {
+	bugfix2RestoreLinkFail(t)
+	s := reachTestState(t)
+	r := s.reach()
+	var actions []string
+	r.connectorActionFn = func(a string) { actions = append(actions, a) }
+	r.engineBuildFn = func() error { return nil }
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	s.mu.Lock()
+	s.envOverrides["RELAY_CONSOLE"] = "1"
+	s.envOverrides["TUNNEL_SECRET"] = "dummy-token"
+	s.envOverrides["PUBLIC_HOST"] = "fixed.example.test"
+	s.argoDomain = "fixed.example.test"
+	s.tunnelHost = "fixed.example.test"
+	s.tunnelUp = true
+	s.adoptHook = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	s.mu.Unlock()
+	if f := s.applyForm(true); !f.wantConnector {
+		t.Fatalf("pair-only form should want connector: %+v", f)
+	}
+	// The refresh applyForm spawned is now parked inside
+	// adoptRelayHost with the pre-clear host snapshot.
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh never entered adoptRelayHost")
+	}
+	s.mu.Lock()
+	s.envOverrides["TUNNEL_SECRET"] = ""
+	s.envOverrides["PUBLIC_HOST"] = ""
+	s.mu.Unlock()
+	f := s.applyForm(true)
+	if f.role != roleOff || f.wantConnector {
+		t.Fatalf("cleared form = %+v, want roleOff", f)
+	}
+	if len(actions) != 1 || actions[0] != "off" {
+		t.Fatalf("connector actions = %v, want [off]", actions)
+	}
+	close(release)
+	// Flush: a synchronous refresh queues behind the parked one
+	// (and the one the clear spawned) on subRefreshMu.
+	s.refreshSubscription()
+	s.mu.RLock()
+	disabled, up, domain := s.disableArgo, s.tunnelUp, s.argoDomain
+	s.mu.RUnlock()
+	if !disabled || up || domain != "" {
+		t.Fatalf("stale adopt resurrected link state disabled=%v up=%v domain=%q",
+			disabled, up, domain)
 	}
 }
 
