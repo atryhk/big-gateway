@@ -100,7 +100,6 @@ _SETTINGS_DEFAULTS = (
 )
 
 
-
 import ctypes
 import hashlib
 import io
@@ -169,7 +168,6 @@ _CLEAR_PACK_CACHE = False
 
 PORT = 0
 HOST_IP = ""
-
 
 
 def apply_defaults():
@@ -1473,72 +1471,6 @@ except BaseException as exc:
     print(str(exc), flush=True)
     sys.exit(3)
 """
-
-
-def _copy_staged(staged, write):
-    """把 staged 的内容分块读出来交给 write；没有内容就什么都不写。
-
-    probe 以前靠 stage_module 留在内存里的整份明文，现在从 memfd /
-    临时文件分块读，峰值与模块大小无关。memfd 的读偏移读完留在
-    文件尾，dlopen 不看偏移，无所谓。
-    """
-    fd = staged.get("fd", -1)
-    if fd >= 0:
-        os.lseek(fd, 0, os.SEEK_SET)
-        while True:
-            chunk = os.read(fd, 256 << 10)
-            if not chunk:
-                break
-            write(chunk)
-        return
-    path = staged.get("path", "")
-    if path:
-        with open(path, "rb") as handle:
-            while True:
-                chunk = handle.read(256 << 10)
-                if not chunk:
-                    break
-                write(chunk)
-
-
-def _ghost_open(work, staged):
-    """写一份幽灵文件并返回它的 fd：目录项永远（或几乎永远）不出现。
-
-    首选 O_TMPFILE：直接在目录上开一个无名 inode，从头到尾没有目录
-    项，写完把 fd 传给子进程即可。文件系统不支持（EOPNOTSUPP/ENOSYS
-    等）时回落到“写临时文件 → 立刻 unlink”（老文件 P 的形态，目录项
-    只存在几微秒）。两种形态子进程都通过 /proc/self/fd/N 打开同一份
-    内容，CDLL 的行为一致。
-
-    注意：fd 必须在 exec 后还开着——os.open 默认不带 O_CLOEXEC，
-    subprocess 的 pass_fds 会把它原样带进子进程。/proc/self/fd/N 在
-    子进程里解析为同一个打开文件描述符；CDLL 打开它时和落盘文件一样
-    要经过挂载点的 noexec 检查，所以 work 仍要选在可执行的挂载点上
-    （见 _exec_candidate_dirs）。
-    """
-    tmpfile = getattr(os, "O_TMPFILE", 0)
-    if tmpfile:
-        try:
-            fd = os.open(work, tmpfile | os.O_RDWR, 0o700)
-        except OSError:
-            fd = -1
-        else:
-            try:
-                _copy_staged(staged, lambda chunk: _write_all_fd(fd, chunk))
-                return fd
-            except OSError:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                raise
-    target = os.path.join(work, "." + _memfd_name("lib") + "." + os.urandom(2).hex())
-    with open(target, "wb") as handle:
-        _copy_staged(staged, handle.write)
-    os.chmod(target, 0o700)
-    fd = os.open(target, os.O_RDONLY)
-    os.unlink(target)
-    return fd
 
 
 def _classify_probe(text):

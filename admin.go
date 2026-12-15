@@ -97,8 +97,6 @@ func (s *runtimeState) adminScope(path string) string {
 	return ""
 }
 
-func isAdminPath(s *runtimeState, path string) bool { return s.adminScope(path) != "" }
-
 // --- password ---------------------------------------------------------------
 
 // adminPasswordState: "env" (ADMIN_PASSWORD set), "hash" (changed,
