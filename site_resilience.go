@@ -31,6 +31,21 @@ const (
 	// it. 300 over 10 s is 30 requests per second sustained.
 	rateWindow = 10 * time.Second
 	rateBurst  = 300
+
+	// loopbackAggBurst caps loopback-arriving requests in aggregate,
+	// on top of each visitor's own rateBurst bucket. Loopback is the
+	// tunnel connector: visitors bucket per CF-Connecting-IP, but a
+	// source that rotates that header (only possible from loopback
+	// itself -- Cloudflare overwrites it for real tunnel traffic)
+	// would otherwise mint a fresh bucket per request and never
+	// shed. Four visitor bursts of aggregate headroom keeps many
+	// simultaneous tunnel visitors clear of it -- the pre-bucketing
+	// behaviour shared one 300 burst across all of loopback -- while
+	// still bounding a rotating-header flood.
+	loopbackAggBurst = 4 * rateBurst
+	// loopbackAggKey is the aggregate bucket's key. The NUL prefix
+	// cannot collide with a client address key.
+	loopbackAggKey = "\x00loopback-aggregate"
 )
 
 // rateLimiter is a small token bucket keyed by client address.
@@ -51,6 +66,14 @@ func newRateLimiter() *rateLimiter {
 
 // allow returns false when the address has exceeded its budget.
 func (r *rateLimiter) allow(addr string) bool {
+	return r.allowCap(addr, rateBurst)
+}
+
+// allowCap is allow with a caller-chosen burst, refilling at
+// burst-per-rateWindow. A key must always be charged at the same
+// burst: the bucket carries no record of which cap filled it. The
+// only non-default caller is the loopback aggregate bucket.
+func (r *rateLimiter) allowCap(addr string, burst int) bool {
 	if r == nil {
 		return true
 	}
@@ -71,15 +94,15 @@ func (r *rateLimiter) allow(addr string) bool {
 
 	b, ok := r.buckets[addr]
 	if !ok {
-		b = &bucket{tokens: rateBurst, last: now}
+		b = &bucket{tokens: float64(burst), last: now}
 		r.buckets[addr] = b
 	}
 	// Refill.
-	per := rateWindow / time.Duration(rateBurst)
+	per := rateWindow / time.Duration(burst)
 	if elapsed := now.Sub(b.last); elapsed > 0 {
 		b.tokens += float64(elapsed / per)
-		if b.tokens > rateBurst {
-			b.tokens = rateBurst
+		if b.tokens > float64(burst) {
+			b.tokens = float64(burst)
 		}
 		b.last = now
 	}
@@ -88,6 +111,24 @@ func (r *rateLimiter) allow(addr string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// allowLoopbackRequest charges one request that arrived over
+// loopback: the visitor's own bucket first (CF-Connecting-IP for a
+// tunnel visitor, the loopback peer itself for a direct local
+// request with no tunnel headers), then the loopback aggregate.
+// Visitor-first means one flooding visitor sheds on its own bucket
+// without draining the aggregate other visitors share; the
+// aggregate is what a rotating-CF-Connecting-IP flood runs into.
+// The sniff/accept paths exempt loopback only so this per-visitor
+// charge can happen once the head is parsed -- exempting it there
+// and charging only tunnel-origin requests here left direct
+// loopback floods completely unlimited.
+func (s *runtimeState) allowLoopbackRequest(req *requestHead) bool {
+	if !s.limiter.allow(s.clientRateKey(req)) {
+		return false
+	}
+	return s.limiter.allowCap(loopbackAggKey, loopbackAggBurst)
 }
 
 // clientKeyAddr reduces a peer address ("ip:port" or a bare

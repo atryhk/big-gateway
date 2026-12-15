@@ -51,6 +51,12 @@ SECTION_MAX_ENTROPY = 7.2
 # The build-defaults input scan in build.sh stays header-strict:
 # those inputs are hostnames/paths/enums, where a PEM header is
 # never legitimate.
+# No allowlist here, deliberately: the fetch (tunnel) module links
+# cloudflared's hello-world origin EC key (tlsconfig/hello_ca.go), a
+# real but upstream-public private key whose shape is indistinguishable
+# from a leaked one. It is removed before this gate runs --
+# tools/scrub.py zeroes that exact block by SHA-256 fingerprint -- so
+# this scan stays maximally strict and any other PEM still fails.
 _PEM_SEP = rb"(?:\r?\n|\\n)"
 # 旧式 PEM 头（bug-hunt4 第20队漏检）：BEGIN RSA/EC/DSA PRIVATE KEY
 # 后跟 Proc-Type:/DEK-Info: 头行与空行，再是 base64 体。头行不是

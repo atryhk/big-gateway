@@ -3876,7 +3876,8 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		// after the sniff.
 		// Loopback is the tunnel connector: its visitors are
 		// rate-limited per CF-Connecting-IP after the head is
-		// parsed (serveFrontend), not as one shared bucket here.
+		// parsed (serveFrontend charges every loopback request,
+		// tunnel or direct), not as one shared bucket here.
 		if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
 			writeServiceUnavailable(cs)
 			return
@@ -6549,7 +6550,14 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 			_ = bw.Flush()
 			return
 		}
-		if s.tunnelOrigin(req) && !s.limiter.allow(s.clientRateKey(req)) {
+		// Every loopback request is charged here, not only
+		// tunnel-origin ones: the sniff/accept paths exempted
+		// loopback so tunnel visitors could bucket per
+		// CF-Connecting-IP, and a direct loopback request with no
+		// CF headers must still land in its own (peer) bucket or
+		// a local flood is unlimited. Non-loopback connections
+		// were already charged at the sniff/accept.
+		if isLoopbackRemote(remote) && !s.allowLoopbackRequest(req) {
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_ = writeResponse(bw, req, 503, jsonContent,
 				[]byte(`{"error":"room full","capacity":32}`), nil, false)
@@ -7424,7 +7432,8 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 			// This listener only ever serves the game frontend, so the
 			// rate limit applies to every connection here -- there is no
 			// TLS client to confuse. The multiplexer's path applies it
-			// after the first-byte sniff instead.
+			// after the first-byte sniff instead. Loopback is charged
+			// per request in serveFrontend, as on the multiplexer.
 			if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
 				writeServiceUnavailable(c)
 				_ = c.Close()
@@ -7508,8 +7517,17 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 		}
 		defer s.releaseIP(key)
 	}
+	// The rescue is rate-limited like any other loopback arrival:
+	// the visitor's own bucket (key, re-bucketed per CF-IP above)
+	// plus the loopback aggregate, so rotating CF-Connecting-IP
+	// cannot turn the rescue into an unbounded bypass of a full
+	// room.
+	rateOK := s.limiter.allow(key)
+	if rateOK && isLoopbackRemote(remote) {
+		rateOK = s.limiter.allowCap(loopbackAggKey, loopbackAggBurst)
+	}
 	if err != nil || (!tunnelRescue && !overCapacityReadable(req)) ||
-		!s.limiter.allow(key) {
+		!rateOK {
 		writeServiceUnavailable(conn)
 		return
 	}
