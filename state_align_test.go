@@ -13,7 +13,7 @@ import (
 )
 
 func TestStoreLegacyDBMigratesToJSON(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c4")
 	identity := []byte("11111111-2222-3333-4444-555555555555\n")
 	sealed, err := sealState(identity)
@@ -50,7 +50,7 @@ func TestStoreLegacyDBMigratesToJSON(t *testing.T) {
 }
 
 func TestCacheLegacyNameMigrates(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	if err := os.WriteFile(filepath.Join(dir, ".c3"), []byte("cache-bytes"), 0660); err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestCacheLegacyNameMigrates(t *testing.T) {
 }
 
 func TestLeaderboardFileAppearsOnFirstLoad(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	st := s.driftState()
 	if st.scoreCount() != 0 {
@@ -100,7 +100,7 @@ func TestLeaderboardFileAppearsOnFirstLoad(t *testing.T) {
 // still be present. Asking for any other state file first must not
 // claim the cache for it; the cache then migrates byte-identical.
 func TestStatePathDoesNotClaimCacheForIdentity(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	cache := []byte("cache-bytes-unchanged")
 	if err := os.WriteFile(filepath.Join(dir, ".c3"), cache, 0660); err != nil {
@@ -129,7 +129,7 @@ func TestStatePathDoesNotClaimCacheForIdentity(t *testing.T) {
 // the differing legacy cache is preserved under a readable legacy
 // name, never deleted and never left hidden.
 func TestCacheBothPresentPreservesLegacy(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	if err := os.WriteFile(filepath.Join(dir, "driftline-cache.db"), []byte("current"), 0600); err != nil {
 		t.Fatal(err)
@@ -154,7 +154,7 @@ func TestCacheBothPresentPreservesLegacy(t *testing.T) {
 // Both cache names present with identical bytes: the duplicate is
 // removed, which loses nothing.
 func TestCacheBothPresentIdenticalRemoved(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	for _, name := range []string{"driftline-cache.db", ".c3"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("same"), 0600); err != nil {
@@ -174,7 +174,7 @@ func TestCacheBothPresentIdenticalRemoved(t *testing.T) {
 // created 0600, and a group-writable board from an older install is
 // tightened on load.
 func TestLeaderboardFileMode0600(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir}
 	_ = s.driftState()
 	info, err := os.Stat(filepath.Join(dir, driftlineStateFile))

@@ -199,7 +199,7 @@ func parityCases() []struct{ name, request string } {
 func parityLive(t *testing.T, assetDir string) int {
 	t.Helper()
 	t.Setenv("ASSET_CACHE_DIR", assetDir)
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{
 		argoInboundLive: true,
 		subPath:         "zhkarc",
@@ -310,7 +310,7 @@ func parityFakeInbound(t *testing.T) int {
 
 func parityRetired(t *testing.T, assetDir, script string) int {
 	t.Helper()
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	var cmd *exec.Cmd
 	port := freePort(t)
 	if script == "app.py" {
@@ -353,7 +353,7 @@ func parityForms(t *testing.T) []struct {
 	}
 	// One shared asset pack, so the manifest (sizes, hash prefixes)
 	// is the same document on every form.
-	assetDir := t.TempDir()
+	assetDir := tempDirRetry(t)
 	for name, size := range map[string]int{
 		"driftline-assets-1.pack": 12345,
 		"driftline-assets-2.pack": 678,

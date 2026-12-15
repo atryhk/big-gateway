@@ -137,7 +137,7 @@ func TestRetiredRangeAndConditionalIgnored(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredServer(t, dir)
 	port := freePort(t)
 	startRetired(t, dir, port)
@@ -186,7 +186,7 @@ func TestRetiredServesDriftlineIdentity(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredServer(t, dir)
 	port := freePort(t)
 	startRetired(t, dir, port)
@@ -287,7 +287,7 @@ func TestRetiredNodeServerRuns(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredNodeServer(t, dir)
 	port := freePort(t)
 	cmd := exec.Command("node", "index.js", "--port", fmt.Sprint(port))
@@ -365,7 +365,7 @@ func TestRetiredServesImmediatelyWhenFree(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredServer(t, dir)
 	port := freePort(t)
 	startRetired(t, dir, port)
@@ -381,7 +381,7 @@ func TestRetiredPortProbeTimeout(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredServer(t, dir)
 	port, holder := holdFreePort(t)
 	defer holder.Close()
@@ -419,7 +419,7 @@ func TestRetiredPortProbeWaitsThenServes(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	writeRetiredServer(t, dir)
 	port, holder := holdFreePort(t)
 	go func() {

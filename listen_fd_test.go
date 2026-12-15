@@ -37,7 +37,7 @@ func TestListenMultiplexerBadFDsFailsClosed(t *testing.T) {
 
 func TestListenFDEnvCapture(t *testing.T) {
 	t.Setenv("DRIFTLINE_LISTEN_FD", "7")
-	s := &runtimeState{baseDir: t.TempDir()}
+	s := &runtimeState{baseDir: tempDirRetry(t)}
 	_ = s.initConfig()
 	if s.listenFD != 7 {
 		t.Fatalf("listenFD=%d want 7", s.listenFD)

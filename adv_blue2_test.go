@@ -34,7 +34,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestBlue2NoAccessLogNamesSubPath(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{
 		port: 10385, subPath: "91a55b6eb6a4a39d",
 		uuid: "6999c632-602c-4e3c-a1ec-18118154e8dc", runtimeDir: dir,
@@ -71,8 +71,8 @@ func TestBlue2NoAccessLogNamesSubPath(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBlue2CoverPagesStableAcrossDeployments(t *testing.T) {
-	a := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
-	b := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	a := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
+	b := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	for _, path := range []string{"/", "/about", "/leaderboard", "/robots.txt"} {
 		ra := respondTo(t, a, "GET", path, "example.com")
 		rb := respondTo(t, b, "GET", path, "example.com")
@@ -156,7 +156,7 @@ func TestBlue2SealedSidSpxKept(t *testing.T) {
 	})
 	enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
 
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	stateDir := filepath.Join(dir, ".local", "state")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatalf("mkdir state: %v", err)
@@ -186,7 +186,7 @@ func TestBlue2SealedSidSpxKept(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBlue2CertCommonName(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{hy2SNI: "www.bing.com"}
 	certFile := filepath.Join(dir, "tls.crt")
 	keyFile := filepath.Join(dir, "tls.key")
@@ -348,8 +348,8 @@ func TestBlue2RetiredHeaderParity(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	s := &runtimeState{runtimeDir: t.TempDir()}
-	dir := t.TempDir()
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
+	dir := tempDirRetry(t)
 	p := filepath.Join(dir, "app.py")
 	script := s.buildRetiredServer(p)
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
@@ -440,7 +440,7 @@ func TestBlue2RetiredKeepAliveBudgetPython(t *testing.T) {
 		t.Skip("python3 not available")
 	}
 	s := &runtimeState{}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	p := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(p, []byte(s.buildRetiredServer(p)), 0o755); err != nil {
 		t.Fatalf("write retired server: %v", err)
@@ -456,7 +456,7 @@ func TestBlue2RetiredKeepAliveBudgetNode(t *testing.T) {
 		t.Skip("node not available")
 	}
 	s := &runtimeState{}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	p := filepath.Join(dir, "index.js")
 	if err := os.WriteFile(p, []byte(s.buildRetiredServer(p)), 0o755); err != nil {
 		t.Fatalf("write retired node server: %v", err)

@@ -24,7 +24,7 @@ import (
 )
 
 func TestResolveBaseDirSeesEnv(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	t.Setenv("APP_BASE_DIR", dir)
 	s := &runtimeState{envOverrides: make(map[string]string)}
 	if got := s.resolveBaseDir(); got != dir {
@@ -50,8 +50,8 @@ func TestResolveBaseDirFallsBackToCwd(t *testing.T) {
 // of it: a process-env value beats an envOverride, and an envOverride
 // beats the working-directory fallback when the environment is empty.
 func TestResolveBaseDirPrecedence(t *testing.T) {
-	dir := t.TempDir()
-	other := t.TempDir()
+	dir := tempDirRetry(t)
+	other := tempDirRetry(t)
 	if dir == other {
 		t.Fatal("temp dirs collided")
 	}

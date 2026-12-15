@@ -11,7 +11,7 @@ import (
 // from the .bak written by the last save, identity intact, instead
 // of silently regenerating.
 func TestStoreTruncatedRestoresFromBackup(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	identity := []byte("11111111-2222-3333-4444-555555555555\n")
 	if err := writeSealedState(idPath, identity); err != nil {
@@ -50,7 +50,7 @@ func TestStoreTruncatedRestoresFromBackup(t *testing.T) {
 // are quarantined (never silently overwritten) and the store reads
 // as empty so regeneration is explicit, not hidden.
 func TestStoreDoubleDamageQuarantines(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	if err := writeSealedState(idPath, []byte("identity\n")); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestStoreDoubleDamageQuarantines(t *testing.T) {
 // the marker setting survives and the file is not rewritten larger
 // with garbage.
 func TestSettingsBitflipRestoresFromBackup(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	plain := []byte("NOTIFY_NAME=marker-keep\n")
 	sealed, err := sealEnv(plain)
 	if err != nil {
@@ -123,7 +123,7 @@ func TestSettingsBitflipRestoresFromBackup(t *testing.T) {
 // R008 without a backup: quarantine + defaults, never rewrite the
 // damaged bytes into a fresh seal.
 func TestSettingsDamagedNoBackupQuarantines(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	sealed, err := sealEnv([]byte("NOTIFY_NAME=marker\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestSettingsDamagedNoBackupQuarantines(t *testing.T) {
 // Plaintext upload (including a Chinese value) still seals and
 // loads: the damage discriminator must not eat the designed path.
 func TestSettingsPlaintextUploadStillSeals(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	path := filepath.Join(base, "driftline-settings.dat")
 	if err := os.WriteFile(path,
 		[]byte("NOTIFY_NAME=小影一号\nGOOD=keep\n"), 0600); err != nil {
@@ -184,7 +184,7 @@ func TestSettingsPlaintextUploadStillSeals(t *testing.T) {
 // damage and restored from backup, not read as healthy until the
 // next save overwrites both copies.
 func TestStoreEntryBitflipRestoresFromBackup(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	identity := []byte("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
 	if err := writeSealedState(idPath, identity); err != nil {
@@ -227,7 +227,7 @@ func TestStoreEntryBitflipRestoresFromBackup(t *testing.T) {
 // JSON-valid garbage entries -> quarantine, empty doc, and no
 // "identity preserved" path taken.
 func TestStoreEntryDamageBothCopiesQuarantines(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	if err := writeSealedState(idPath, []byte("identity\n")); err != nil {
 		t.Fatal(err)
@@ -273,7 +273,7 @@ func flipStoreEntryChar(t *testing.T, raw []byte) []byte {
 // restore from backup, never seal the empty file over the backup.
 func TestSettingsEmptyRestoresFromBackup(t *testing.T) {
 	for _, empty := range [][]byte{{}, []byte("# only a comment\n\n")} {
-		base := t.TempDir()
+		base := tempDirRetry(t)
 		plain := []byte("NOTIFY_NAME=marker-keep\n")
 		sealed, err := sealEnv(plain)
 		if err != nil {
@@ -314,7 +314,7 @@ func TestSettingsEmptyRestoresFromBackup(t *testing.T) {
 // Audit 2.1 without a backup: an empty settings file is
 // quarantined and defaults used, not sealed as "clear everything".
 func TestSettingsEmptyNoBackupQuarantines(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	path := filepath.Join(base, "driftline-settings.dat")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -334,7 +334,7 @@ func TestSettingsEmptyNoBackupQuarantines(t *testing.T) {
 // Cheap item: main file deleted but backup survives -> restore
 // from backup (store and settings), identity/settings preserved.
 func TestMainMissingRestoresFromBackup(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	identity := []byte("identity-survives-deletion\n")
 	if err := writeSealedState(idPath, identity); err != nil {
@@ -348,7 +348,7 @@ func TestMainMissingRestoresFromBackup(t *testing.T) {
 		t.Fatalf("identity after main deletion = %q ok=%v", got, ok)
 	}
 
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	sealed, err := sealEnv([]byte("NOTIFY_NAME=still-here\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +443,7 @@ func TestAboutCopiesClaimStateFiles(t *testing.T) {
 func TestStoreDamageDoesNotResurrectStaleFragment(t *testing.T) {
 	seed := func(t *testing.T) (dir, idPath, store string) {
 		t.Helper()
-		dir = t.TempDir()
+		dir = tempDirRetry(t)
 		idPath = filepath.Join(dir, ".c4")
 		if err := writeSealedState(idPath, []byte("current-identity\n")); err != nil {
 			t.Fatal(err)

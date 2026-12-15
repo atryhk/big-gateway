@@ -47,9 +47,9 @@ func batch5Messages(t *testing.T, raw string) []string {
 }
 
 func TestBatch5StartupSequence(t *testing.T) {
-	assetDir := t.TempDir()
-	stateDir := t.TempDir()
-	baseDir := t.TempDir()
+	assetDir := tempDirRetry(t)
+	stateDir := tempDirRetry(t)
+	baseDir := tempDirRetry(t)
 	asset1 := []byte("asset-one")
 	asset2 := []byte("asset-two-longer")
 	for name, content := range map[string][]byte{
@@ -99,10 +99,10 @@ func TestBatch5StartupSequence(t *testing.T) {
 }
 
 func TestBatch5StartupMissingAssetAndSyncHost(t *testing.T) {
-	t.Setenv("ASSET_CACHE_DIR", t.TempDir()) // empty: both assets missing
+	t.Setenv("ASSET_CACHE_DIR", tempDirRetry(t)) // empty: both assets missing
 	t.Setenv("SYNC_HOST", "https://sync.example.com:8443/path?token=secret")
 	s := &runtimeState{port: 8080, argoPort: 18802, inRealPort: 19002,
-		runtimeDir: t.TempDir()}
+		runtimeDir: tempDirRetry(t)}
 	buf := batch5Capture(s)
 	s.logStartup()
 	got := batch5Messages(t, buf.String())
@@ -145,7 +145,7 @@ func TestBatch5StartupMissingAssetAndSyncHost(t *testing.T) {
 }
 
 func TestBatch5AccessLogKnownOnly(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	buf := batch5Capture(s)
 	// Known routes, allowlisted methods/statuses, v4 and v6 peers.
 	s.logAccessLine("203.0.113.9", "GET", "/", 200)
@@ -180,7 +180,7 @@ func TestBatch5AccessLogKnownOnly(t *testing.T) {
 }
 
 func TestBatch5AccessLogAfterRespond(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	s.cachedSub = "c3Vic2NyaXB0aW9u"
 	buf := batch5Capture(s)
 	// Drive requests the way serveFrontend does: respond, then log.
@@ -222,7 +222,7 @@ func TestBatch5AccessLogAfterRespond(t *testing.T) {
 }
 
 func TestBatch5LogBudgetsAndSuppressedSummary(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	buf := batch5Capture(s)
 	for i := 0; i < driftlineAccessPerMinute+5; i++ {
 		s.logAccessLine("192.0.2.1", "GET", "/", 200)
@@ -266,7 +266,7 @@ func TestBatch5LogBudgetsAndSuppressedSummary(t *testing.T) {
 }
 
 func TestBatch5ScoreLogAndPersistFailure(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	buf := batch5Capture(s)
 	resp := driftPostScore(t, s, "192.0.2.20:1", `{"name":"ace","score":42}`)
 	if !strings.Contains(statusLine(resp), " 201 ") {
@@ -281,7 +281,7 @@ func TestBatch5ScoreLogAndPersistFailure(t *testing.T) {
 	}
 	// A state directory that cannot be written: exact failure line,
 	// no score-submitted line, score still answered.
-	blocker := filepath.Join(t.TempDir(), "blocker")
+	blocker := filepath.Join(tempDirRetry(t), "blocker")
 	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestBatch5ScoreLogAndPersistFailure(t *testing.T) {
 }
 
 func TestBatch5PlayersOnlineNoFrontendFloorPollNoCreate(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	batch5Capture(s)
 	cookie := map[string]string{
 		"Cookie": "driftline_session=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -340,7 +340,7 @@ func TestBatch5PlayersOnlineNoFrontendFloorPollNoCreate(t *testing.T) {
 // issued cookie is presented back, and the handover retires the
 // address entry instead of double-counting the browser.
 func TestBatch5CookielessLoadsCountOnce(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	batch5Capture(s)
 	for i := 0; i < 3; i++ {
 		_ = driftRespond(t, s, "GET", "/", "192.0.2.9:1", nil, "")

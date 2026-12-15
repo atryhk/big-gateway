@@ -9,7 +9,7 @@ import (
 // --- Driftline state -------------------------------------------------------
 
 func TestDriftlineFreshStateIsEmptyAndCoherent(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	st := s.driftState()
 	if st.scoreCount() != 0 {
 		t.Fatalf("fresh board has %d scores, want 0 (no seeds)", st.scoreCount())
@@ -165,7 +165,7 @@ func TestHeaderCountHasNoCapButSizeDoes(t *testing.T) {
 // The method gate: GET/HEAD route, POST only to /api/score, OPTIONS 200,
 // everything else 405 with the implemented Allow set.
 func TestMethodGate(t *testing.T) {
-	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, m := range []string{"GET", "HEAD"} {
 		if resp := respondTo(t, s, m, "/", "example.com"); !strings.Contains(statusLine(resp), " 200 ") {
 			t.Errorf("%s / = %q, want 200", m, statusLine(resp))

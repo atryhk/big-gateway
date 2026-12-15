@@ -144,7 +144,7 @@ func TestBlue4DeepEncodingCannotReachSub(t *testing.T) {
 	t.Setenv("ACCESS_TOKEN", "TOKREF999")
 	s := &runtimeState{
 		port: 10385, subPath: "af709bdf3004871c",
-		uuid: "6999c632-602c-4e3c-a1ec-18118154e8dc", runtimeDir: t.TempDir(),
+		uuid: "6999c632-602c-4e3c-a1ec-18118154e8dc", runtimeDir: tempDirRetry(t),
 	}
 	s.cachedSub = "c3Vic2NyaXB0aW9u"
 	for depth := 1; depth <= 6; depth++ {
@@ -184,7 +184,7 @@ func TestBlue4RenderedErrorShapes(t *testing.T) {
 		}
 	}
 	// Live error bodies are the app shapes the templates mirror.
-	live := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	live := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	if body := respBody(respondTo(t, live, "GET", "/nope", "example.com")); !strings.Contains(body, "404") || !strings.Contains(body, "Driftline") {
 		t.Fatalf("live 404 body = %q", body)
 	}

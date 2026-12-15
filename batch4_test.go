@@ -115,7 +115,7 @@ func TestBatch4DownstreamCloseDedupe(t *testing.T) {
 }
 
 func TestBatch4PlayersOnlineVaries(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	if got := s.status().PlayersOnline; got != 0 {
 		t.Fatalf("fresh players_online = %d, want 0", got)
 	}

@@ -16,7 +16,7 @@ func adminTestState(t *testing.T) *runtimeState {
 	adminState.mu.Lock()
 	adminState.failures = make(map[string]*adminFailure)
 	adminState.mu.Unlock()
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	return &runtimeState{
 		port: 10385, baseDir: dir,
 		runtimeDir:   filepath.Join(dir, ".local", "state"),

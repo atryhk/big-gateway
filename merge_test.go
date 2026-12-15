@@ -81,7 +81,7 @@ func respBody(resp string) string {
 // ---------------------------------------------------------------------------
 
 func TestRangeAndConditionalIgnored(t *testing.T) {
-	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	full := respondTo(t, s, "GET", "/favicon.ico", "example.com")
 	if !strings.Contains(statusLine(full), " 200 ") {
 		t.Fatalf("plain GET = %q, want 200", statusLine(full))
@@ -521,7 +521,7 @@ func udpListening(t *testing.T, port int) bool {
 }
 
 func TestGenerateCertProducesValidPair(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{hy2SNI: "example.com"}
 	certFile := dir + "/tls.crt"
 	keyFile := dir + "/tls.key"
@@ -544,7 +544,7 @@ func TestGenerateCertProducesValidPair(t *testing.T) {
 // The pin is only set for a pair that parses: a corrupt-but-decodable cert
 // must not leave a pin behind for a certificate nothing can use.
 func TestCertPinRequiresValidPair(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	s := lifecycleBoot(t, base)
 	pin := s.certPin
 	if pin == "" {
@@ -577,7 +577,7 @@ func TestCertPinRequiresValidPair(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestHealthEndpointsPublicJSON(t *testing.T) {
-	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, path := range []string{"/healthz", "/health", "/ping"} {
 		for _, remote := range []string{"127.0.0.1:1234", "[::1]:1234",
 			"192.0.2.1:1234", "[2001:db8::1]:1234", ""} {

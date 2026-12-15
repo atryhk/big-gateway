@@ -53,7 +53,7 @@ func readAll(t *testing.T, conn net.Conn) string {
 }
 
 func TestBatch7RelayHandshakeErrorShape(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	cases := []struct {
 		name, bare, wantStatus, wantBody, wantExtra string
 	}{
@@ -150,7 +150,7 @@ func TestBatch7OverCapacityReadable(t *testing.T) {
 }
 
 func TestBatch7ServeOverCapacity(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir(), limiter: newRateLimiter()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t), limiter: newRateLimiter()}
 	cases := []struct{ name, request, want string }{
 		{"status", "GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n",
 			"HTTP/1.1 200 OK"},
@@ -265,14 +265,14 @@ func TestBatch7CapacityStatusReadableAllForms(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available")
 	}
-	assetDir := t.TempDir()
+	assetDir := tempDirRetry(t)
 
 	// Live form: the real frontend listener, whose per-IP ceiling is
 	// the room capacity.
 	live := &runtimeState{
 		subPath:    "zhkarc",
-		runtimeDir: filepath.Join(t.TempDir(), "state"),
-		baseDir:    t.TempDir(),
+		runtimeDir: filepath.Join(tempDirRetry(t), "state"),
+		baseDir:    tempDirRetry(t),
 		connSem:    make(chan struct{}, 512),
 		limiter:    newRateLimiter(),
 	}

@@ -29,7 +29,7 @@ func TestHoneypotNeverAccepted(t *testing.T) {
 	// baseDir in a temp dir: the honeypot hit rotates credentials
 	// and persists settings; without it the sealed file lands in
 	// the repo root and breaks the next full run.
-	s := &runtimeState{baseDir: t.TempDir()}
+	s := &runtimeState{baseDir: tempDirRetry(t)}
 	t.Setenv("ACCESS_TOKEN", "real-token")
 	t.Setenv("HONEYPOT_TOKEN", "decoy-token")
 	if s.subTokenAccepted("decoy-token") {
@@ -82,7 +82,7 @@ func TestNotifyIdentityFallbacks(t *testing.T) {
 }
 
 func TestHoneypotAutoRotate(t *testing.T) {
-	s := &runtimeState{baseDir: t.TempDir()}
+	s := &runtimeState{baseDir: tempDirRetry(t)}
 	t.Setenv("ACCESS_TOKEN", "old-token")
 	t.Setenv("HONEYPOT_TOKEN", "decoy-token")
 	if s.subTokenAccepted("decoy-token") {

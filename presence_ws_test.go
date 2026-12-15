@@ -14,7 +14,7 @@ import (
 // The claimed presence socket upgrades even when the relay channel
 // is not live, joins silently, answers ping, and echoes close.
 func TestPresenceWSUpgradeSilentJoin(t *testing.T) {
-	s := &runtimeState{baseDir: t.TempDir(), runtimeDir: t.TempDir()}
+	s := &runtimeState{baseDir: tempDirRetry(t), runtimeDir: tempDirRetry(t)}
 	client, server := net.Pipe()
 	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	req := &requestHead{method: "GET", path: "/api/presence", rawPath: "/api/presence",
@@ -86,7 +86,7 @@ func TestPresenceWSUpgradeSilentJoin(t *testing.T) {
 // A malformed handshake gets the game error page, not a 404 and not
 // a bare library answer.
 func TestPresenceWSBadHandshake(t *testing.T) {
-	s := &runtimeState{baseDir: t.TempDir(), runtimeDir: t.TempDir()}
+	s := &runtimeState{baseDir: tempDirRetry(t), runtimeDir: tempDirRetry(t)}
 	client, server := net.Pipe()
 	req := &requestHead{method: "GET", path: "/api/presence", rawPath: "/api/presence",
 		headers: map[string]string{
@@ -125,13 +125,13 @@ func TestAssetsCountsThinEngineFile(t *testing.T) {
 
 func testAssetsCountsEngineFile(t *testing.T, mode string) {
 	t.Setenv("DRIFTLINE_ENGINE_MODE", mode)
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	engine := []byte("engine-bytes")
 	if err := os.WriteFile(filepath.Join(base, "driftline-engine.so"),
 		engine, 0644); err != nil {
 		t.Fatal(err)
 	}
-	s := &runtimeState{baseDir: base, runtimeDir: t.TempDir()}
+	s := &runtimeState{baseDir: base, runtimeDir: tempDirRetry(t)}
 	entries := s.verifyAssetPack()
 	if len(entries) != 1 || !entries[0].Present ||
 		entries[0].Name != "driftline-engine.so" ||
@@ -147,7 +147,7 @@ func testAssetsCountsEngineFile(t *testing.T, mode string) {
 // Numbered store keys from the previous shape read back and migrate
 // to game-named keys on first read; identity bytes are unchanged.
 func TestStoreEntryKeyMigration(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	want := []byte("identity-bytes")
 	sealed, err := sealState(want)
 	if err != nil {

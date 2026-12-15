@@ -93,7 +93,7 @@ func assertDriftHeaders(t *testing.T, what, resp string) {
 }
 
 func TestDriftlineLiveRoutesAndHeaders(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	cases := []struct {
 		method, target, wantStatus, wantType, wantBody string
 	}{
@@ -176,7 +176,7 @@ func TestDriftlineLiveRoutesAndHeaders(t *testing.T) {
 }
 
 func TestDriftlineHealthAndStatusJSON(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	// Public: a non-loopback peer gets the same health document.
 	for _, path := range []string{"/health", "/healthz", "/ping"} {
 		resp := driftRespond(t, s, "GET", path, "192.0.2.99:1234", nil, "")
@@ -204,7 +204,7 @@ func TestDriftlineHealthAndStatusJSON(t *testing.T) {
 	}
 	// Status shape and lobby counting: loading the game creates a
 	// session; a lone status probe does not invent a pilot.
-	fresh := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	fresh := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	st := fresh.status()
 	if st.Game != "driftline" || st.Capacity != 32 || len(st.Rooms) != 1 ||
 		st.Rooms[0].Name != "arena-1" || st.PlayersOnline != 0 {
@@ -221,7 +221,7 @@ func TestDriftlineHealthAndStatusJSON(t *testing.T) {
 }
 
 func TestDriftlineScoreXSSClampPersist(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{port: 10385, runtimeDir: dir}
 	resp := driftPostScore(t, s, "192.0.2.20:1",
 		`{"name":"<script>alert(1)</script>","score":99999999}`)
@@ -268,14 +268,14 @@ func TestDriftlineScoreXSSClampPersist(t *testing.T) {
 		t.Fatalf("restarted board lost the score: %s", api)
 	}
 	// A fresh deployment has an empty board: no seed scores.
-	s3 := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s3 := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	if got := s3.driftState().scoreCount(); got != 0 {
 		t.Fatalf("fresh board has %d seed scores", got)
 	}
 }
 
 func TestDriftlineScoreRate413AndBadPayload(t *testing.T) {
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t)}
 	// Six accepted submissions per minute per client key; the seventh is
 	// 429. A different key is unaffected.
 	for i := 0; i < 6; i++ {
@@ -312,7 +312,7 @@ func TestDriftlineScoreRate413AndBadPayload(t *testing.T) {
 		t.Fatalf("bad payloads recorded scores: %d -> %d", before, got)
 	}
 	// Top-100 keep: the board never grows past the cap.
-	st := (&runtimeState{runtimeDir: t.TempDir()}).driftState()
+	st := (&runtimeState{runtimeDir: tempDirRetry(t)}).driftState()
 	for i := 0; i < 150; i++ {
 		st.addScore("", "pilot", i)
 	}
@@ -327,7 +327,7 @@ func TestDriftlineScoreRate413AndBadPayload(t *testing.T) {
 func TestDriftlineSubscriptionUnauthIsApp404(t *testing.T) {
 	t.Setenv("ACCESS_TOKEN", "test-token-value")
 	t.Setenv("SUB_TOKEN", "")
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	s.cachedSub = "c3Vic2NyaXB0aW9u"
 	unknown := driftRespond(t, s, "GET", "/definitely-not-a-page", "192.0.2.40:1", nil, "")
 	for _, target := range []string{"/zhkarc", "/zhkarc?token=wrong", "/%7ahkarc", "//zhkarc"} {
@@ -407,7 +407,7 @@ func TestDriftlineRetiredTemplatesClean(t *testing.T) {
 		}
 	}
 	// Template syntax, where the runtime is available.
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	py := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(py, []byte(s.buildRetiredServer(py)), 0o755); err != nil {
 		t.Fatal(err)

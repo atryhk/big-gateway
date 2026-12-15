@@ -34,7 +34,7 @@ func TestArenaShellBudgetAndAssets(t *testing.T) {
 }
 
 func TestMaterializeHashSkipAndDrift(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	materializeArenaAssets(dir)
 	p := filepath.Join(dir, "assets", "arena.js")
 	body, err := os.ReadFile(p)

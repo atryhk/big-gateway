@@ -13,9 +13,9 @@ import (
 )
 
 func TestBatch6StartupSixOfSixAndManifest(t *testing.T) {
-	assetDir := t.TempDir()
-	stateDir := t.TempDir()
-	baseDir := t.TempDir()
+	assetDir := tempDirRetry(t)
+	stateDir := tempDirRetry(t)
+	baseDir := tempDirRetry(t)
 	asset1 := []byte("asset-one")
 	asset2 := []byte("asset-two-longer")
 	for name, content := range map[string][]byte{
@@ -90,8 +90,8 @@ func TestBatch6StartupSixOfSixAndManifest(t *testing.T) {
 }
 
 func TestBatch6ManifestMissingAsset(t *testing.T) {
-	t.Setenv("ASSET_CACHE_DIR", t.TempDir())
-	s := &runtimeState{port: 10385, runtimeDir: t.TempDir(), baseDir: t.TempDir()}
+	t.Setenv("ASSET_CACHE_DIR", tempDirRetry(t))
+	s := &runtimeState{port: 10385, runtimeDir: tempDirRetry(t), baseDir: tempDirRetry(t)}
 	resp := driftRespond(t, s, "GET", "/api/assets", "192.0.2.10:1", nil, "")
 	want := `{"game":"driftline","asset_pack":"driftline-assets-1.0",` +
 		`"present":0,"total":2,"bytes_total":0}`

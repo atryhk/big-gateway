@@ -45,7 +45,7 @@ func TestFetchedKeyBlobDoesNotOpenUnderConstant(t *testing.T) {
 }
 
 func TestFetchedKeyMigrationKeepsIdentity(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c5")
 	plain := []byte("# state v1\nidentity-bytes\n")
 

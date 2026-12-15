@@ -159,7 +159,7 @@ func TestAuditInvalidValuesRejected(t *testing.T) {
 // P1-3: failed persist leaves memory untouched.
 func TestAuditPersistFailureRollsBack(t *testing.T) {
 	s := reachTestState(t)
-	blocker := filepath.Join(t.TempDir(), "file")
+	blocker := filepath.Join(tempDirRetry(t), "file")
 	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}

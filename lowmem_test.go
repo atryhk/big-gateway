@@ -8,28 +8,6 @@ import (
 	"testing"
 )
 
-// tempDirRetry 与 t.TempDir 等价，但清理时容忍偶发的
-// "unlinkat ... bad file descriptor"（CI 上全量套件里偶发，
-// 目录本身已删或 fd 被并发回收时 RemoveAll 报错会把用例判失败）。
-func tempDirRetry(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "driftline-lowmem-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		for i := 0; i < 5; i++ {
-			if err := os.RemoveAll(dir); err == nil {
-				return
-			}
-			if _, err := os.Stat(dir); os.IsNotExist(err) {
-				return
-			}
-		}
-	})
-	return dir
-}
-
 // --- 128 MB 专用档的开关与数值 ------------------------------------------
 
 func TestLowMemWantedByCgroup(t *testing.T) {

@@ -76,7 +76,7 @@ func stateFile(t *testing.T, base, name string) string {
 
 // Three restarts against the same state dir must not move anything.
 func TestRestartPreservesIdentity(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	first := snapshot(t, lifecycleBoot(t, base))
 	for i := 0; i < 3; i++ {
 		got := snapshot(t, lifecycleBoot(t, base))
@@ -88,7 +88,7 @@ func TestRestartPreservesIdentity(t *testing.T) {
 
 // Deleting one state file at a time: what survives, what rotates.
 func TestStateDeletionMatrix(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	orig := snapshot(t, lifecycleBoot(t, base))
 
 	// .c5 (state.dat) holds the keypair: deleting it mints a new pbk, and
@@ -160,7 +160,7 @@ func TestStateCorruptionMatrix(t *testing.T) {
 
 	for _, file := range []string{".c1", ".c2", ".c4", ".c5"} {
 		for _, how := range []string{"sealed-garbage", "zeroed", "plain-garbage"} {
-			base := t.TempDir()
+			base := tempDirRetry(t)
 			orig := snapshot(t, lifecycleBoot(t, base))
 			corrupt(t, base, file, how)
 			got := snapshot(t, lifecycleBoot(t, base))
@@ -231,7 +231,7 @@ func TestStateCorruptionMatrix(t *testing.T) {
 // Upgrade path: a deployment that predates sealing has plaintext state
 // files. Booting the new code must keep every value and seal the files.
 func TestUpgradeFromPlaintextState(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	orig := snapshot(t, lifecycleBoot(t, base))
 	dir := filepath.Join(base, ".local", "state")
 
@@ -287,7 +287,7 @@ func TestUpgradeFromPlaintextState(t *testing.T) {
 // rewritten markerless by that boot. This is the panel-compatibility case:
 // no state wipe, no identity rotation, only the storage shape moves.
 func TestUpgradeFromLegacySealedState(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	orig := snapshot(t, lifecycleBoot(t, base))
 	dir := filepath.Join(base, ".local", "state")
 
@@ -329,7 +329,7 @@ func TestUpgradeFromLegacySealedState(t *testing.T) {
 // The pre-seal state.dat format is "# state v1\n<base64 json>\n": build one
 // from scratch (not by un-sealing) and check the values survive.
 func TestUpgradeFromHandBuiltOldStateDat(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	s := lifecycleBoot(t, base)
 	dir := filepath.Join(base, ".local", "state")
 

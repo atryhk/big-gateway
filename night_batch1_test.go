@@ -8,7 +8,7 @@ import (
 
 // One browser = page session + joined presence socket; count once.
 func TestPlayersOnlineNoDoubleCount(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	st := s.driftState()
 	st.touchSession("cookie-a", true)
 	st.socketJoined()
@@ -29,7 +29,7 @@ func TestPlayersOnlineNoDoubleCount(t *testing.T) {
 // Probe cheap alignment: ordinary faces agree, admin never claims
 // maintenance, status is one schema, robots/favicon exist.
 func TestProbeFacesAligned(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	admin := driftRespond(t, s, "GET", "/admin", "192.0.2.40:1", nil, "")
 	if strings.Contains(strings.ToLower(admin), "maintenance") {
 		t.Fatalf("/admin claims maintenance")

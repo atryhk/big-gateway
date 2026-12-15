@@ -33,7 +33,7 @@ import (
 
 func TestBlue3NoLogLeaksSecrets(t *testing.T) {
 	t.Setenv("ACCESS_TOKEN", "TOKREF999")
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{
 		port: 10385, subPath: "af709bdf3004871c",
 		uuid: "6999c632-602c-4e3c-a1ec-18118154e8dc", runtimeDir: dir,
@@ -194,7 +194,7 @@ func blue3CompareResp(t *testing.T, what string, live, ret blue3Resp) {
 func blue3StartRetiredPython(t *testing.T, port int) {
 	t.Helper()
 	s := &runtimeState{}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	p := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(p, []byte(s.buildRetiredServer(p)), 0o755); err != nil {
 		t.Fatalf("write retired server: %v", err)
@@ -209,7 +209,7 @@ func blue3StartRetiredPython(t *testing.T, port int) {
 func blue3StartRetiredNode(t *testing.T, port int) {
 	t.Helper()
 	s := &runtimeState{}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	p := filepath.Join(dir, "index.js")
 	if err := os.WriteFile(p, []byte(s.buildRetiredServer(p)), 0o755); err != nil {
 		t.Fatalf("write retired server: %v", err)
@@ -324,7 +324,7 @@ func TestBlue3MalformedRequests(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBlue3PinIsDerNotSpki(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{runtimeDir: dir, hy2SNI: "www.bing.com"}
 	if err := s.ensureKeysAndCerts(); err != nil {
 		t.Fatalf("ensureKeysAndCerts: %v", err)

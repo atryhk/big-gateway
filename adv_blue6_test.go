@@ -79,7 +79,7 @@ func TestBlue6RetiredUnreadBody(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	pyPort := freePort(t)
 	blue3StartRetiredPython(t, pyPort)
 	var nodePort int
@@ -117,7 +117,7 @@ func TestBlue6RetiredContentLengthTransferEncoding(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	pyPort := freePort(t)
 	blue3StartRetiredPython(t, pyPort)
 	var nodePort int

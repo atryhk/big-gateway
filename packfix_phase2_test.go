@@ -32,7 +32,7 @@ func TestInitConfigUnwritableBaseDir(t *testing.T) {
 		// A regular file as baseDir: MkdirAll can never create a directory
 		// under it, for any user (even root) -- deterministic, no
 		// permission bits needed.
-		base := filepath.Join(t.TempDir(), "not-a-dir")
+		base := filepath.Join(tempDirRetry(t), "not-a-dir")
 		if err := os.WriteFile(base, []byte("x"), 0600); err != nil {
 			t.Fatalf("write file: %v", err)
 		}
@@ -47,7 +47,7 @@ func TestInitConfigUnwritableBaseDir(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses permission bits")
 		}
-		ro := filepath.Join(t.TempDir(), "ro")
+		ro := filepath.Join(tempDirRetry(t), "ro")
 		if err := os.Mkdir(ro, 0555); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}

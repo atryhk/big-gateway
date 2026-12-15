@@ -14,7 +14,7 @@ import (
 // was found in a real deployment:
 
 func TestRetireReplacesTheFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	original := "#!/usr/bin/env python3\nMODULE_KEY = ''\nTUNNEL_SECRET = ''\n"
 	if err := os.WriteFile(target, []byte(original), 0o755); err != nil {
@@ -58,7 +58,7 @@ func TestRetireReplacesTheFile(t *testing.T) {
 // nor touches image directories: unrelated user files beside the launcher
 // survive the rewrite untouched.
 func TestRetireLeavesUnrelatedFilesAlone(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -87,7 +87,7 @@ func TestRetireLeavesUnrelatedFilesAlone(t *testing.T) {
 // debugger, leaves one behind -- and it holds the same source in a form
 // `strings` reads. Replacing app.py without removing it replaces nothing.
 func TestRetireRemovesTheBytecodeCache(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -116,7 +116,7 @@ func TestRetireRemovesTheBytecodeCache(t *testing.T) {
 // updated has recent mtimes, and that is the self-consistent story
 // (TestRetireCleansRuntimeState).
 func TestRetireDoesNotBackdateTheFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -145,7 +145,7 @@ func TestRetireDoesNotBackdateTheFile(t *testing.T) {
 // The state files themselves stay: they are the running
 // process's identity and the game's scores.
 func TestRetireCleansRuntimeState(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -214,7 +214,7 @@ func TestRetireCleansRuntimeState(t *testing.T) {
 // again -- the rewrite is not free, and a file that changes on every boot is
 // its own signal.
 func TestRetireIsIdempotent(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	target := filepath.Join(dir, "app.py")
 	if err := os.WriteFile(target, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -274,7 +274,7 @@ func TestRetiredTemplatesLookHandwritten(t *testing.T) {
 // bytes still move mtime, and a manifest mtime landing in the same
 // millisecond as the script rewrite reads as one batch touching both.
 func TestRetireManifestWriteIfChanged(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	manifest := filepath.Join(dir, "requirements.txt")
 	body := "# Driftline game server: Python standard library only.\n"
 	if err := os.WriteFile(manifest, []byte(body), 0o644); err != nil {

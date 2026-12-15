@@ -14,7 +14,7 @@ func TestHardenSubFileExpires180(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real 180s TTL wait; skipped in -short mode")
 	}
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{}
 	s.subFilePath = filepath.Join(dir, ".tmp", "session.tmp")
 	s.subFileTTL = 180 * time.Second

@@ -40,7 +40,7 @@ func oldAssetVersion(uuid, sni string) string {
 // recomputation -- IP -> UUID -> path -- must fail, and the path must be
 // stable across restarts of the same state directory.
 func TestDerivedSubPathNotDerivableFromIP(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	boot := func() *runtimeState {
 		t.Setenv("SERVER_IP", simIP)
 		t.Setenv("SERVER_PORT", "10385")

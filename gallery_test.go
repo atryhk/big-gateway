@@ -13,7 +13,7 @@ import (
 // counts, original + download routes, disk materialization
 // byte-identical to served bytes, tunnel cover allowed.
 func TestGalleryLibrary(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	if !strings.Contains(driftlineArenaPage, `<a href="/gallery">Gallery</a>`) {
 		t.Fatal("homepage nav missing Gallery")
 	}
@@ -52,7 +52,7 @@ func TestGalleryLibrary(t *testing.T) {
 		t.Fatal("unknown gallery slug not 404")
 	}
 	// Disk materialization matches served bytes.
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	materializeArenaAssets(dir)
 	for _, it := range galleryItems {
 		disk, err := os.ReadFile(filepath.Join(dir, "assets", "gallery", it.Slug+".png"))

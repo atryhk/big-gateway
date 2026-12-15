@@ -243,7 +243,7 @@ func TestFindFreePortExhausted(t *testing.T) {
 // old fixed 18800/19000 blocks an operator could recognise across
 // deployments; the two workers never share a port or the main port.
 func TestInitConfigLoopbackPortsRandomRange(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	for k, v := range map[string]string{
 		"SERVER_IP":   simIP,
 		"SERVER_PORT": "10385",
@@ -389,7 +389,7 @@ func TestEnvUUIDInvalidFallsThroughToNextKey(t *testing.T) {
 // already on disk is only fixed by deleting .c4. This pins that behaviour
 // rather than pretending the env check covers it.
 func TestStaleInvalidUUIDOnDiskStillWins(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	boot := func(env map[string]string) *runtimeState {
 		for k, v := range map[string]string{
 			"SERVER_IP": simIP, "SERVER_PORT": "10385", "EXPORT_FILE": "0",
@@ -491,7 +491,7 @@ func TestRequestHeadLineEndings(t *testing.T) {
 // without a Host, and never a Location. A Host-less HTTP/1.1 request is
 // rejected at parse before routing.
 func TestIndexPathsAreApp404Variants(t *testing.T) {
-	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 3000, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, path := range []string{"/index.html", "/home/index.html", "/home/"} {
 		resp := respondTo(t, s, "GET", path, "example.com")
 		if got := statusLine(resp); !strings.Contains(got, " 404 ") {
@@ -510,7 +510,7 @@ func TestIndexPathsAreApp404Variants(t *testing.T) {
 // --- L13: damaged sealed state is damage, not plaintext -------------------
 
 func TestReadStateFileDamagedSealed(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c4")
 
 	// Valid sealed: still reads.
@@ -823,7 +823,7 @@ func TestLoadProfileAndEnvFileSkipsEmptyValues(t *testing.T) {
 		"API_PATH": "zhkarc",
 		"GOOD":     "keep",
 	}}
-	s.baseDir = t.TempDir()
+	s.baseDir = tempDirRetry(t)
 	s.loadProfileAndEnvFile(`{"API_PATH": "", "GOOD": "", "NEW": "val", "NULLKEY": null}`)
 	if got := s.envOverrides["API_PATH"]; got != "zhkarc" {
 		t.Fatalf("JSON branch: API_PATH = %q, want %q (empty entry overwrote it)", got, "zhkarc")
@@ -841,7 +841,7 @@ func TestLoadProfileAndEnvFileSkipsEmptyValues(t *testing.T) {
 	// Env-file branch: a blank line in the .c7 must not overwrite, a
 	// real line still lands. (The file is re-sealed on disk by the load;
 	// that happens in the temp dir, not in a real state dir.)
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	if err := os.WriteFile(filepath.Join(base, ".c7"),
 		[]byte("API_PATH=\nGOOD2=keep2\n# comment\n\n"), 0600); err != nil {
 		t.Fatalf("writing test .c7: %v", err)

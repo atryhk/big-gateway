@@ -19,7 +19,7 @@ func freeUDPPort(t *testing.T) int {
 }
 
 func TestUDPHeartbeatStandalone(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir(), hy2Port: freeUDPPort(t)}
+	s := &runtimeState{runtimeDir: tempDirRetry(t), hy2Port: freeUDPPort(t)}
 	t.Setenv("NODE_UDP", "off")
 	s.applyForm(false)
 	s.syncUDPHeartbeat()
@@ -92,7 +92,7 @@ func TestUDPHeartbeatBindConflictHonest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer blocker.Close()
-	s := &runtimeState{runtimeDir: t.TempDir(), hy2Port: port}
+	s := &runtimeState{runtimeDir: tempDirRetry(t), hy2Port: port}
 	t.Setenv("NODE_UDP", "off")
 	s.applyForm(false)
 	s.syncUDPHeartbeat()

@@ -18,7 +18,7 @@ const simIP = "203.0.113.10" // TEST-NET-3, documentation only
 
 func simBoot(t *testing.T, env map[string]string) *runtimeState {
 	t.Helper()
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	for k, v := range map[string]string{
 		"SERVER_IP":     simIP,
 		"SERVER_PORT":   "10385",
@@ -187,7 +187,7 @@ func TestSimSubscriptionMatrix(t *testing.T) {
 }
 
 func TestSimStateDeletion(t *testing.T) {
-	base := t.TempDir()
+	base := tempDirRetry(t)
 	boot := func() *runtimeState {
 		t.Setenv("SERVER_IP", simIP)
 		t.Setenv("SERVER_PORT", "10385")

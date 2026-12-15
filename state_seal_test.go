@@ -161,7 +161,7 @@ func storeEntryBlob(t *testing.T, dir, name string) []byte {
 // --- file helpers --------------------------------------------------------
 
 func TestWriteSealedStateRoundTrip(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c2")
 	want := []byte("-----BEGIN EC PRIVATE KEY-----\nabc\n")
 
@@ -214,7 +214,7 @@ func TestWriteSealedStateRoundTrip(t *testing.T) {
 // work, and the read must upgrade the file in place -- deleting it would rotate
 // the identity and invalidate every client.
 func TestReadStateFileMigratesPlaintext(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c4")
 	plain := []byte("12345678-1234-1234-1234-123456789abc\n")
 	if err := os.WriteFile(path, plain, 0600); err != nil {
@@ -254,7 +254,7 @@ func TestReadStateFileMigratesPlaintext(t *testing.T) {
 }
 
 func TestReadStateFileMissing(t *testing.T) {
-	if _, ok := readStateFile(filepath.Join(t.TempDir(), "nope")); ok {
+	if _, ok := readStateFile(filepath.Join(tempDirRetry(t), "nope")); ok {
 		t.Fatalf("a missing file reported ok")
 	}
 }
@@ -263,7 +263,7 @@ func TestWriteSealedStateIsAtomic(t *testing.T) {
 	// A half-written state file is worse than a missing one: the missing one is
 	// regenerated, the half-written one is not. The write goes through a temp
 	// file and a rename, so a reader never sees a partial file.
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c3")
 
 	if err := writeSealedState(path, []byte("first")); err != nil {
@@ -293,7 +293,7 @@ func TestWriteSealedStateIsAtomic(t *testing.T) {
 // .c4/.c5 are otherwise rewritten only when the identity itself changes, so
 // waiting for the next write would leave the marker on disk indefinitely.
 func TestReadStateFileMigratesLegacySealed(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c5")
 	plain := []byte("# state v1\nidentity-bytes\n")
 
@@ -326,7 +326,7 @@ func TestReadStateFileMigratesLegacySealed(t *testing.T) {
 // recognise damage by: non-text bytes that fail the tag check are damage,
 // because every plaintext state format is text).
 func TestReadStateFileDamagedRawSealed(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	path := filepath.Join(dir, ".c4")
 	sealed, err := sealState([]byte("12345678-1234-4333-8444-123456789abc\n"))
 	if err != nil {
@@ -392,7 +392,7 @@ func TestUnsealEnvBlobEndingInCR(t *testing.T) {
 // land in the store only, and a store entry wins over the retained
 // fragment.
 func TestStoreMergeDualRead(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	idPath := filepath.Join(dir, ".c4")
 	identity := []byte("11111111-2222-3333-4444-555555555555\n")
 	sealed, err := sealState(identity)

@@ -20,7 +20,7 @@ import (
 // --- A1/A2: homepage coherence ---------------------------------------------
 
 func TestBlue7HomepageCoherent(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	home := respondTo(t, s, "GET", "/", "example.com")
 	body := respBody(home) + arenaJS
 	for _, want := range []string{"Driftline", "Endless arena",
@@ -55,7 +55,7 @@ func TestBlue7HomepageCoherent(t *testing.T) {
 // --- A3: no validators -------------------------------------------------------
 
 func TestBlue7NoValidators(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, path := range []string{"/", "/about", "/leaderboard",
 		"/api/status", "/health", "/favicon.ico", "/robots.txt", "/nope"} {
 		resp := respondTo(t, s, "GET", path, "example.com")
@@ -72,7 +72,7 @@ func TestBlue7NoValidators(t *testing.T) {
 // --- A4: robots --------------------------------------------------------------
 
 func TestBlue7RobotsCanonical(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", argoDomain: "tunnel.example.net", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", argoDomain: "tunnel.example.net", runtimeDir: tempDirRetry(t)}
 	a := respondTo(t, s, "GET", "/robots.txt", "evil.example.org")
 	b := respondTo(t, s, "GET", "/robots.txt", "other.example.com")
 	if respBody(a) != respBody(b) {
@@ -280,7 +280,7 @@ func TestBlue7HeaderLimits(t *testing.T) {
 // --- B9: Range/conditional ignored -------------------------------------------
 
 func TestBlue7RangeIgnored(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, h := range []map[string]string{
 		{"Range": "bytes=0-9,20-29,-5"},
 		{"Range": "bytes=999999-,888888-"},
@@ -301,7 +301,7 @@ func TestBlue7RangeIgnored(t *testing.T) {
 // --- B10/B11: connection shed and no Alt-Svc ---------------------------------
 
 func TestBlue7NoAltSvcAnywhere(t *testing.T) {
-	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: t.TempDir()}
+	s := &runtimeState{port: 10385, subPath: "zhkarc", runtimeDir: tempDirRetry(t)}
 	for _, target := range []string{"/", "/about", "/leaderboard", "/nope",
 		"/robots.txt", "/api/status", "/health", "/index.html"} {
 		resp := respondTo(t, s, "GET", target, "example.com")
@@ -397,7 +397,7 @@ func TestBlue7RetiredParity(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not available")
 	}
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	pyPort := freePort(t)
 	blue3StartRetiredPython(t, pyPort)
 	var nodePort int

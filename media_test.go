@@ -42,7 +42,7 @@ func TestMediaSSRFTable(t *testing.T) {
 }
 
 func TestMediaDefaultOnAndSign(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	// Default ON and homepage-visible: unset serves the face.
 	if !s.mediaEnabled() {
 		t.Fatal("media not enabled by default")
@@ -112,7 +112,7 @@ func TestMediaDefaultOnAndSign(t *testing.T) {
 }
 
 func TestMediaHLSRewrite(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	pl := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n" +
 		"#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n" +
 		"seg1.ts\nhttps://cdn.example.com/seg2.ts\n"
@@ -128,7 +128,7 @@ func TestMediaHLSRewrite(t *testing.T) {
 }
 
 func TestMediaConcurrencyCap(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	if !s.mediaAcquire() || !s.mediaAcquire() {
 		t.Fatal("first two streams refused")
 	}
@@ -148,7 +148,7 @@ func TestMediaConcurrencyCap(t *testing.T) {
 // resolve, the media face leaks no item/operator detail, and
 // spectate reports the same online count as the status API.
 func TestVisibleFacesNavAndSpectate(t *testing.T) {
-	s := &runtimeState{runtimeDir: t.TempDir()}
+	s := &runtimeState{runtimeDir: tempDirRetry(t)}
 	for _, want := range []string{
 		`<a href="/media">Media</a>`, `<a href="/spectate">Spectate</a>`,
 	} {

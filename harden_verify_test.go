@@ -349,7 +349,7 @@ func TestHardenScrubArgvNobody(t *testing.T) {
 }
 
 func TestHardenCrashLeavesNoCore(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	hardDir := filepath.Join(dir, "hardened")
 	ctrlDir := filepath.Join(dir, "control")
 	_ = os.MkdirAll(hardDir, 0o755)
@@ -406,7 +406,7 @@ func TestHardenEnvironNamesGone(t *testing.T) {
 }
 
 func TestHardenSubFileExpires(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	s := &runtimeState{}
 	s.subFilePath = filepath.Join(dir, ".tmp", "session.tmp")
 	s.subFileTTL = 2 * time.Second
