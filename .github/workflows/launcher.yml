@@ -170,7 +170,8 @@ jobs:
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
           python3 tools/check_dependency_pins.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene
+          python3 tools/check_source_credentials.py
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials
 
       - name: Probe face checklist (fallback routes/assets)
         run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher
@@ -183,3 +184,56 @@ jobs:
         # in main.yml or launcher.yml. A new check script that is not wired
         # into a step fails here instead of rotting. Stdlib only, no pip.
         run: python3 tools/ci_check_coverage.py
+
+  release:
+    name: Publish launcher bundle
+    # 启动器改动不触发 main 全量构建；没有自己的发布 job，
+    # 启动器修复就滞后到下次引擎发布（bug-hunt4 第14队）。
+    # 只认 push 到 main/master（门禁精确白名单），手动/PR
+    # 构建绝不覆盖 latest。包内含每种 Node 形态的
+    # package-lock.json：部署随行锁文件，npm 不再现场解析
+    # 未钉传递依赖（check_dependency_pins 盯住随行清单）。
+    needs: [launcher]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: launcher-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Bundle launchers with lockfiles and publish to latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tar --sort=name --owner=0 --group=0 --numeric-owner -cf - \
+            launcher/python/classic/app.py \
+            launcher/python/classic/requirements.txt \
+            launcher/python/thin/app.py \
+            launcher/python/thin/requirements.txt \
+            launcher/python/offline/app.py \
+            launcher/python/offline/requirements.txt \
+            launcher/node/classic/index.js \
+            launcher/node/classic/package.json \
+            launcher/node/classic/package-lock.json \
+            launcher/node/thin/index.js \
+            launcher/node/thin/package.json \
+            launcher/node/thin/package-lock.json \
+            launcher/node/offline/index.js \
+            launcher/node/offline/package.json \
+            launcher/node/offline/package-lock.json \
+            tools/signing_policy.json \
+            | gzip -n > launcher-bundle.tar.gz
+          sha256sum launcher-bundle.tar.gz > launcher-bundle.tar.gz.sha256
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --title "runtime latest" \
+              --notes "obfuscated runtime artifacts and launcher bundle" \
+              || gh release view latest >/dev/null
+          fi
+          gh release upload latest launcher-bundle.tar.gz \
+            launcher-bundle.tar.gz.sha256 --clobber

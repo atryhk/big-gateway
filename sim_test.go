@@ -28,6 +28,8 @@ func simBoot(t *testing.T, env map[string]string) *runtimeState {
 		"PUBLIC_HOST":   "",  // so each boot must clear the previous case's
 		"TUNNEL_SECRET": "",  // tunnel settings before applying `env`.
 		"OFFLINE_MODE":  "",
+		"TUNNEL_MODE":   "",
+		"DISABLE_ARGO":  "",
 	} {
 		t.Setenv(k, v)
 	}

@@ -647,6 +647,8 @@ def parse_settings(raw):
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
+        if not k.strip():
+            continue  # 与核心 parseSettingsLayer 对齐：空键不入表
         out[k.strip()] = v.strip().strip("'\"")
     return out
 
@@ -712,6 +714,15 @@ def apply_console_relay_settings():
     """
     saved = settings()
     if saved.get("RELAY_CONSOLE") != "1":
+        # TUNNEL_MODE 墓碑回放（与核心 applyBootSettingsReplay 对齐）：
+        # 只要出现在 settings 里就以它为准，含空墓碑——控制台开隧道
+        # 逃生口要能压过面板 TUNNEL_MODE=off，无 RELAY_CONSOLE 标记
+        # 时也不能漏。空值清环境，非空写环境。
+        if "TUNNEL_MODE" in saved:
+            if saved["TUNNEL_MODE"]:
+                os.environ["TUNNEL_MODE"] = saved["TUNNEL_MODE"]
+            else:
+                os.environ.pop("TUNNEL_MODE", None)
         return
     for name in ("TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST",
                  "TUNNEL_MODE"):
@@ -746,9 +757,14 @@ def _open_url(request, timeout):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             new = super().redirect_request(req, fp, code, msg,
                                            headers, newurl)
-            if new is not None and urllib.parse.urlsplit(
-                    newurl).netloc != urllib.parse.urlsplit(
-                    req.full_url).netloc:
+            old_parts = urllib.parse.urlsplit(req.full_url)
+            new_parts = urllib.parse.urlsplit(newurl)
+            # 异主机不转发；同主机 https->http 降级也不转发，
+            # 令牌不能落到明文通道上。
+            if new is not None and (
+                    new_parts.netloc != old_parts.netloc
+                    or (old_parts.scheme == "https"
+                        and new_parts.scheme != "https")):
                 new.remove_header("Authorization")
             return new
 
@@ -825,6 +841,23 @@ def fetch_settings():
             (existing.get("CODEC_KEY") or existing.get("MODULE_KEY"))
             and (out.get("CODEC_KEY") or out.get("MODULE_KEY"))):
         return out
+    if existing:
+        # 双钥合并保设置：本地与拉取都带钥（轮换恢复）时绝不整表
+        # 覆盖——控制台设置以本地为准，只从拉取件采纳新钥匙，
+        # 合并后重新密封落盘。封不了（缺 cryptography）就只在
+        # 内存里用合并表，本次取钥不受影响，本地文件原样保留。
+        merged = dict(out)
+        merged.update(existing)
+        for key_name in ("CODEC_KEY", "MODULE_KEY"):
+            if out.get(key_name):
+                merged[key_name] = out[key_name]
+            elif key_name in merged and not merged[key_name]:
+                del merged[key_name]
+        sealed = _seal_settings(merged)
+        if sealed is None:
+            return merged
+        blob = sealed
+        out = merged
     # 写侧翻转：只写新名 driftline-settings.dat，写成功后删旧名
     # .c7/default.c7。密钥轮换时旧副本留一份下次还会错配，且
     # 编号碎片形状本就不该长期留在部署目录。双读已发过一个
@@ -846,7 +879,8 @@ def fetch_settings():
     except OSError:
         pass
     if wrote:
-        for name in (".c7", "config.env", "default.c7"):
+        # config.env 是操作员手写配置，永不删除；只清旧密封名。
+        for name in (".c7", "default.c7"):
             for directory in {_app_base(), _BASE}:
                 try:
                     os.remove(os.path.join(directory, name))
@@ -860,6 +894,20 @@ def fetch_settings():
 # 否则整条链路会停在"拿不到容器密钥"，读起来像密钥有问题而不是少装了一个包
 # ——而这两件事的修法完全不同：一个是 `pip install cryptography`，另一个是重新下载。
 _crypto_error = ""
+
+
+def _seal_settings(table):
+    """把键值表密封成裸 blob（nonce|密文，配置标签），与
+    parse_settings 的裸 blob 读法互逆。封不了返回 None。"""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        return None
+    plain = "".join("%s=%s\n" % (k, v) for k, v in table.items()
+                    if k and "\n" not in str(v)).encode("utf-8")
+    nonce = os.urandom(12)
+    key = hashlib.sha256(b"runtime-config-seal-v1").digest()
+    return nonce + AESGCM(key).encrypt(nonce, plain, None)
 
 
 def _unseal_blob(blob, label, quiet=False):
@@ -1651,7 +1699,13 @@ def _probe_fork(target):
     启动后 20 秒的检查档之外。
     """
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError:
+        # fork 失败别漏管道两端：探针会重试，漏一次少两个 fd。
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
     if pid == 0:
         # 子进程：只做试载，然后 _exit，绝不回到启动器逻辑。
         try:
@@ -1682,7 +1736,12 @@ def _probe_fork(target):
                 pass
             except OSError:
                 break
-            done, status = os.waitpid(pid, os.WNOHANG)
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                # SIGCHLD 被设成自动回收时子进程已被收走：按管道
+                # 里有没有错误文本判，不把探针本身变成异常。
+                done, status = pid, 0
             if done:
                 # 子进程已退出，把管道里剩下的读完。
                 try:
@@ -1847,9 +1906,18 @@ def pack_manifest_url():
 # 哈希对不上时刷新一次（见 ensure），免得旧元数据把新包错判成篡改。
 _manifest_cache = None
 _manifest_loaded = False
+_manifest_lock = threading.Lock()
 
 
 def _fetch_manifest(refresh=False):
+    # 并发校验竞态：旧实现先置 loaded 再出网，并发线程读到
+    # None 按"无法校验"放行，等于绕过哈希校验。整段串行化，
+    # 后来者等第一份结果（或刷新结果）再判。
+    with _manifest_lock:
+        return _fetch_manifest_locked(refresh)
+
+
+def _fetch_manifest_locked(refresh=False):
     """拉一次 assets.json，返回 {文件名: sha256}；拉不到返回 None。
 
     拉不到不是致命错：元数据只是校验用的，包本身的解封、ELF 校验、
@@ -2416,9 +2484,10 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                     logged_stopped = True
                 if fail != "off":
                     os.environ[_m("LINK_FAIL")] = "stopped"
-                # 自死残留域名不能继续公布。
-                if published and os.environ.get(
-                        _m("PUBLIC_HOST")) == published:
+                # 自死残留临时域名不能继续公布；固定域名是
+                # 用户配置，清掉下次 on 就丢了固定入口。
+                _cur = os.environ.get(_m("PUBLIC_HOST"), "")
+                if _cur and _cur.lower().endswith(".trycloudflare.com"):
                     os.environ.pop(_m("PUBLIC_HOST"), None)
                 missing_since = None
                 if on_stopped is not None:
@@ -2529,9 +2598,11 @@ def main():
     relay_lock = threading.Lock()
 
     def _clear_published_locked():
-        # 只清我们公布过的域名，用户自己填的固定域名不动。
-        if state["host"] and os.environ.get(
-                _m("PUBLIC_HOST")) == state["host"]:
+        # 清临时域名残留（包括 watch 重连换的新域名，
+        # state["host"] 还是旧的那个）；用户填的固定
+        # 域名不动，清掉下次 on 就丢了固定入口。
+        _cur = os.environ.get(_m("PUBLIC_HOST"), "")
+        if _cur and _cur.lower().endswith(".trycloudflare.com"):
             os.environ.pop(_m("PUBLIC_HOST"), None)
         state["host"] = ""
 
@@ -2712,12 +2783,20 @@ def main():
         except Exception:
             prefetched = None
         core_ready.wait()
-        if not state["down"]:
-            with relay_lock:
-                gen = state["gen"]
-                if state["desired"] is not None:
-                    return  # 已有更新请求，worker 会处理
-            _do_start(gen, prefetched)
+        with relay_lock:
+            if state["down"] or state["desired"] is not None:
+                return  # 已有更新请求，worker 会处理
+            if state["worker"]:
+                return
+            # 初始启动也占 worker 串行位：旧形绕过 worker
+            # 直接 _do_start，与在途 off->on/restart 的
+            # worker 并发 cf_start（stdio 套娃/双连接器）。
+            # 占位后新请求只登记 desired，本线程跑完
+            # 初始启动再以 worker 身份排空它。
+            state["worker"] = True
+            gen = state["gen"]
+        _do_start(gen, prefetched)
+        _relay_worker()
 
     def relay_want_watcher():
         """后台面板热开关中继：核心保存时写 relay.want，启动器照做。

@@ -43,6 +43,7 @@ on:
       - 'tools/check_thin_launcher.py'
       - 'tools/check_workflow_paths.py'
       - 'tools/check_workflow_secrets.py'
+      - 'tools/check_source_credentials.py'
       - 'tools/check_tls_not_rate_limited.py'
       - 'tools/check_woff2.py'
       - 'tools/check_woff2_boot.py'
@@ -213,7 +214,8 @@ jobs:
           python3 tools/check_comments_zh.py
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene
+          python3 tools/check_source_credentials.py
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -1097,10 +1099,11 @@ jobs:
           PY
 
       - name: Gate reacts to real evidence only
-        # Backstop only: each segment self-limits to 60s below, so a
-        # hang fails this step in ~3 minutes with the stage marker in
-        # the log instead of eating the whole 15-minute job silently.
-        timeout-minutes: 5
+        # Backstop only: each segment self-limits below (60s, 120s on
+        # arm), so a hang fails this step with the stage marker in the
+        # log instead of eating the whole 15-minute job silently. The
+        # step budget covers three slow-but-legit arm segments.
+        timeout-minutes: 8
         env:
           NOTIFY_ON: "0"
           TG_NOTIFY: "0"
@@ -1124,18 +1127,39 @@ jobs:
               err = lib.jpeg_CreateDecompress(None)
               mark("created")
               flags = lib.jpeg_std_error()
+              mark("flags")
               ptr = lib.jpeg_mem_src()
+              mark("diag")
               info = json.loads(ctypes.string_at(ptr).decode()) if ptr else {}
               mark("destroying")
               lib.jpeg_destroy_decompress()
               mark("destroyed")
               print(json.dumps({"flags": flags, "diag": info,
                                 "err": bool(err), "mode": info.get("mode")}), flush=True)
+              # Force-exit instead of returning: a normal interpreter
+              # shutdown runs atexit handlers and the loaded module's
+              # destructors, and on the arm runner that path hangs
+              # after destroy has already returned. This runner
+              # destroys immediately after create (unlike the boot
+              # steps above, which poll for seconds first), so engine
+              # goroutines / signal handling / the UDP socket can
+              # still be starting when destroy runs, and teardown
+              # then waits on threads that never finish -- the
+              # empty-preload segment burned its whole 60s that way
+              # while x86 (and the same step in the sibling repo)
+              # exited cleanly. The verdict is flushed above and
+              # nothing after this line matters, so skip teardown.
+              sys.stdout.flush()
+              sys.stderr.flush()
+              os._exit(0)
           """)
 
           open("/tmp/gate_run.py", "w").write(RUNNER)
 
-          SEGMENT_TIMEOUT = 60
+          # Arm runners boot+destroy slower; 120s there is only a
+          # backstop. The runner's forced exit after destroy above
+          # is the actual fix for the post-destroy hang.
+          SEGMENT_TIMEOUT = 120 if "${{ matrix.arch }}" == "arm" else 60
 
           def run(label, env_overrides, port):
               # Hermetic boot: the gate verdict only reads flags/mode, so the

@@ -10,6 +10,11 @@
     依赖在锁里有 resolved+integrity、版本与 package.json 一致；
     传递依赖（koffi 的平台可选包）一并在锁里钉死完整性。
   * tools/requirements-ci.txt：每包 == 钉版且带 --hash。
+  * lockfile 随行：launcher.yml 的 release job 发布的
+    launcher-bundle 必须逐形态带上 package-lock.json（部署
+    只上传启动器文件时锁随行，npm 不现场解析未钉传递依赖）；
+    合影 publish_heying.js 随 pack 分发 thin lockfile 同查。
+    随行清单删一行即红，不靠口头声明。
 
 Run: python3 tools/check_dependency_pins.py
 """
@@ -99,6 +104,21 @@ def main():
                     if path and not entry.get("integrity")]
         check("node %s lock transitive integrity" % form, not unpinned,
               ",".join(unpinned[:3]))
+
+    launcher_yml = read(".github/workflows/launcher.yml")
+    check("launcher release bundle exists",
+          "launcher-bundle.tar.gz" in launcher_yml)
+    for form in ("classic", "thin", "offline"):
+        check("node %s lockfile ships in launcher bundle" % form,
+              "launcher/node/%s/package-lock.json" % form
+              in launcher_yml)
+    try:
+        publish_js = read("tools/publish_heying.js")
+    except OSError:
+        publish_js = ""
+    if publish_js:
+        check("heying pack ships thin lockfile",
+              "launcher/node/thin/package-lock.json" in publish_js)
 
     if fails:
         print("\n%d check(s) failed" % len(fails))

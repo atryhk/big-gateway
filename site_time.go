@@ -161,16 +161,39 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	// State files are owner-only like their neighbours; an older
 	// install may have created the board group-writable.
 	_ = os.Chmod(path, 0600)
+	// quarantine moves a corrupt copy aside (.bad-<unix>, with a
+	// counter so two corruptions in one second cannot overwrite
+	// each other's evidence) instead of letting the next save
+	// destroy it.
+	quarantine := func(target string) {
+		base := target + ".bad-" +
+			strconv.FormatInt(time.Now().Unix(), 10)
+		bad := base
+		for i := 1; ; i++ {
+			if _, serr := os.Stat(bad); os.IsNotExist(serr) {
+				break
+			}
+			bad = base + "-" + strconv.Itoa(i)
+		}
+		if rerr := os.Rename(target, bad); rerr == nil {
+			_ = os.Chmod(bad, 0600)
+		}
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// A surviving .bak is the last saved board; only a
-			// truly fresh deployment writes the empty board.
+			// truly fresh deployment writes the empty board. A
+			// corrupt .bak is quarantined first -- writing the
+			// empty board over it used to destroy the only
+			// recovery copy before anyone looked at it.
 			if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
 				if rows, ok := parseScoreBoard(bak); ok {
 					st.mergeScoresLocked(rows)
+					_ = st.persistLocked(dir)
 					return
 				}
+				quarantine(path + ".bak")
 			}
 			_ = st.persistLocked(dir)
 		}
@@ -182,17 +205,16 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		// so the first save cannot overwrite the only recovery
 		// copy, then fall back to .bak. The About page promises
 		// exactly this; the engine used to silently start empty
-		// and overwrite the evidence.
-		bad := path + ".bad-" + strconv.FormatInt(time.Now().Unix(), 10)
-		if rerr := os.Rename(path, bad); rerr == nil {
-			_ = os.Chmod(bad, 0600)
-		}
+		// and overwrite the evidence. A corrupt .bak gets the
+		// same treatment, not a silent overwrite on first save.
+		quarantine(path)
 		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
 			if brows, bok := parseScoreBoard(bak); bok {
 				st.mergeScoresLocked(brows)
 				_ = st.persistLocked(dir)
 				return
 			}
+			quarantine(path + ".bak")
 		}
 		return
 	}

@@ -373,13 +373,14 @@ func TestAuditLogScrubBoundaries(t *testing.T) {
 // an illegal env combination does not block unrelated saves, but
 // touching the combination still rejects.
 func TestAuditHeyingOfflineAndValidateTouched(t *testing.T) {
-	hasTunnelMode := false
+	// TUNNEL_MODE 三仓都有，合影专属字段是 DISGUISE。
+	hasDisguise := false
 	for _, f := range adminFields("secret") {
-		if f.key == "TUNNEL_MODE" {
-			hasTunnelMode = true
+		if f.key == "DISGUISE" {
+			hasDisguise = true
 		}
 	}
-	if !hasTunnelMode {
+	if !hasDisguise {
 		t.Skip("not heying")
 	}
 	s := reachTestState(t)

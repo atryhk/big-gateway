@@ -33,6 +33,31 @@ const presenceWSIdle = 90 * time.Second
 // the read deadline, so a healthy socket never idle-drops.
 const presenceWSPing = 30 * time.Second
 
+// presenceWSFrameRate bounds inbound frames per socket: presence
+// telemetry is a few frames a minute, but an uncapped ping flood
+// made the server pong at line rate (CPU + bandwidth, 1:1).
+// Burst 60, refill 10/s; exceeding it ends the socket.
+type wsFrameLimiter struct {
+	tokens float64
+	last   time.Time
+}
+
+func (l *wsFrameLimiter) allow(now time.Time) bool {
+	if l.last.IsZero() {
+		l.tokens, l.last = 60, now
+	}
+	l.tokens += now.Sub(l.last).Seconds() * 10
+	if l.tokens > 60 {
+		l.tokens = 60
+	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
 // presenceSessionKey resolves the lobby session a presence socket
 // belongs to, using the same keys as the game page: the session
 // cookie when presented, else the client address. Joining and
@@ -88,6 +113,12 @@ const (
 	presenceMaxPerKey  = 8   // tabs per browser
 	presenceMaxPerIP   = 64  // sockets per client address (NAT-safe)
 	presenceMaxSockets = 256 // global presence socket budget
+	// relayReserveSlots are room slots presence can never
+	// take: a presence socket creates a lobby session, and
+	// the relay gate counts sessions, so fake-session
+	// presence floods filled the room and 503'd the tunnel
+	// node even though presence itself was excluded.
+	relayReserveSlots = 8
 )
 
 // presenceReserveKey atomically checks capacity and counts the
@@ -125,7 +156,8 @@ func (st *driftlineState) presenceReserveKey(key, ipKey string) bool {
 			already = true
 		}
 	}
-	if !already && st.countLocked(time.Now(), true) >= driftlineCapacity {
+	if !already && st.countLocked(time.Now(), true) >=
+		driftlineCapacity-relayReserveSlots {
 		return false
 	}
 	st.joinedSockets++
@@ -321,10 +353,14 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	}
 
 	fragmenting := false
+	var frameLimit wsFrameLimiter
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(presenceWSIdle))
 		opcode, payload, fin, err := readWSFrameFin(br)
 		if err != nil {
+			return
+		}
+		if !frameLimit.allow(time.Now()) {
 			return
 		}
 		// Fragmentation state machine: a continuation without a

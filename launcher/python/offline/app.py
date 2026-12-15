@@ -27,7 +27,8 @@ def _sanitize_name(raw):
     return cleaned or "pilot"
 _score_hits = {}
 _score_lock = threading.Lock()
-_humans, _bot_day = {}, ["", 0]
+_humans, _bot_day = {}, ["", 0, 0]
+_humans_lock = threading.Lock()
 _scores_lock = threading.RLock()
 def _sim_cfg():
     marker = {}
@@ -51,12 +52,31 @@ def _sim_now():
     except Exception:
         return time.localtime()
 def _human_count():
+    # 加锁+封顶：处理线程写、tick 线程遍历（字典遍历中改大小），
+    # 且大量不同地址会让表无界增长。
     now = time.time()
-    for k in [k for k, t in _humans.items() if now - t > 600]: del _humans[k]
-    return len(_humans)
+    with _humans_lock:
+        for k in [k for k, t in _humans.items() if now - t > 600]:
+            del _humans[k]
+        return len(_humans)
+def _human_touch(key):
+    now = time.time()
+    with _humans_lock:
+        for k in [k for k, t in _humans.items() if now - t > 600]:
+            del _humans[k]
+        if key not in _humans and len(_humans) >= 1024:
+            del _humans[min(_humans, key=_humans.get)]
+        _humans[key] = now
 def _score_allowed(key):
     now = time.time()
     with _score_lock:
+        if key not in _score_hits and len(_score_hits) >= 4096:
+            # 硬封顶：只扫旧键会让窗口内大量新键无界增长。
+            for stale in [k for k, v in _score_hits.items()
+                          if not v or now - v[-1] >= 60]:
+                del _score_hits[stale]
+            if len(_score_hits) >= 4096:
+                return False
         hits = [t for t in _score_hits.get(key, []) if now - t < 60]
         if len(hits) >= 6:
             _score_hits[key] = hits
@@ -145,29 +165,38 @@ def _tick_players():
         peak = max(0, min(_sim_cap, round(peak * _sim_scale)) - _human_count())
         if _players < peak and _rng.random() < 0.4: _players += 1
         elif _players > peak and _rng.random() < 0.3: _players -= 1
-        _players = min(_players, _sim_cap)
+        _players = min(_players, _sim_cap,
+                       max(0, 32 - _human_count()))
         if _players < 1 or hour < 6 or _rng.random() > 0.35: return
         day = time.strftime("%Y-%m-%d", time.localtime())
         if _bot_day[0] != day: _bot_day[0], _bot_day[1] = day, 0
-        if _bot_day[1] >= 24: return
-        _bot_day[1] += 1
+        # bot 每 20 分钟记一分：45 秒 tick 曾把每日 24 分预算
+    # 在清晨集中爆发烧完。
+        if _bot_day[1] >= 24 or time.time() - _bot_day[2] < 1200: return
+        _bot_day[1] += 1; _bot_day[2] = time.time()
         _scores.append({"name": "pilot-%02d" % _rng.randint(1, 28),
                         "score": _rng.randint(100, 937), "at": int(time.time())})
         _scores.sort(key=lambda r: (-r["score"], r["at"])); del _scores[100:]
         _save_scores()
 def rooms():
-    out, left = [], _players + _human_count()
-    for i, capacity in enumerate((16, 8, 8), 1):
-        n = min(left, capacity)
-        if i == 1 or n > 0:
-            out.append({"name": "arena-%d" % i, "players": n,
-                        "capacity": capacity})
-        left -= n
-    return out
+    # 总数不超大厅容量（bot+真人曾报 42/32），且飞行员分散
+    # 到各开放房间，不再全挤 arena-1 直到封顶。
+    total = min(32, _players + _human_count())
+    weights = [2, 1, 1][:1 if total < 10 else 2 if total < 20 else 3]
+    raw = [total * w / sum(weights) for w in weights]
+    counts = [int(x) for x in raw]
+    for i in sorted(range(len(weights)),
+                    key=lambda i: raw[i] - counts[i], reverse=True):
+        if sum(counts) >= total: break
+        counts[i] += 1
+    return [{"name": "arena-%d" % (i + 1), "players": n,
+             "capacity": (16, 8, 8)[i]}
+            for i, n in enumerate(counts) if i == 0 or n > 0]
 def status():
     return {"game": "driftline", "version": "1.0",
             "uptime_s": int(time.time() - START),
-            "players_online": _players + _human_count(), "capacity": 32,
+            "players_online": min(32, _players + _human_count()),
+            "capacity": 32,
             "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
 GAME_CSS = ("body{font-family:system-ui,sans-serif;background:#0b1020;"
             "color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}"
@@ -250,12 +279,7 @@ SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"
     "<ol id=board></ol><p><a href=\"/\">Play</a> - "
     "<a href=\"/leaderboard\">Leaderboard</a> - "
     "<a href=\"/media\">Media</a></p><script>"
-    "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{"
-    "document.getElementById('s').textContent='Online '+d.players_online+"
-    "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');"
-    "document.getElementById('board').textContent="
-    "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}"
-    "poll();setInterval(poll,3000)</script></body></html>")
+    "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;var ctl=window.AbortController?new AbortController():null;var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;fetch('/api/spectate',ctl?{signal:ctl.signal}:undefined).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{clearTimeout(timer);busy=false;setTimeout(poll,delay)})}poll()</script></body></html>")
 MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<title>Media library</title>"
     "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
@@ -286,7 +310,8 @@ GALLERY_ITEMS = [
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
 _gallery_cache = {}
-def _gallery_png(item):
+_gallery_lock = threading.Lock()
+def _draw_gallery_png(item):
     slug, _title, _kind, w, h, seed = item
     if slug in _gallery_cache:
         return _gallery_cache[slug]
@@ -321,33 +346,59 @@ def _gallery_png(item):
            + chunk(b"IEND", b""))
     _gallery_cache[slug] = png
     return png
+def _gallery_png(item):
+    with _gallery_lock:
+        if item[0] in _gallery_cache:
+            return _gallery_cache[item[0]]
+        return _draw_gallery_png(item)
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
-    total = sum(len(_gallery_png(it)) for it in GALLERY_ITEMS)
+    # 懒绘制+冷总数诚实：只画本页图片；全库缓存齐了才印
+    # 总数（首访曾为总数把十二张全画）。
+    with _gallery_lock:
+        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
+                  if it[0] in _gallery_cache]
+    if len(cached) == len(GALLERY_ITEMS):
+        total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), sum(cached), page, pages)
+    else:
+        total_line = "<p>%d pictures. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), page, pages)
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<title>Driftline gallery</title>"
-           "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+           "<link rel=\"stylesheet\" href=\"/assets/game.css\">"
+           "<link rel=\"canonical\" href=\"/gallery/%d\">" % page
+           + ("<link rel=\"prev\" href=\"/gallery/%d\">" % (page - 1)
+              if page > 1 else "")
+           + ("<link rel=\"next\" href=\"/gallery/%d\">" % (page + 1)
+              if page < pages else "")
+           + "</head><body>"
            "<h1>Driftline gallery</h1>"
-           "<p>Arena scenes and wallpapers. "
-           "Click for the original.</p>"
-           "<p>%d pictures, %d bytes in total. Page %d of %d.</p>"
-           % (len(GALLERY_ITEMS), total, page, pages)]
+           "<p>Arena scenes and wallpapers drawn by the server. "
+           "Click a picture for the original, or download it.</p>"
+           + total_line]
     for it in GALLERY_ITEMS[(page - 1) * 6:page * 6]:
         out.append(
             "<figure><a href=\"/gallery/img/%s.png\">"
-            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"
+            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\" "
+            "height=\"%d\" loading=\"lazy\" decoding=\"async\"></a>"
             "<figcaption>%s (%s, %dx%d, %d bytes) - "
             "<a href=\"/gallery/download/%s.png\">Download original</a>"
             "</figcaption></figure>"
-            % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
+            % (it[0], it[0], it[1], 240 * it[4] // it[3],
+               it[1], it[2], it[3], it[4],
                len(_gallery_png(it)), it[0]))
     out.append("<p>" + " ".join(
-        "<a href=\"/gallery/%d\">%d</a>" % (p, p)
+        "<a href=\"/gallery/%d\"%s>%d</a>" % (
+            p, ' aria-current="page"' if p == page else "", p)
         for p in range(1, pages + 1)) + "</p>"
+        "<p>Rendering may vary slightly between server builds.</p>"
         "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
         "<a href=\"/media\">Media</a> - "
-        "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+        "<a href=\"/gallery\">Gallery</a> - "
+        "<a href=\"/leaderboard\">Leaderboard</a> - "
+        "<a href=\"/about\">About</a></p></body></html>")
     return "".join(out)
 def _gallery_find(slug):
     for it in GALLERY_ITEMS:
@@ -401,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Retry-After", "2"); self.end_headers(); return
             if not _score_allowed(self.client_address[0]):
                 self.send_response(429); self.send_header("Content-Length", "0"); self.end_headers(); return
-            _humans[self.client_address[0]] = time.time()
+            _human_touch(self.client_address[0])
             _scores.append({"name": name, "score": score, "at": int(time.time())})
             _scores.sort(key=lambda r: (-r["score"], r["at"])); del _scores[100:]
             if not _save_scores():
@@ -467,9 +518,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(SPECTATE_PAGE, "text/html; charset=utf-8", head)
         elif path == "/api/spectate":
             self._send(json.dumps(_spectate()), head=head)
-        elif path == "/gallery" or re.fullmatch(r"/gallery/\d{1,6}", path):
-            q = re.search(r"[?&]page=(\d{1,6})(?:&|$)", self.path)
-            page = int(path[9:]) if path[9:].isascii() and path[9:].isdigit() and len(path[9:]) <= 6 else int(q.group(1)) if q else 1
+        elif path == "/gallery" or (path.startswith("/gallery/")
+                and path[9:].isascii() and path[9:].isdigit()):
+            # 饱和钳制，?page= 忽略（与引擎一致）：超大/非 ASCII
+    # 页码不得 404 或崩溃。
+            digits = path[9:].lstrip("0") if path.startswith("/gallery/") else ""
+            page = int(digits) if 0 < len(digits) <= 6 else (999999 if digits else 1)
             self._send(_gallery_page(page), "text/html; charset=utf-8", head)
         elif path.startswith("/gallery/img/") or path.startswith("/gallery/download/"):
             item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
@@ -479,6 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = _gallery_png(item)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("Content-Length", str(len(data)))
                 if path.startswith("/gallery/download/"):
                     self.send_header("Content-Disposition", 'attachment; filename="%s.png"' % item[0])

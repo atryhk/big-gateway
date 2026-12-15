@@ -157,7 +157,9 @@ func TestBugfix3BOffWinsDuringLoad(t *testing.T) {
 	if got := os.Getenv("LINK_FAIL"); got != "off" {
 		t.Fatalf("LINK_FAIL=%q want off", got)
 	}
-	if _, stopped := fake.counts(); stopped == 0 {
+	// The stale start is now refused before cf_start, so
+	// either it never started or it was stopped after.
+	if started, stopped := fake.counts(); started > 0 && stopped == 0 {
 		t.Fatal("stale start was not stopped")
 	}
 }

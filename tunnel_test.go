@@ -27,7 +27,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_DOMAIN",
-		"OFFLINE_MODE",
+		"OFFLINE_MODE", "TUNNEL_MODE", "DISABLE_ARGO",
 	} {
 		t.Setenv(k, "")
 	}

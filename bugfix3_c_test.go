@@ -340,13 +340,13 @@ func TestBugfix3CPresenceDedupeCapacity(t *testing.T) {
 	// Fill the room with distinct keys; own tab still admitted,
 	// a new key is refused, and the relay gate is not blocked
 	// by presence.
-	for i := 0; i < driftlineCapacity-1; i++ {
+	for i := 0; i < driftlineCapacity-relayReserveSlots-1; i++ {
 		if !st.presenceReserveKey(fmt.Sprintf("c:k%d", i), "2.2.2.2") {
 			t.Fatalf("distinct key %d refused below capacity", i)
 		}
 	}
-	if got := st.playersOnline(); got != driftlineCapacity {
-		t.Fatalf("full room = %d", got)
+	if got := st.playersOnline(); got != driftlineCapacity-relayReserveSlots {
+		t.Fatalf("presence-full room = %d", got)
 	}
 	if !st.presenceReserveKey("c:aaa", "1.1.1.1") {
 		t.Fatal("own tab refused in full room")

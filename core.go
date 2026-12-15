@@ -830,7 +830,7 @@ func (s *runtimeState) envFilePath(warnf func(string, ...interface{})) string {
 				warnf("settings file %s was damaged or empty; %s and defaults will be used", old, quarantineClause(aside))
 				continue
 			}
-			if sealed, err2 := sealEnv(raw); err2 == nil {
+			if sealed, err2 := sealEnv(filterPlaintextSettings(raw)); err2 == nil {
 				raw = sealed
 			}
 		}
@@ -859,6 +859,9 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 	// Keep the thin fallback's plaintext game marker current with
 	// the settings just loaded, before any console save happens.
 	s.syncSimPlayersMarker()
+	// A fresh panel token retires the rotated set now, at boot,
+	// not whenever the next unrelated save happens to persist.
+	s.retireRotationEscapeAtBoot()
 }
 
 func (s *runtimeState) loadProfileLocked(profileStr string,
@@ -897,7 +900,7 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			// First boot: the operator uploaded it in clear. Re-read it into
 			// memory, then replace the file with a sealed copy so the settings
 			// are not sitting in plaintext on the writable layer afterwards.
-			if sealed, err := sealEnv(raw); err == nil {
+			if sealed, err := sealEnv(filterPlaintextSettings(raw)); err == nil {
 				if atomicWrite0600(envFile, sealed) == nil {
 					backupStateFileWarn(envFile, warnf)
 				}
@@ -2278,8 +2281,36 @@ func (s *runtimeState) startEmbeddedEngine() error {
 // instance a live notifier -- honeypot tests in three repos, on
 // two architectures, plus local test runs, each fired a real
 // alert from a fresh process whose debounce had never seen a hit.
-var notifyCIForm = notifyEnvTruthy(os.Getenv("CI")) ||
-	notifyEnvTruthy(os.Getenv("GITHUB_ACTIONS"))
+var notifyCIForm = notifyCIMarkerPresent(os.Getenv)
+
+// notifyCIMarkers are the environment markers common CI systems
+// set. CI/GITHUB_ACTIONS alone missed GitLab/Circle/Jenkins/
+// Buildkite/... runners, where a booted engine with compiled TG
+// defaults would message the operator exactly like the GitHub
+// spam this guard exists to stop.
+var notifyCIMarkers = []string{
+	"CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "TRAVIS",
+	"JENKINS_URL", "BUILDKITE", "TF_BUILD", "TEAMCITY_VERSION",
+	"BITBUCKET_BUILD_NUMBER", "CODEBUILD_BUILD_ID", "DRONE",
+	"APPVEYOR", "GITEA_ACTIONS", "WOODPECKER", "SEMAPHORE",
+}
+
+func notifyCIMarkerPresent(getenv func(string) string) bool {
+	for _, name := range notifyCIMarkers {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			continue
+		}
+		// Boolean markers honour an explicit false; presence
+		// markers (URLs, build numbers) count by existing.
+		switch strings.ToLower(v) {
+		case "0", "false", "no", "off":
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 func notifyEnvTruthy(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
@@ -2701,16 +2732,24 @@ func (s *runtimeState) claimArgoRebuild() bool {
 // listener is degraded, one with no engine is down. The caller must
 // hold the claim from claimArgoRebuild; it is released here.
 func (s *runtimeState) rebuildArgoInbound(wantLive bool) {
-	// Desired-form gate: panel-only must never rebuild in-ws back
-	// (design-review V-1). wantLive only honoured when form runs WS.
-	if wantLive && !s.currentForm().runWS {
-		wantLive = false
-	}
 	defer func() {
 		s.mu.Lock()
 		s.argoRebuildBusy = false
 		s.mu.Unlock()
 	}()
+	// rt1 gate: a refresh tick that claimed the rebuild
+	// before rt1 must not build an engine behind the
+	// stopped runtime (all build paths gate on this; the
+	// boot build is exempt because connectorLoop has not
+	// latched stopped yet on a fresh rt0).
+	if s.reachStopped() {
+		return
+	}
+	// Desired-form gate: panel-only must never rebuild in-ws back
+	// (design-review V-1). wantLive only honoured when form runs WS.
+	if wantLive && !s.currentForm().runWS {
+		wantLive = false
+	}
 	s.mu.Lock()
 	prevLive := s.argoInboundLive
 	s.argoInboundLive = wantLive
@@ -2790,7 +2829,13 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	// Resume a partially-sent card instead of re-sending the
 	// parts that already landed: a failure on part 2 used to
 	// duplicate part 1 on every watcher retry.
-	sum := sha256.Sum256([]byte(subscription + "\x00" + chatID + "\x00" + s.notifyAPIBase()))
+	// Resume identity covers the bot token and the rendered
+	// card itself: a token change mid-card must not skip part 1
+	// for the new bot, and a changed card (entrances/identity)
+	// must not resume into differently-shaped parts.
+	cardSum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	sum := sha256.Sum256([]byte(subscription + "\x00" + chatID + "\x00" +
+		token + "\x00" + s.notifyAPIBase() + "\x00" + hex.EncodeToString(cardSum[:])))
 	sig := hex.EncodeToString(sum[:])
 	s.mu.Lock()
 	start := 0
@@ -2916,6 +2961,10 @@ type tgSendError struct {
 
 func (e *tgSendError) Error() string { return e.msg }
 
+func errorAsTGError(err error, target **tgSendError) bool {
+	return errors.As(err, target)
+}
+
 func tgRetryAfter(err error) time.Duration {
 	var te *tgSendError
 	if errors.As(err, &te) {
@@ -2957,7 +3006,14 @@ func (s *runtimeState) sendTelegramText(body string) error {
 	form.Set("text", body)
 	form.Set("parse_mode", "HTML")
 	endpoint := base + "/bot" + token + "/sendMessage"
-	client := &http.Client{Timeout: 20 * time.Second}
+	// Never follow redirects: the bot token rides in the URL
+	// path, so a 307/308 would re-POST it to the redirect
+	// target (and a loopback capture server could bounce a
+	// test-form send to the real API).
+	client := &http.Client{Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
@@ -2997,6 +3053,10 @@ func (s *runtimeState) sendTelegramText(body string) error {
 					te.retryAfter = 30 * time.Second
 				}
 				return te // watcher waits retry_after; no blind retry
+			}
+			if code >= 300 && code < 400 {
+				te.permanent = true
+				return te // redirect refused, see client above
 			}
 			if code >= 400 && code < 500 {
 				te.permanent = true
@@ -7543,7 +7603,7 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 	defer putFrontendReader(br)
 	defer putFrontendWriter(bw)
 	_ = conn.SetReadDeadline(time.Now().Add(headReadTimeout))
-	_, req, err := readRequestHead(br)
+	raw, req, err := readRequestHead(br)
 	if err == nil {
 		req.remote = remote
 		// Tunnel arrivals bucket by CF-Connecting-IP here too;
@@ -7551,6 +7611,40 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 		if s.tunnelOrigin(req) {
 			key = s.clientRateKey(req)
 		}
+	}
+	// Tunnel WebSocket rescue: relay/presence upgrades arrive
+	// from the connector loopback, so the aggregate loopback
+	// admit bucket filled first and every tunnel WS join got
+	// the room-full 503 while direct visitors still joined.
+	// A proven tunnel upgrade is re-bucketed per visitor
+	// (per-IP ceiling + loopback rate aggregate) and must
+	// still take a global connection slot; the overflow slot
+	// the caller holds bounds how many rescues can wait.
+	// Non-tunnel WS keeps the exact shed.
+	if err == nil && s.tunnelOrigin(req) &&
+		(s.isRelayUpgrade(req) || isPresenceUpgrade(req)) {
+		if !s.tunnelGateAllowed(req) || !s.allowLoopbackRequest(req) ||
+			!s.admitIP(key) {
+			writeServiceUnavailable(conn)
+			return
+		}
+		defer s.releaseIP(key)
+		if s.connSem != nil {
+			select {
+			case s.connSem <- struct{}{}:
+				defer func() { <-s.connSem }()
+			default:
+				writeServiceUnavailable(conn)
+				return
+			}
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+		if s.isRelayUpgrade(req) {
+			s.serveRelay(conn, br, raw)
+		} else {
+			s.servePresenceWS(conn, br, bw, req)
+		}
+		return
 	}
 	// Tunnel rescue: admission counted the connector loopback
 	// as one bucket because CF-Connecting-IP is only visible
@@ -7561,9 +7655,7 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 	// visitor once the aggregate loopback bucket fills. The
 	// overflow pool still bounds how many such rescues wait.
 	// Non-tunnel loopback keeps the exact room-capacity shed.
-	// WebSocket upgrades are not rescued: this path serves one
-	// HTTP response and closes, so a presence/relay join gets
-	// the honest room-full 503 instead of a broken upgrade.
+	// Tunnel WebSocket upgrades are rescued above.
 	tunnelRescue := err == nil && s.tunnelOrigin(req) &&
 		!strings.EqualFold(strings.TrimSpace(req.headers["upgrade"]), "websocket")
 	if tunnelRescue {

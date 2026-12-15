@@ -207,15 +207,25 @@ func mediaHLSRewriteTag(out *strings.Builder, line string,
 	for i < len(line) {
 		c := line[i]
 		if c == '"' || c == '\'' {
-			// Skip a quoted span that is not a URI value.
-			j := strings.IndexByte(line[i+1:], c)
-			if j < 0 {
-				out.WriteString(line[i:])
-				return true
+			// Skip a quoted span only when it is an attribute
+			// value (quote right after '='). A stray apostrophe
+			// (NAME=Director's,URI=...) used to open a "quoted
+			// span" that swallowed the rest of the line, URI
+			// included, and leaked it verbatim; an unterminated
+			// value likewise falls through to the scanner so a
+			// later URI= is still rewritten (fail-safe: mangling
+			// a broken attribute beats leaking the upstream).
+			prev := i - 1
+			for prev >= 0 && (line[prev] == ' ' || line[prev] == '\t') {
+				prev--
 			}
-			out.WriteString(line[i : i+j+2])
-			i += j + 2
-			continue
+			if prev >= 0 && line[prev] == '=' {
+				if j := strings.IndexByte(line[i+1:], c); j >= 0 {
+					out.WriteString(line[i : i+j+2])
+					i += j + 2
+					continue
+				}
+			}
 		}
 		if (c == 'U' || c == 'u') && i+3 <= len(line) &&
 			strings.EqualFold(line[i:i+3], "URI") &&
@@ -424,7 +434,27 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	// to the player), or a body sniff for generic types.
 	isPlaylist := mediaHLSIsPlaylist(ct, final, nil)
 	var prefix []byte
-	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 {
+	// A ranged answer starting past byte 0 cannot be sniffed:
+	// Range: bytes=100- on a generic-typed playlist used to skip
+	// the #EXTM3U check and stream the raw fragment, upstream
+	// URLs included. Probe the head separately in that case.
+	if !isPlaylist && req.method == "GET" && resp.StatusCode == 206 &&
+		mediaRangeSkipsHead(req.headers["range"]) &&
+		mediaGenericCT(ct) {
+		isPlaylist = s.mediaSniffPlaylist(ctx, item, target,
+			mediaItemPort(item))
+		if isPlaylist {
+			_ = resp.Body.Close()
+			if depth > mediaHLSMaxDepth {
+				s.writeError(bw, req, 502, keep)
+				return keep
+			}
+			return s.mediaHLSPlaylist(bw, req, keep, item, target,
+				depth, parentExp)
+		}
+	}
+	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 &&
+		!mediaRangeSkipsHead(req.headers["range"]) {
 		prefix, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body = io.NopCloser(io.MultiReader(
 			bytes.NewReader(prefix), resp.Body))
@@ -435,6 +465,14 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 			_ = resp.Body.Close()
 			s.writeError(bw, req, 502, keep)
 			return keep
+		}
+		if resp.StatusCode == 206 &&
+			mediaRangeSkipsHead(req.headers["range"]) {
+			// Recognised by type/path but the body is a fragment:
+			// refetch whole and rewrite, never relay the slice.
+			_ = resp.Body.Close()
+			return s.mediaHLSPlaylist(bw, req, keep, item, target,
+				depth, parentExp)
 		}
 		return s.mediaHLSPlaylistResp(bw, req, keep, item, final, depth,
 			parentExp, resp, start)
@@ -474,6 +512,58 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
 	return keep && req.keepAlive && complete
+}
+
+// mediaRangeSkipsHead reports whether a Range header asks for a
+// slice that does not start at byte 0 (suffix and multi-range
+// included), so the response body cannot be head-sniffed.
+func mediaRangeSkipsHead(rng string) bool {
+	rng = strings.TrimSpace(strings.ToLower(rng))
+	if !strings.HasPrefix(rng, "bytes=") {
+		return rng != ""
+	}
+	spec := strings.TrimSpace(rng[len("bytes="):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return true
+	}
+	start, _, _ := strings.Cut(spec, "-")
+	start = strings.TrimSpace(start)
+	if start == "" {
+		return true // suffix range: head not included
+	}
+	n, err := strconv.ParseInt(start, 10, 64)
+	return err != nil || n > 0
+}
+
+// mediaGenericCT reports content types that say nothing about
+// the body, where only a sniff can tell a playlist from media.
+func mediaGenericCT(ct string) bool {
+	ct = strings.TrimSpace(strings.Split(ct, ";")[0])
+	return ct == "" || ct == "application/octet-stream" ||
+		ct == "text/plain" || ct == "binary/octet-stream"
+}
+
+// mediaSniffPlaylist probes the first bytes of target (its own
+// ranged GET, same SSRF/port policy) to decide whether a ranged
+// generic-typed answer is really a playlist in disguise.
+func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
+	item *mediaItem, target string, allowedPort int) bool {
+	hdr := map[string]string{"Range": "bytes=0-511"}
+	if item.Referer != "" {
+		hdr["Referer"] = item.Referer
+	}
+	resp, final, err := s.mediaFetchAllowed(ctx, target, "GET", hdr,
+		false, allowedPort)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return false
+	}
+	prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return mediaHLSIsPlaylist(
+		strings.ToLower(resp.Header.Get("Content-Type")), final, prefix)
 }
 
 var _ = http.StatusOK

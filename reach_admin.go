@@ -472,7 +472,9 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			}
 			// Signal only: the launcher owns the connector, so this
 			// is queued, not applied. Temporary domain may change.
+			relayDecisionMu.Lock()
 			s.writeRelayWant("restart")
+			relayDecisionMu.Unlock()
 			resultTitle, resultBody, resultLoc = "重启信号已发出", "连接器重启已排队，临时域名可能变化，稍后刷新确认。", base+"?saved=queued"
 		case "tcp", "udp":
 			f := deriveForm(s.currentFormInput())
@@ -490,6 +492,9 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 				if !has {
 					return reject(409, "引擎未运行，重启未执行。")
 				}
+			}
+			if s.reachStopped() {
+				return reject(409, "运行时已停止，重启未执行。")
 			}
 			if !s.claimArgoRebuild() {
 				return reject(409, "引擎重建忙，重启未执行，稍后再试。")

@@ -20,7 +20,10 @@ const spectatePage = `<!doctype html><html lang="en"><head><meta charset="utf-8"
 	// stale numbers, and back off while the server is unreachable.
 	`var busy=false,delay=3000;` +
 	`function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}` +
-	`busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()})` +
+	`busy=true;var ctl=window.AbortController?new AbortController():null;` +
+	`var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;` +
+	`fetch('/api/spectate',ctl?{signal:ctl.signal}:undefined)` +
+	`.then(r=>{if(!r.ok)throw 0;return r.json()})` +
 	`.then(d=>{delay=3000;` +
 	`document.getElementById('s').textContent='Online '+d.players_online+` +
 	`' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');` +
@@ -28,7 +31,7 @@ const spectatePage = `<!doctype html><html lang="en"><head><meta charset="utf-8"
 	`d.top.scores.map(s=>s.name+' '+s.score).join(' - ')})` +
 	`.catch(()=>{delay=Math.min(delay*2,30000);` +
 	`document.getElementById('s').textContent='Reconnecting...'})` +
-	`.then(()=>{busy=false;setTimeout(poll,delay)})}` +
+	`.then(()=>{clearTimeout(timer);busy=false;setTimeout(poll,delay)})}` +
 	`poll()</script></body></html>`
 
 func (s *runtimeState) spectateJSON() []byte {

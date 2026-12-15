@@ -38,7 +38,8 @@ _score_hits = {}
 _score_lock = threading.Lock()
 _scores_lock = threading.RLock()
 _engine_state = ["fallback"]
-_humans, _bot_day = {}, ["", 0]
+_humans, _bot_day = {}, ["", 0, 0]
+_humans_lock = threading.Lock()
 def _sim_cfg():
     """SIM_*：环境优先，其次控制台标记。"""
     marker = {}
@@ -62,16 +63,43 @@ def _sim_now():
     except Exception:
         return time.localtime()
 def _human_count():
+    # 加锁+封顶：处理线程写、tick 线程遍历（字典遍历中改大小），
+    # 且大量不同地址会让表无界增长。
     now = time.time()
-    for k in [k for k, t in _humans.items() if now - t > 600]: del _humans[k]
-    return len(_humans)
+    with _humans_lock:
+        for k in [k for k, t in _humans.items() if now - t > 600]:
+            del _humans[k]
+        return len(_humans)
+def _human_touch(key):
+    now = time.time()
+    with _humans_lock:
+        for k in [k for k, t in _humans.items() if now - t > 600]:
+            del _humans[k]
+        if key not in _humans and len(_humans) >= 1024:
+            del _humans[min(_humans, key=_humans.get)]
+        _humans[key] = now
 _tier = os.environ.get("RESOURCE_TIER", "").strip().lower()
-if not os.environ.get("LOW_MEM") and _tier in ("strict", "128", "roomy", "full"):
+# LOW_MEM 拼写与核心 parseLowMemRaw 对齐并归一成 1/0：true/on/
+# yes/y/正整数开，false/off/no/n/0 关；看不懂的值挡住 tier
+# 退回自动（与核心同序），不让 tier 顶替。
+_lm = os.environ.get("LOW_MEM", "").strip().lower()
+if _lm in ("1", "true", "on", "yes", "y") or (_lm.isascii() and _lm.isdigit() and len(_lm) <= 9 and int(_lm) > 0):
+    os.environ["LOW_MEM"] = "1"
+elif _lm in ("0", "false", "off", "no", "n"):
+    os.environ["LOW_MEM"] = "0"
+if not _lm and _tier in ("strict", "128", "roomy", "full"):
     os.environ["LOW_MEM"] = "1" if _tier in ("strict", "128") else "0"
 def _score_allowed(key):
     """收分限速：每客户端 60 秒最多 6 次。"""
     now = time.time()
     with _score_lock:
+        if key not in _score_hits and len(_score_hits) >= 4096:
+            # 硬封顶：只扫旧键会让窗口内大量新键无界增长。
+            for stale in [k for k, v in _score_hits.items()
+                          if not v or now - v[-1] >= 60]:
+                del _score_hits[stale]
+            if len(_score_hits) >= 4096:
+                return False
         hits = [t for t in _score_hits.get(key, []) if now - t < 60]
         if len(hits) >= 6:
             _score_hits[key] = hits
@@ -160,28 +188,38 @@ def _tick_players():
         peak = max(0, min(_sim_cap, round(peak * _sim_scale)) - _human_count())
         if _players < peak and _rng.random() < 0.4: _players += 1
         elif _players > peak and _rng.random() < 0.3: _players -= 1
-        _players = min(_players, _sim_cap)
+        _players = min(_players, _sim_cap,
+                       max(0, 32 - _human_count()))
         if _players < 1 or hour < 6 or _rng.random() > 0.35: return
         day = time.strftime("%Y-%m-%d", time.localtime())
         if _bot_day[0] != day: _bot_day[0], _bot_day[1] = day, 0
-        if _bot_day[1] >= 24: return
-        _bot_day[1] += 1
+        # bot 每 20 分钟记一分：45 秒 tick 曾把每日 24 分预算
+    # 在清晨集中爆发烧完。
+        if _bot_day[1] >= 24 or time.time() - _bot_day[2] < 1200: return
+        _bot_day[1] += 1; _bot_day[2] = time.time()
         _scores.append({"name": "pilot-%02d" % _rng.randint(1, 28),
                         "score": _rng.randint(100, 937), "at": int(time.time())})
         _scores.sort(key=lambda r: (-r["score"], r["at"])); del _scores[100:]
         _save_scores()
 def rooms():
-    out, left = [], _players + _human_count()
-    for i, capacity in enumerate((16, 8, 8), 1):
-        n = min(left, capacity)
-        if i == 1 or n > 0:
-            out.append({"name": "arena-%d" % i, "players": n, "capacity": capacity})
-        left -= n
-    return out
+    # 总数不超大厅容量（bot+真人曾报 42/32），且飞行员分散
+    # 到各开放房间，不再全挤 arena-1 直到封顶。
+    total = min(32, _players + _human_count())
+    weights = [2, 1, 1][:1 if total < 10 else 2 if total < 20 else 3]
+    raw = [total * w / sum(weights) for w in weights]
+    counts = [int(x) for x in raw]
+    for i in sorted(range(len(weights)),
+                    key=lambda i: raw[i] - counts[i], reverse=True):
+        if sum(counts) >= total: break
+        counts[i] += 1
+    return [{"name": "arena-%d" % (i + 1), "players": n,
+             "capacity": (16, 8, 8)[i]}
+            for i, n in enumerate(counts) if i == 0 or n > 0]
 def status():
     return {"game": "driftline", "version": "1.0",
             "uptime_s": int(time.time() - START),
-            "players_online": _players + _human_count(), "capacity": 32,
+            "players_online": min(32, _players + _human_count()),
+            "capacity": 32,
             "rooms": rooms(), "asset_pack": "driftline-assets-1.0"}
 GAME_CSS = ("body{font-family:system-ui,sans-serif;background:#0b1020;"
             "color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}"
@@ -279,12 +317,7 @@ SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"
     "<ol id=board></ol><p><a href=\"/\">Play</a> - "
     "<a href=\"/leaderboard\">Leaderboard</a> - "
     "<a href=\"/media\">Media</a></p><script>"
-    "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{"
-    "document.getElementById('s').textContent='Online '+d.players_online+"
-    "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');"
-    "document.getElementById('board').textContent="
-    "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}"
-    "poll();setInterval(poll,3000)</script></body></html>")
+    "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;var ctl=window.AbortController?new AbortController():null;var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;fetch('/api/spectate',ctl?{signal:ctl.signal}:undefined).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{clearTimeout(timer);busy=false;setTimeout(poll,delay)})}poll()</script></body></html>")
 MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<title>Media library</title>"
     "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
@@ -314,7 +347,8 @@ GALLERY_ITEMS = [
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
 _gallery_cache = {}
-def _gallery_png(item):
+_gallery_lock = threading.Lock()
+def _draw_gallery_png(item):
     slug, _title, _kind, w, h, seed = item
     if slug in _gallery_cache:
         return _gallery_cache[slug]
@@ -349,33 +383,59 @@ def _gallery_png(item):
            + chunk(b"IEND", b""))
     _gallery_cache[slug] = png
     return png
+def _gallery_png(item):
+    with _gallery_lock:
+        if item[0] in _gallery_cache:
+            return _gallery_cache[item[0]]
+        return _draw_gallery_png(item)
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
-    total = sum(len(_gallery_png(it)) for it in GALLERY_ITEMS)
+    # 懒绘制+冷总数诚实：只画本页图片；全库缓存齐了才印
+    # 总数（首访曾为总数把十二张全画）。
+    with _gallery_lock:
+        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
+                  if it[0] in _gallery_cache]
+    if len(cached) == len(GALLERY_ITEMS):
+        total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), sum(cached), page, pages)
+    else:
+        total_line = "<p>%d pictures. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), page, pages)
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<title>Driftline gallery</title>"
-           "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+           "<link rel=\"stylesheet\" href=\"/assets/game.css\">"
+           "<link rel=\"canonical\" href=\"/gallery/%d\">" % page
+           + ("<link rel=\"prev\" href=\"/gallery/%d\">" % (page - 1)
+              if page > 1 else "")
+           + ("<link rel=\"next\" href=\"/gallery/%d\">" % (page + 1)
+              if page < pages else "")
+           + "</head><body>"
            "<h1>Driftline gallery</h1>"
            "<p>Arena scenes and wallpapers drawn by the server. "
            "Click a picture for the original, or download it.</p>"
-           "<p>%d pictures, %d bytes in total. Page %d of %d.</p>"
-           % (len(GALLERY_ITEMS), total, page, pages)]
+           + total_line]
     for it in GALLERY_ITEMS[(page - 1) * 6:page * 6]:
         out.append(
             "<figure><a href=\"/gallery/img/%s.png\">"
-            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"
+            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\" "
+            "height=\"%d\" loading=\"lazy\" decoding=\"async\"></a>"
             "<figcaption>%s (%s, %dx%d, %d bytes) - "
             "<a href=\"/gallery/download/%s.png\">Download original</a>"
             "</figcaption></figure>"
-            % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
+            % (it[0], it[0], it[1], 240 * it[4] // it[3],
+               it[1], it[2], it[3], it[4],
                len(_gallery_png(it)), it[0]))
     out.append("<p>" + " ".join(
-        "<a href=\"/gallery/%d\">%d</a>" % (p, p)
+        "<a href=\"/gallery/%d\"%s>%d</a>" % (
+            p, ' aria-current="page"' if p == page else "", p)
         for p in range(1, pages + 1)) + "</p>"
+        "<p>Rendering may vary slightly between server builds.</p>"
         "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
         "<a href=\"/media\">Media</a> - "
-        "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+        "<a href=\"/gallery\">Gallery</a> - "
+        "<a href=\"/leaderboard\">Leaderboard</a> - "
+        "<a href=\"/about\">About</a></p></body></html>")
     return "".join(out)
 def _gallery_find(slug):
     return next((it for it in GALLERY_ITEMS if it[0] == slug), None)
@@ -431,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            _humans[self.client_address[0]] = time.time()
+            _human_touch(self.client_address[0])
             _scores.append({"name": name, "score": score,
                             "at": int(time.time())})
             _scores.sort(key=lambda r: (-r["score"], r["at"]))
@@ -520,9 +580,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(SPECTATE_PAGE, "text/html; charset=utf-8", head)
         elif path == "/api/spectate":
             self._send(json.dumps(_spectate()), head=head)
-        elif path == "/gallery" or re.fullmatch(r"/gallery/\d{1,6}", path):
-            q = re.search(r"[?&]page=(\d{1,6})(?:&|$)", self.path)
-            page = int(path[9:]) if path[9:].isascii() and path[9:].isdigit() and len(path[9:]) <= 6 else int(q.group(1)) if q else 1
+        elif path == "/gallery" or (path.startswith("/gallery/")
+                and path[9:].isascii() and path[9:].isdigit()):
+            # 饱和钳制，?page= 忽略（与引擎一致）：超大/非 ASCII
+    # 页码不得 404 或崩溃。
+            digits = path[9:].lstrip("0") if path.startswith("/gallery/") else ""
+            page = int(digits) if 0 < len(digits) <= 6 else (999999 if digits else 1)
             self._send(_gallery_page(page), "text/html; charset=utf-8", head)
         elif path.startswith("/gallery/img/") or \
                 path.startswith("/gallery/download/"):
@@ -533,6 +596,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = _gallery_png(item)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("Content-Length", str(len(data)))
                 if path.startswith("/gallery/download/"):
                     self.send_header("Content-Disposition",
@@ -563,17 +627,26 @@ def _ed_xrecover(y):
         x = _ED_Q - x
     return x
 _ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
-_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+_ED_BX = _ed_xrecover(_ED_BY)
+# 扩展坐标 (X,Y,Z,T)：加法/倍点全程无模逆，旧仿射式每步两次
+# pow 求逆、单次验签数秒；射影比较免最后求逆，结果等价。
+_ED_B = (_ED_BX, _ED_BY, 1, _ED_BX * _ED_BY % _ED_Q)
 def _ed_add(P, Q):
-    x1, y1 = P; x2, y2 = Q
-    t = _ED_D * x1 * x2 * y1 * y2 % _ED_Q
-    return ((x1*y2+x2*y1)*pow(1+t,_ED_Q-2,_ED_Q)%_ED_Q,
-            (y1*y2+x1*x2)*pow(1-t,_ED_Q-2,_ED_Q)%_ED_Q)
+    x1, y1, z1, t1 = P; x2, y2, z2, t2 = Q
+    a = (y1-x1)*(y2-x2) % _ED_Q; b = (y1+x1)*(y2+x2) % _ED_Q
+    c = 2*_ED_D*t1*t2 % _ED_Q; d = 2*z1*z2 % _ED_Q
+    e, f, g, h = b-a, d-c, d+c, b+a
+    return (e*f % _ED_Q, g*h % _ED_Q, f*g % _ED_Q, e*h % _ED_Q)
+def _ed_double(P):
+    x, y, z, _t = P
+    a = x*x % _ED_Q; b = y*y % _ED_Q; c = 2*z*z % _ED_Q
+    e = ((x+y)*(x+y)-a-b) % _ED_Q; g = b-a; f = g-c; h = -a-b
+    return (e*f % _ED_Q, g*h % _ED_Q, f*g % _ED_Q, e*h % _ED_Q)
 def _ed_mul(P, e):
-    Q = (0, 1)
+    Q = (0, 1, 1, 0)
     while e > 0:
         if e & 1: Q = _ed_add(Q, P)
-        P = _ed_add(P, P); e >>= 1
+        P = _ed_double(P); e >>= 1
     return Q
 def _ed_decode(data):
     if len(data) != 32: return None
@@ -582,7 +655,7 @@ def _ed_decode(data):
     x = _ed_xrecover(y)
     if x & 1 != data[31] >> 7: x = _ED_Q - x
     if (-x*x + y*y - 1 - _ED_D*x*x*y*y) % _ED_Q != 0: return None
-    return x, y
+    return x, y, 1, x*y % _ED_Q
 def ed25519_verify(pubkey, message, signature):
     try:
         if len(pubkey) != 32 or len(signature) != 64: return False
@@ -592,7 +665,9 @@ def ed25519_verify(pubkey, message, signature):
         if s >= _ED_L: return False
         h = int.from_bytes(hashlib.sha512(
             signature[:32] + pubkey + message).digest(), "little")
-        return _ed_mul(_ED_B, s) == _ed_add(r, _ed_mul(a, h))
+        lhs = _ed_mul(_ED_B, s); rhs = _ed_add(r, _ed_mul(a, h))
+        return (lhs[0]*rhs[2]-rhs[0]*lhs[2]) % _ED_Q == 0 and \
+            (lhs[1]*rhs[2]-rhs[1]*lhs[2]) % _ED_Q == 0
     except Exception:
         return False
 def _verify_index(raw, sig_raw):
@@ -608,7 +683,12 @@ def _verify_index(raw, sig_raw):
         if counter <= 0 or expires <= 0 or time.time() > expires: return None
         signature = base64.b64decode(sig.get("signature") or "")
         for encoded in UPDATE_KEYS:
-            if ed25519_verify(base64.b64decode(encoded), raw, signature):
+            pub = base64.b64decode(encoded)
+            # key_id 绑定验签公钥指纹：换钥必换 id，冒名 id 拒。
+            if env.get("key_id") != "driftline-release-big-" + \
+                    hashlib.sha256(pub).hexdigest()[:12]:
+                continue
+            if ed25519_verify(pub, raw, signature):
                 return counter
     except Exception:
         return None
@@ -617,6 +697,9 @@ def _arch():
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"): return "x86"
     if machine in ("aarch64", "arm64"): return "arm"
+    # 不支持架构是终态：标记后主循环不再重试下载，只服务游戏。
+    try: _supply_kind[0] = "unsupported"
+    except Exception: pass
     raise RuntimeError("unsupported architecture: " + machine)
 def _fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "Driftline/1.0"})
@@ -652,7 +735,16 @@ def _manifest():
                       "check failed; refusing unverified index",
                       flush=True)
                 return {}
-            if counter < _cached_counter():
+            cached_now = _cached_manifest()
+            try: seen = int(cached_now.get("_rollback_counter") or 0)
+            except (TypeError, ValueError): seen = 0
+            # 等计数异字节拒：同计数换内容是重放翻缓存，拒且
+            # 不回落旧缓存（kind=index_refused 把关）。
+            if counter < seen or (counter == seen and seen > 0
+                    and cached_now.get("_index_sha256")
+                    and cached_now["_index_sha256"]
+                    != hashlib.sha256(raw).hexdigest()):
+                _supply_kind[0] = "index_refused"
                 print("Driftline resource update: index rollback "
                       "refused", flush=True)
                 return {}
@@ -662,11 +754,34 @@ def _manifest():
             print("Driftline resource update: signature key not "
                   "configured; manifest hash check only", flush=True)
         data = json.loads(raw.decode("utf-8"))
-        table = {a["name"]: a["sha256"] for a in data.get("assets", [])
-                 if isinstance(a, dict) and a.get("name")
-                 and isinstance(a.get("sha256"), str) and a["sha256"]}
+        # 保留名过滤：下划线/路径/清单本体同名资产不进缓存表，
+        # 防 _rollback_counter 等毒化计数；同名异哈希整条作废。
+        table = {}
+        for a in data.get("assets", []):
+            if not isinstance(a, dict): continue
+            nm, digest = a.get("name"), a.get("sha256")
+            if not isinstance(nm, str) or not nm[0:1].isalnum() \
+                    or "/" in nm or "\\" in nm or ".." in nm \
+                    or nm in ("assets.json", "assets.json.sig",
+                              "signing-state.json", "index-cache.json",
+                              "driftline-assets.json", "manifest.json",
+                              "rollback_counter", "payload.bin") \
+                    or not isinstance(digest, str) \
+                    or len(digest) != 64:
+                continue
+            try: int(digest, 16)
+            except ValueError: continue
+            if nm in table and table[nm] != digest:
+                table[nm] = ""
+            elif nm not in table:
+                table[nm] = digest
+        table = {k: v for k, v in table.items() if v}
         if counter is not None:
             table["_rollback_counter"] = str(counter)
+            table["_index_sha256"] = hashlib.sha256(raw).hexdigest()
+            # 验后即记：计数/索引哈希立刻落缓存，下载成败不
+            # 影响回滚下限，免失败重试窗口被旧索引钻空。
+            _remember_manifest(table, _cached_manifest())
         return table
     except Exception as exc:
         code = getattr(exc, "code", None)
@@ -698,9 +813,14 @@ def _remember_manifest(manifest, cached):
     """缓存新清单，旧条目淘汰。"""
     if manifest:
         keep = {k: v for k, v in cached.items()
-                if k in manifest or k == "_rollback_counter"}
+                if k in manifest or k in ("_rollback_counter", "_index_sha256")}
         merged = {**keep, **manifest}
-        _cache_manifest(dict(list(merged.items())[:64]))
+        # 缓存截断保引擎条目：64 条上限先保 engine-*.so 与回滚
+        # 计数，引擎条目被挤掉下次就拒装未验引擎。
+        items = sorted(merged.items(), key=lambda kv: 0 if (
+            kv[0].startswith("engine-") and kv[0].endswith(".so")
+            or kv[0] in ("_rollback_counter", "_index_sha256")) else 1)
+        _cache_manifest(dict(items[:64]))
 def _sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -713,7 +833,8 @@ def update_engine():
     name = "engine-%s.so" % _arch()
     manifest = _manifest()
     cached = _cached_manifest()
-    want = manifest.get(name) or cached.get(name)
+    want = manifest.get(name) or (None if _supply_kind[0]
+           == "index_refused" else cached.get(name))
     if want:
         want = want.lower()
     if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
@@ -744,7 +865,8 @@ def update_engine():
             if declared and total != int(declared):
                 raise RuntimeError("engine plugin download truncated")
         def _reject(kind, msg):
-            if fd is not None: os.close(fd)
+            nonlocal fd
+            if fd is not None: os.close(fd); fd = None
             try: os.unlink(tmp)
             except OSError: pass
             _supply_kind[0] = kind; raise RuntimeError(msg)
@@ -759,8 +881,10 @@ def update_engine():
         if magic != b"\x7fELF" or size < 4096:
             _reject("bad_package", "engine plugin is not a native library")
         if fd is not None:
-            _engine_fd.append(fd)
+            # replace 成功后才登记保活：先登记再 replace 失败，
+            # except 见 fd 在册不关，重试一轮漏一个 memfd。
             os.replace(tmp, ENGINE)
+            _engine_fd.append(fd)
             _remember_manifest(manifest, cached)
             print("Driftline engine plugin installed", flush=True)
             return "/proc/self/fd/%d" % fd

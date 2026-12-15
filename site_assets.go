@@ -96,13 +96,15 @@ func materializeArenaAssets(baseDir string) {
 	}
 	// Gallery pictures land beside the other assets so the disk
 	// listing matches the served library byte for byte. Drawing
-	// all twelve serially before listen cost ~350 ms of startup;
-	// four workers cut that to roughly one picture's time, and
-	// on a warm cache (restart) generation is skipped entirely.
-	// Still synchronous: the disk listing must agree with the
-	// served library from the first request, not eventually.
+	// all twelve serially before listen cost ~350 ms of startup.
+	// Workers are capped by memory tier: one on low-memory (each
+	// in-flight picture holds a full RGBA canvas, and four at
+	// once on a 128 MB box spiked RSS at the worst moment --
+	// startup), two otherwise. Still synchronous: the disk
+	// listing must agree with the served library from the first
+	// request, not eventually.
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, galleryMaterializeWorkers())
 	for i := range galleryItems {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -125,3 +127,12 @@ var (
 	gameCSSBytes = []byte("body{font-family:system-ui,sans-serif;background:#0b1020;color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}a{color:#8fd0ff}li{margin:.2rem 0}")
 	gameJSBytes  = []byte("fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ')});fetch('/api/leaderboard').then(r=>r.json()).then(d=>{document.getElementById('board').textContent=d.scores.slice(0,10).map(s=>s.name+' '+s.score).join(' - ')});")
 )
+
+// galleryMaterializeWorkers caps parallel gallery drawing at
+// startup: 1 on low-memory tiers, 2 on roomy ones.
+func galleryMaterializeWorkers() int {
+	if lowMemMode {
+		return 1
+	}
+	return 2
+}

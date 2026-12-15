@@ -63,6 +63,41 @@ import (
 	"strings"
 )
 
+// execEnvironValue reads one name from the kernel's exec-time
+// environ block. A panel variable is there; a value the classic
+// launcher setenv'd after exec (its LOW_MEM pre-write) is not --
+// it exists only in the live libc block.
+func execEnvironValue(key string) string {
+	raw, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return ""
+	}
+	for _, entry := range strings.Split(string(raw), "\x00") {
+		k, v, found := strings.Cut(entry, "=")
+		if found && k == key {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// launcherPublishedLowMem reports whether the live LOW_MEM value
+// is the classic launcher's pre-write rather than a panel
+// variable: canonical 1/0 spelling, absent or different in the
+// exec-time block, and equal to the decision the core derives
+// without it (tier/settings/cgroup). A panel LOW_MEM that
+// happens to agree with the derived decision is in the exec
+// block and stays panel-managed.
+func launcherPublishedLowMem(execVal, liveVal string, derived bool) bool {
+	if liveVal != "1" && liveVal != "0" {
+		return false
+	}
+	if execVal == liveVal {
+		return false
+	}
+	return (liveVal == "1") == derived
+}
+
 const (
 	// lowMemCeiling 是“按 128 MB 档处理”的上界。超过它的机器走原来的分段表。
 	lowMemCeiling = 160 << 20
@@ -168,10 +203,14 @@ func bootSettings() map[string]string {
 			}
 			parts := strings.SplitN(line, "=", 2)
 			k := strings.TrimSpace(parts[0])
-			if k == "" {
+			v := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+			if k == "" || !validSettingsKey(k) || neverPersistSettingsKey(k) {
 				continue
 			}
-			out[k] = strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+			if v != "" && !validSettingsValue(v) {
+				continue
+			}
+			out[k] = v
 		}
 		if len(out) > 0 {
 			return out
@@ -186,7 +225,15 @@ func bootSettings() map[string]string {
 // 本来就在 environ 里（隧道侧直接读得到），不用写回；其余
 // 来源隧道侧都看不见，必须写回 LOW_MEM=1/0 它才同档。
 func lowMemDecision(saved map[string]string) (on, explicit, publish bool) {
-	if raw := bootEnvRaw("LOW_MEM"); raw != "" {
+	return lowMemDecisionMode(saved, false)
+}
+
+// ignoreEnvLowMem: the live LOW_MEM is the classic launcher's
+// pre-write of this same decision, not a panel variable; judge
+// from tier/settings so the console field stays editable and a
+// console change can actually take effect next boot.
+func lowMemDecisionMode(saved map[string]string, ignoreEnvLowMem bool) (on, explicit, publish bool) {
+	if raw := bootEnvRaw("LOW_MEM"); raw != "" && !ignoreEnvLowMem {
 		if v, set := parseLowMemRaw(raw); set {
 			return v, true, false
 		}
@@ -342,7 +389,24 @@ func applyBootSettingsReplay(saved map[string]string) {
 func lowMemWanted(limit int64) bool {
 	saved := bootSettings()
 	applyBootSettingsReplay(saved)
-	if on, explicit, publish := lowMemDecision(saved); explicit {
+	// Classic launcher pre-writes its LOW_MEM decision into the
+	// environ before dlopen. Recognise that publish (exec-block
+	// absence + agreement with the derived decision) and record
+	// it as self-published, instead of letting it panel-lock
+	// the console LOW_MEM field and override console changes.
+	ignoreEnvLowMem := false
+	if live := bootEnvRaw("LOW_MEM"); live == "1" || live == "0" {
+		derivedOn, derivedExplicit, _ := lowMemDecisionMode(saved, true)
+		derived := derivedOn
+		if !derivedExplicit {
+			derived = limit > 0 && limit <= lowMemCeiling
+		}
+		if launcherPublishedLowMem(execEnvironValue("LOW_MEM"), live, derived) {
+			ignoreEnvLowMem = true
+			noteSelfPublishedEnv("LOW_MEM", live)
+		}
+	}
+	if on, explicit, publish := lowMemDecisionMode(saved, ignoreEnvLowMem); explicit {
 		if publish {
 			// For the tunnel runtime only; recording the
 			// publish keeps the console LOW_MEM field editable

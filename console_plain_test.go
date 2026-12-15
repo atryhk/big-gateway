@@ -14,7 +14,8 @@ func TestConsolePlainWording(t *testing.T) {
 	banned := []string{"多路复用", "伪装", "猫鼠", "鼠洞", "大门", "小径",
 		"哨兵", "蜜罐", "中继", "入站", "出站", "优选", "暖场", "值班",
 		"取回台", "门面", "站长", "混淆", "指纹", "分流", "回源",
-		"探针", "藏得住", "冠军", "🐭", "🐱", "实质："}
+		"探针", "藏得住", "冠军", "🐭", "🐱", "实质：",
+		"源站不暴露", "直连回潮", "隧道隧道", "骨架", "掩护"}
 	s := adminTestState(t)
 	surfaces := map[string]string{
 		"secret console": s.adminSettingsForm("secret", "/x", "csrf"),

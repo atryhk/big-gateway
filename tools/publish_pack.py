@@ -39,6 +39,18 @@ the key now missing (deleted secret) all refuse to publish -- a signed
 channel must never silently downgrade. Setting the key for real means
 flipping the policy to "required" in the same change.
 
+Counter/key discipline (bug-hunt4 follow-up): rollback_counter is
+strictly monotonic and unique -- max(previous pack counter + 1,
+run-id*100+attempt in CI, epoch*100+content-hash suffix locally) --
+never bare epoch seconds (two publishes in one second, or a re-run
+attempt, used to mint equal counters for different bytes). The
+signing public key must reconcile with the UPDATE_KEYS allowlist
+embedded in BOTH thin launchers (wrong-repo/wrong key refuses
+before anything is pushed), and key_id is derived from the public
+key fingerprint, not free env text. A corrupt signing-state or
+previous manifest in the pack refuses the publish (fail-closed):
+monotonicity/downgrade cannot be proven from a broken record.
+
     python3 tools/publish_pack.py --src artifacts
     python3 tools/publish_pack.py --src artifacts --dry-run
 """
@@ -88,6 +100,19 @@ LIB_DIR = "pykit/assets/lib"
 MANIFEST = "pykit/assets/assets.json"
 # pack 内的签名状态标记（已签渠道降级拒绝的依据）。
 SIGNING_STATE = "pykit/assets/signing-state.json"
+# key_id 前缀（每仓不同）；完整 key_id 由公钥指纹派生，见
+# derived_key_id。env RELEASE_KEY_ID 若设置必须与派生值相等。
+KEY_ID_PREFIX = "driftline-release-big"
+# 保留名：清单资产名绝不许与清单/签名/缓存/计数文件同名，
+# 也不许是路径形态。启动器按名查表，保留名资产会污染缓存表
+# （如 _rollback_counter）或覆盖清单本体。
+RESERVED_ASSET_NAMES = {
+    "assets.json", "assets.json.sig", "signing-state.json",
+    "index-cache.json", "driftline-assets.json",
+    "_rollback_counter", "rollback_counter", "manifest.json",
+    "payload.bin", "default.c7.tmp",
+}
+ASSET_NAME_RE = None  # 见 validate_asset_names（避免顶层 import re）
 # The URL a launcher builds: it never learns where the bytes came from.
 RAW_BASE = "https://raw.githubusercontent.com/{repo}/{branch}/" + LIB_DIR
 
@@ -138,7 +163,22 @@ def clone(repo: str, branch: str, token: str, dest: Path) -> None:
         cwd=dest)
 
 
+def validate_asset_names(names) -> None:
+    """资产名保留名/路径形态/重复过滤（发布侧先拒，启动器再防）。"""
+    import re
+    seen = set()
+    for name in names:
+        if name in RESERVED_ASSET_NAMES or name in seen \
+                or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]*", name or "") \
+                or ".." in name:
+            raise SystemExit("reserved or malformed asset name: %r"
+                             % (name,))
+        seen.add(name)
+
+
 def build_manifest(src: Path, repo: str, branch: str) -> dict:
+    validate_asset_names([name for name, _k, _o in FILES])
     base = RAW_BASE.format(repo=repo, branch=branch)
     assets = []
     for name, kind, optional in FILES:
@@ -188,13 +228,21 @@ def _ed_encode(P):
     x, y = P
     bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
     return bytes(sum(bits[i*8+j] << j for j in range(8)) for i in range(32))
-def ed25519_sign(seed, message):
+def _ed_secret(seed):
     import hashlib as _h
     digest = _h.sha512(seed).digest()
     a = int.from_bytes(digest[:32], "little")
     a &= (1 << 254) - 8
     a |= (1 << 254)
-    pub = _ed_encode(_ed_mul(_ED_B, a))
+    return digest, a
+def ed25519_pubkey(seed):
+    _digest, a = _ed_secret(seed)
+    return _ed_encode(_ed_mul(_ED_B, a))
+def ed25519_sign(seed, message, pub=None):
+    import hashlib as _h
+    digest, a = _ed_secret(seed)
+    if pub is None:
+        pub = _ed_encode(_ed_mul(_ED_B, a))
     r = int.from_bytes(_h.sha512(digest[32:] + message).digest(),
                        "little") % _ED_L
     r_enc = _ed_encode(_ed_mul(_ED_B, r))
@@ -212,34 +260,154 @@ def signing_policy() -> str:
     return mode if mode in ("required", "unsigned-declared") else ""
 
 
+def _read_pack_json(work: Path, rel: str):
+    """读 pack 内 JSON 记录；不存在返回 None，损坏拒发。
+
+    signing-state/旧清单损坏时单调计数与降级判定都无从证明，
+    必须 fail-closed，绝不当作"从未签过/计数为零"继续发。
+    """
+    path = work / rel
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            "pack record %s is corrupt (%s); refusing to publish "
+            "(fail-closed: fix or deliberately retire it first)"
+            % (rel, type(exc).__name__))
+    if not isinstance(data, dict):
+        raise SystemExit(
+            "pack record %s is not an object; refusing to publish "
+            "(fail-closed)" % rel)
+    return data
+
+
 def previously_signed(work: Path) -> bool:
-    """pack 现有清单是否已签（有 .sig 或信封带 key_id+计数）。
+    """pack 现有清单是否已签（有 .sig 或 signing-state 记已签）。
 
     已签渠道在钥被误删后必须拒发未签名包，而不是悄悄降级；
-    空钥期从未签过则不受影响。
+    空钥期从未签过则不受影响。状态文件损坏直接拒发。
     """
-    if (work / (MANIFEST + ".sig")).is_file():
-        return True
-    # 签名状态标记：.sig 被误删时仍能识别已签渠道（未签名信封
-    # 本身也带 key_id/计数，不能拿信封字段当已签证据）。
-    try:
-        state = json.loads((work / SIGNING_STATE).read_text(
-            encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return state.get("signed") is True
+    state = _read_pack_json(work, SIGNING_STATE)
+    if state is not None:
+        if not isinstance(state.get("signed"), bool):
+            raise SystemExit(
+                "pack signing-state has no boolean 'signed'; "
+                "refusing to publish (fail-closed)")
+        if state["signed"]:
+            return True
+    return (work / (MANIFEST + ".sig")).is_file()
 
 
-def sign_manifest(manifest):
-    """给清单加信封字段并签名；返回 (manifest_bytes, sig_bytes|None)。"""
+def previous_counter(work: Path) -> int:
+    """pack 现有清单/状态里的最大回滚计数（单调下限）。
+
+    未签名信封也带计数，同样算下限；记录损坏拒发（见
+    _read_pack_json），计数非整数拒发。
+    """
+    floor = 0
+    for rel in (MANIFEST, SIGNING_STATE):
+        data = _read_pack_json(work, rel)
+        if data is None:
+            continue
+        if rel == SIGNING_STATE and not isinstance(
+                data.get("signed"), bool):
+            raise SystemExit(
+                "pack signing-state has no boolean 'signed'; "
+                "refusing to publish (fail-closed)")
+        counter = data.get("rollback_counter", 0)
+        if isinstance(counter, bool) or not isinstance(counter, int) \
+                or counter < 0:
+            raise SystemExit(
+                "pack record %s has a malformed rollback_counter; "
+                "refusing to publish (fail-closed)" % rel)
+        floor = max(floor, counter)
+    return floor
+
+
+def launcher_update_keys(root: Path | None = None) -> list[set]:
+    """两个 thin 启动器内嵌的 UPDATE_KEYS 公钥集合（py, node）。
+
+    错钥对账的依据：签名公钥必须同时在两份启动器的白名单里，
+    否则发出去的清单启动器验不过（或更糟，验的是别仓的钥）。
+    文件读不到/解析不出返回空集，调用方按对账失败拒发。
+    """
+    import re
+    root = root or Path(__file__).resolve().parent.parent
+    sets = []
+    for rel, pattern in (
+            ("launcher/python/thin/app.py",
+             r"(?ms)^UPDATE_KEYS = \((.*?)\)"),
+            ("launcher/node/thin/index.js",
+             r"(?ms)^const UPDATE_KEYS = \[(.*?)\];")):
+        try:
+            text = (root / rel).read_text(encoding="utf-8")
+        except OSError:
+            sets.append(set())
+            continue
+        match = re.search(pattern, text)
+        block = match.group(1) if match else ""
+        sets.append(set(re.findall(
+            r"['\"]([A-Za-z0-9+/]{43}=)['\"]", block)))
+    return sets
+
+
+def derived_key_id(pub: bytes) -> str:
+    """key_id 绑定公钥：前缀 + 公钥 sha256 指纹前 12 hex。
+
+    启动器只比对 manifest/sig 两处 key_id 相等，真正的绑定在
+    发布侧：key_id 不再是可任意填的 env 文本，换钥必换 id，
+    signing-state 里记的 id 与实际签名钥永远对得上。
+    """
+    return "%s-%s" % (KEY_ID_PREFIX,
+                      hashlib.sha256(pub).hexdigest()[:12])
+
+
+def next_counter(floor: int, assets_digest: str) -> int:
+    """单调唯一回滚计数。
+
+    候选值：CI 用 GITHUB_RUN_ID*100+attempt（run id 全局递增、
+    re-run attempt 递增，同 run 两次发布计数必不同）；本地用
+    epoch 秒*100+内容哈希后缀（同秒异内容计数不同）。最终值
+    取 max(pack 现有计数+1, 候选)：时钟回拨/本地发过 epoch
+    大计数后 CI 候选变小也绝不回滚。并发发布由 git push
+    non-fast-forward 串行化，落败方重跑时下限已抬高。
+    """
+    import time
+    def _env_int(name):
+        try:
+            return int(os.environ.get(name, "") or 0)
+        except ValueError:
+            return 0
+    run_id = _env_int("GITHUB_RUN_ID")
+    attempt = _env_int("GITHUB_RUN_ATTEMPT")
+    if run_id > 0:
+        candidate = run_id * 100 + min(max(attempt, 1), 99)
+    else:
+        suffix = int(assets_digest[:8], 16) % 100
+        candidate = int(time.time()) * 100 + suffix
+    return max(floor + 1, candidate)
+
+
+def sign_manifest(manifest, floor: int = 0):
+    """给清单加信封字段并签名；返回 (manifest_bytes, sig_bytes|None)。
+
+    floor 是 pack 现有计数下限（dry-run 为 0）。有钥时先对账
+    启动器 UPDATE_KEYS 白名单，错钥/空名单拒发。
+    """
     import base64, time
     key = os.environ.get("MANIFEST_SIGNING_KEY", "").strip()
     manifest = dict(manifest)
-    manifest.update({"version": 1, "key_id": os.environ.get("RELEASE_KEY_ID", "driftline-release-big-1"),
-                     "rollback_counter": int(time.time()),
+    assets_digest = hashlib.sha256(json.dumps(
+        manifest.get("assets", []), sort_keys=True).encode()).hexdigest()
+    manifest.update({"version": 1,
+                     "rollback_counter": next_counter(floor,
+                                                      assets_digest),
                      "expires_at": int(time.time()) + 180 * 86400})
-    raw = (json.dumps(manifest, indent=2) + "\n").encode()
     if not key:
+        manifest["key_id"] = KEY_ID_PREFIX + "-unsigned-declared"
+        raw = (json.dumps(manifest, indent=2) + "\n").encode()
         # 无钥发布只许声明式空钥期：策略文件显式 unsigned-declared
         # 且 REQUIRE_SIGNING 未开。策略缺失/损坏/required 一律拒发
         # （fail-closed），不再静默 fail-open。已签 pack 的降级拒绝
@@ -265,13 +433,37 @@ def sign_manifest(manifest):
                          "未签名。设钥时须同批把 "
                          "tools/signing_policy.json 改为 required。\n")
         return raw, None
-    seed = base64.b64decode(key)
+    try:
+        seed = base64.b64decode(key, validate=True)
+    except ValueError:
+        raise SystemExit("MANIFEST_SIGNING_KEY is not valid base64")
     if len(seed) != 32:
         raise SystemExit("MANIFEST_SIGNING_KEY must be base64 32-byte seed")
-    pub, signature = ed25519_sign(seed, raw)
-    print("signed index with release key (pubkey %s)"
-          % base64.b64encode(pub).decode())
-    sig = {"alg": "ed25519", "key_id": manifest["key_id"],
+    # 先只派生公钥对账，再签：错钥（别仓钥/粘错/公钥当种子）
+    # 绝不产出启动器验不过的已签清单。
+    pub = ed25519_pubkey(seed)
+    pub_b64 = base64.b64encode(pub).decode()
+    allowlists = launcher_update_keys()
+    if not all(pub_b64 in allowed for allowed in allowlists):
+        raise SystemExit(
+            "signing public key is not in both thin launchers' "
+            "UPDATE_KEYS allowlist; refusing to publish a manifest "
+            "launchers would reject (wrong key, or G1 key embedding "
+            "not done yet: embed the pubkey in UPDATE_KEYS and flip "
+            "signing_policy.json to required in the same change)")
+    key_id = derived_key_id(pub)
+    env_key_id = os.environ.get("RELEASE_KEY_ID", "").strip()
+    if env_key_id and env_key_id != key_id:
+        raise SystemExit(
+            "RELEASE_KEY_ID does not match the key_id derived from "
+            "the signing public key; refusing (key_id is bound to "
+            "the key, not free text)")
+    manifest["key_id"] = key_id
+    raw = (json.dumps(manifest, indent=2) + "\n").encode()
+    _pub, signature = ed25519_sign(seed, raw, pub)
+    print("signed index with release key %s (pubkey %s)"
+          % (key_id, pub_b64))
+    sig = {"alg": "ed25519", "key_id": key_id,
            "signature": base64.b64encode(signature).decode()}
     return raw, (json.dumps(sig, indent=2) + "\n").encode()
 
@@ -299,43 +491,55 @@ def main() -> int:
         return 2
 
     manifest = build_manifest(src, args.repo, args.branch)
-    manifest_raw, manifest_sig = sign_manifest(manifest)
     for a in manifest["assets"]:
         print("  %-16s %s" % (a["name"], a["sha256"][:16]))
 
     if args.dry_run:
-        print(json.dumps(manifest, indent=1))
+        manifest_raw, _sig = sign_manifest(manifest)
+        print(manifest_raw.decode())
         return 0
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "pack"
         clone(args.repo, args.branch, token, work)
 
-        lib = work / LIB_DIR
-        lib.mkdir(parents=True, exist_ok=True)
-        for name, _, _ in FILES:
-            shutil.copy2(src / name, lib / name)
-
-        if manifest_sig is None and previously_signed(work):
+        # 先读 pack 现状（损坏 fail-closed）再签名：计数下限与
+        # 已签降级判定都来自 pack 本体，不来自本地猜测。
+        floor = previous_counter(work)
+        was_signed = previously_signed(work)
+        manifest_raw, manifest_sig = sign_manifest(manifest, floor)
+        if manifest_sig is None and was_signed:
             raise SystemExit(
                 "pack repository already carries a SIGNED manifest "
                 "but MANIFEST_SIGNING_KEY is not set; refusing to "
                 "downgrade a signed channel to unsigned (restore the "
                 "secret, or deliberately retire signing first)")
+
+        lib = work / LIB_DIR
+        lib.mkdir(parents=True, exist_ok=True)
+        for name, _, _ in FILES:
+            shutil.copy2(src / name, lib / name)
+
         target = work / MANIFEST
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(manifest_raw)
         sig_target = work / (MANIFEST + ".sig")
+        envelope = json.loads(manifest_raw)
         if manifest_sig is not None:
             sig_target.write_bytes(manifest_sig)
-            (work / SIGNING_STATE).write_text(json.dumps(
-                {"signed": True,
-                 "key_id": json.loads(manifest_raw).get("key_id")},
-                indent=2) + "\n", encoding="utf-8")
         elif sig_target.exists():
             # 陈旧 .sig 必须删：留着会让启动器拿旧签名验新清单，
             # 轻则拒收新包、重则掩盖未签名降级。
             sig_target.unlink()
+        # signing-state 每次发布都写（含未签名声明期）：计数与
+        # key_id 绑定记录在 pack 内，状态损坏下次发布 fail-closed。
+        (work / SIGNING_STATE).write_text(json.dumps(
+            {"signed": manifest_sig is not None,
+             "key_id": envelope.get("key_id"),
+             "rollback_counter": envelope.get("rollback_counter"),
+             "manifest_sha256": hashlib.sha256(
+                 manifest_raw).hexdigest()},
+            indent=2) + "\n", encoding="utf-8")
 
         # Nothing to say if the tree already matches. A re-run of the same build
         # should not add a commit that only moves a timestamp.

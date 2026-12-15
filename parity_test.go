@@ -34,6 +34,8 @@ var parityNormalisers = []struct {
 	{regexp.MustCompile(`driftline_session=[0-9a-f]+`),
 		"driftline_session=<cookie>"},
 	{regexp.MustCompile(`"uptime_s":\d+`), `"uptime_s":<n>`},
+	// uptime 位数跨界时 Content-Length 随之差 1，正文已逐字比，长度归一。
+	{regexp.MustCompile(`(?m)^Content-Length: \d+`), "Content-Length: <n>"},
 	{regexp.MustCompile(`"at":\d+`), `"at":<n>`},
 }
 

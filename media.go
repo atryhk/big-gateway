@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -323,14 +324,31 @@ func mediaIPBlocked(ip net.IP) bool {
 	if ip[0]&0xe0 != 0x20 {
 		return true
 	}
-	if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
-		return true // 2001:db8::/32 documentation
-	}
-	if ip[0] == 0x20 && ip[1] == 0x02 {
-		return true // 2002::/16 6to4 embeds an IPv4 address
-	}
-	if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00 {
-		return true // 2001::/32 Teredo embeds an IPv4 address
+	// IANA special-purpose ranges inside 2000::/3 that embed or
+	// alias another address, or are not ordinary unicast hosts:
+	// Teredo/benchmarking/AMT/AS112/EID/ORCHID/documentation/
+	// 6to4. (NAT64 64:ff9b::/96 and SRv6 5f00::/16 already fail
+	// the 2000::/3 test above.)
+	for _, p := range []struct {
+		prefix net.IP
+		bits   int
+	}{
+		{net.ParseIP("2001::"), 32},       // Teredo
+		{net.ParseIP("2001:1::"), 48},     // port-control anycast etc.
+		{net.ParseIP("2001:2::"), 48},     // benchmarking
+		{net.ParseIP("2001:3::"), 32},     // AMT
+		{net.ParseIP("2001:4:112::"), 48}, // AS112
+		{net.ParseIP("2001:5::"), 32},     // EID space
+		{net.ParseIP("2001:10::"), 28},    // ORCHID (deprecated)
+		{net.ParseIP("2001:20::"), 28},    // ORCHIDv2
+		{net.ParseIP("2001:db8::"), 32},   // documentation
+		{net.ParseIP("2002::"), 16},       // 6to4 embeds IPv4
+		{net.ParseIP("3fff::"), 20},       // documentation (RFC 9637)
+	} {
+		if (&net.IPNet{IP: p.prefix,
+			Mask: net.CIDRMask(p.bits, 128)}).Contains(ip) {
+			return true
+		}
 	}
 	return false
 }
@@ -1199,6 +1217,10 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 			break
 		}
 	}
+	// Snapshot before append+evict: rolling back only the new
+	// item on a persist failure used to lose whatever the
+	// eviction had just dropped, permanently.
+	savedItems := append([]*mediaItem(nil), st.Items...)
 	st.Items = append(st.Items, item)
 	mediaEvictLocked(st)
 	gen, raw, merr := s.mediaMarshalLocked(rt)
@@ -1210,12 +1232,7 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		// Roll back: an item that did not reach disk must not
 		// look added (it would vanish on restart).
 		rt.mu.Lock()
-		for i, it := range st.Items {
-			if it.ID == item.ID {
-				st.Items = append(st.Items[:i], st.Items[i+1:]...)
-				break
-			}
-		}
+		st.Items = savedItems
 		rt.mu.Unlock()
 		return nil, fmt.Errorf("状态保存失败，条目未添加：%v", merr)
 	}
@@ -1365,13 +1382,43 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
-	resp, _, err := s.mediaFetch(ctx, item.URL, req.method, hdr, false)
+	resp, final, err := s.mediaFetch(ctx, item.URL, req.method, hdr, false)
 	if err != nil {
 		s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
 			Entry: mediaEntryKind(s, req),
 			Ms:    time.Since(start).Milliseconds(), Status: 502})
 		_ = writeResponse(bw, req, 502, plainContent, []byte("源站取回失败"), nil, keep)
 		return keep
+	}
+	// A prog item whose upstream now answers a playlist (probe
+	// failed at add time, or the origin changed) must not stream
+	// raw: every segment URL would leak to the player. Sniff by
+	// type/path/body -- a ranged slice past byte 0 gets its own
+	// head probe, same as the HLS segment route -- and hand a
+	// recognised playlist to the rewriting path instead.
+	if req.method == "GET" && resp.StatusCode < 400 {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		isPlaylist := mediaHLSIsPlaylist(ct, final, nil)
+		var prefix []byte
+		if !isPlaylist && mediaRangeSkipsHead(req.headers["range"]) &&
+			resp.StatusCode == 206 && mediaGenericCT(ct) {
+			isPlaylist = s.mediaSniffPlaylist(ctx, item, item.URL, 0)
+		}
+		if !isPlaylist && !mediaRangeSkipsHead(req.headers["range"]) {
+			prefix, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body = io.NopCloser(io.MultiReader(
+				bytes.NewReader(prefix), resp.Body))
+			isPlaylist = mediaHLSIsPlaylist(ct, final, prefix)
+		}
+		if isPlaylist {
+			if prefix == nil {
+				_ = resp.Body.Close()
+				return s.mediaHLSPlaylist(bw, req, keep, item,
+					item.URL, 0, exp)
+			}
+			return s.mediaHLSPlaylistResp(bw, req, keep, item, final,
+				0, exp, resp, start)
+		}
 	}
 	defer resp.Body.Close()
 	if (resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type"))) ||

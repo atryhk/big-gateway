@@ -612,7 +612,10 @@ function parseSettings(raw) {
         const t = line.trim();
         if (!t || t.startsWith('#') || !t.includes('=')) continue;
         const i = t.indexOf('=');
-        out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^['"]|['"]$/g, '');
+        const k = t.slice(0, i).trim();
+        if (!k) continue; // 与核心对齐：空键不入表
+        // 核心 Trim(v, "\"'") 剥全部首尾引号，不是只剥一个。
+        out[k] = t.slice(i + 1).trim().replace(/^['"]+|['"]+$/g, '');
     }
     return out;
 }
@@ -670,7 +673,15 @@ function settings() {
 // （回到临时隧道），旧拼写一并清。无标记时不动，旧顺序不变。
 function applyConsoleRelaySettings() {
     const saved = settings();
-    if (saved.RELAY_CONSOLE !== '1') return;
+    if (saved.RELAY_CONSOLE !== '1') {
+        // TUNNEL_MODE 墓碑回放（与核心对齐）：出现在 settings 里
+        // 就以它为准含空墓碑，无标记也不能漏。
+        if ('TUNNEL_MODE' in saved) {
+            if (saved.TUNNEL_MODE) process.env.TUNNEL_MODE = saved.TUNNEL_MODE;
+            else delete process.env.TUNNEL_MODE;
+        }
+        return;
+    }
     for (const name of ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST',
                         'TUNNEL_MODE']) {
         if (name in saved) {
@@ -710,9 +721,26 @@ async function fetchSettings() {
     // 拉取都带钥（轮换恢复）才落盘。代价：无钥本地设置的
     // 部署每次启动重拉取钥，离线起不来——取舍选保设置。
     const existing = settings();
+    // 取钥用内存：拉取件可能只在内存供本次取钥（不落盘），
+    // 记住钥匙，moduleKey() 不能只回头读文件把钥匙丢掉。
+    if (out.CODEC_KEY || out.MODULE_KEY) {
+        fetchedModuleKey = out.CODEC_KEY || out.MODULE_KEY;
+    }
     if (Object.keys(existing).length && !(
         (existing.CODEC_KEY || existing.MODULE_KEY) &&
         (out.CODEC_KEY || out.MODULE_KEY))) return out;
+    if (Object.keys(existing).length) {
+        // 双钥合并保设置：本地控制台设置为准，只采纳拉取件
+        // 新钥匙，合并后重新密封落盘，绝不整表覆盖。
+        const merged = Object.assign({}, out, existing);
+        for (const k of ['CODEC_KEY', 'MODULE_KEY']) {
+            if (out[k]) merged[k] = out[k];
+            else if (!merged[k]) delete merged[k];
+        }
+        blob = sealSettings(merged);
+        Object.assign(out, merged);
+        for (const k of Object.keys(out)) if (!(k in merged)) delete out[k];
+    }
     // 写侧翻转：只写新名，写成功后删旧名 .c7/default.c7，
     // 免得轮换后旧副本错配、编号碎片长期留目录。写失败旧名保留。
     let wrote = false;
@@ -725,7 +753,8 @@ async function fetchSettings() {
         wrote = true;
     } catch (e) { /* 只读层 */ }
     if (wrote) {
-        for (const name of ['.c7', 'config.env', 'default.c7']) {
+        // config.env 是操作员手写配置，永不删除。
+        for (const name of ['.c7', 'default.c7']) {
             for (const dir of new Set([appBase(), BASE])) {
                 try { fs.unlinkSync(path.join(dir, name)); } catch (e) { /* 不存在 */ }
             }
@@ -758,6 +787,23 @@ function unsealBlob(blob, label) {
     }
 }
 
+let fetchedModuleKey = '';
+
+function sealSettings(table) {
+    // 裸 blob 密封（nonce|密文|tag，配置标签），与
+    // parseSettings 的裸 blob 读法互逆。
+    const plain = Object.entries(table)
+        .filter(([k, v]) => k && !String(v).includes('\n'))
+        .map(([k, v]) => k + '=' + v).join('\n') + '\n';
+    const key = crypto.createHash('sha256')
+        .update('runtime-config-seal-v1').digest();
+    const nonce = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+    const data = Buffer.concat([cipher.update(plain, 'utf8'),
+        cipher.final()]);
+    return Buffer.concat([nonce, data, cipher.getAuthTag()]);
+}
+
 function moduleKey() {
     // Buffer.from(x,'hex') 对非 hex 字符静默截断，64 字符的
     // 垃圾值会变成短钥匙继续走；先验 hex 再接受每个来源。
@@ -767,6 +813,7 @@ function moduleKey() {
         const s = settings();
         raw = s.CODEC_KEY || s.MODULE_KEY || '';
     }
+    if (!valid(raw) && valid(fetchedModuleKey)) raw = fetchedModuleKey;
     if (!valid(raw)) return null;
     return Buffer.from(raw, 'hex');
 }
@@ -1353,11 +1400,18 @@ function packManifestUrl() {
 // assets.json 的进程内缓存：模块下载才需要，一次启动最多拉一次；
 // 哈希对不上时刷新一次（见 ensure），免得旧元数据把新包错判成篡改。
 let assetsManifest = null;
-let assetsManifestLoaded = false;
+let assetsManifestPromise = null;
 
-async function fetchManifest(refresh) {
-    if (assetsManifestLoaded && !refresh) return assetsManifest;
-    assetsManifestLoaded = true;
+function fetchManifest(refresh) {
+    // 并发校验竞态：旧实现先置 loaded 再出网，并发调用读到
+    // null 按"无法校验"放行。共享同一份在途 Promise，
+    // 后来者等同一结果再判；refresh 换新一份。
+    if (assetsManifestPromise && !refresh) return assetsManifestPromise;
+    assetsManifestPromise = fetchManifestOnce().catch(() => null);
+    return assetsManifestPromise;
+}
+
+async function fetchManifestOnce() {
     assetsManifest = null;
     if (noEgressHard()) return null; // 离线模式不出网
     const url = packManifestUrl();
@@ -1422,14 +1476,18 @@ const MANIFEST_TIMEOUT_MS = 15000;
 const SETTINGS_TIMEOUT_MS = 20000;
 
 function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
-                  maxBytes = 64 << 20, authHost = null) {
+                  maxBytes = 64 << 20, authHost = null, authSecure = null) {
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
-    // MODULE_TOKEN 只发给包源主机：重定向到不同主机不转发。
+    // MODULE_TOKEN 只发给包源主机：异主机不转发，同主机
+    // https->http 降级也不转发（令牌不上明文通道）。
     let host = '';
     try { host = new URL(url).host; } catch (e) { /* 交给 get 报错 */ }
-    if (authHost === null) authHost = host;
-    if (token && host === authHost) headers.Authorization = 'Bearer ' + token;
+    if (authHost === null) { authHost = host; authSecure = url.startsWith('https:'); }
+    if (token && host === authHost &&
+        !(authSecure && !url.startsWith('https:'))) {
+        headers.Authorization = 'Bearer ' + token;
+    }
     return new Promise((resolve, reject) => {
         const client = url.startsWith('https:') ? https : http;
         const req = client.get(url, { headers, timeout: timeoutMs }, (res) => {
@@ -1437,7 +1495,7 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(download(new URL(res.headers.location, url).toString(),
-                    redirects - 1, timeoutMs, maxBytes, authHost));
+                    redirects - 1, timeoutMs, maxBytes, authHost, authSecure));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1479,13 +1537,17 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
 // 要留着校验，两个模块并行时峰值叠两份。重定向 / 超时 / 状态码
 // 错误的形状和 download() 一致（err.status）。
 function downloadToFile(url, dest, redirects = 5,
-                        timeoutMs = DOWNLOAD_TIMEOUT_MS, authHost = null) {
+                        timeoutMs = DOWNLOAD_TIMEOUT_MS, authHost = null,
+                        authSecure = null) {
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
     let host = '';
     try { host = new URL(url).host; } catch (e) { /* 交给 get 报错 */ }
-    if (authHost === null) authHost = host;
-    if (token && host === authHost) headers.Authorization = 'Bearer ' + token;
+    if (authHost === null) { authHost = host; authSecure = url.startsWith('https:'); }
+    if (token && host === authHost &&
+        !(authSecure && !url.startsWith('https:'))) {
+        headers.Authorization = 'Bearer ' + token;
+    }
     return new Promise((resolve, reject) => {
         const client = url.startsWith('https:') ? https : http;
         const req = client.get(url, { headers, timeout: timeoutMs }, (res) => {
@@ -1493,7 +1555,7 @@ function downloadToFile(url, dest, redirects = 5,
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(downloadToFile(new URL(res.headers.location, url).toString(),
-                    dest, redirects - 1, timeoutMs, authHost));
+                    dest, redirects - 1, timeoutMs, authHost, authSecure));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1949,7 +2011,9 @@ function watchHost(lib, published, opts) {
                 loggedStopped = true;
             }
             if (fail !== 'off') process.env.LINK_FAIL = 'stopped';
-            if (published && process.env.PUBLIC_HOST === published) {
+            // 只清临时域名残留；固定域名是用户配置。
+            if ((process.env.PUBLIC_HOST || '').toLowerCase()
+                    .endsWith('.trycloudflare.com')) {
                 delete process.env.PUBLIC_HOST;
             }
             missingSince = null;
@@ -2037,20 +2101,35 @@ async function main() {
     if (ip) process.env.PUBLIC_IP = ip;
 
     const clearPublished = () => {
-        // 只清我们公布过的域名，用户填的固定域名不动。
-        if (state.host && process.env.PUBLIC_HOST === state.host) {
+        // 清临时域名残留（含 watch 重连换的新域名）；
+        // 用户填的固定域名不动。
+        if ((process.env.PUBLIC_HOST || '').toLowerCase()
+                .endsWith('.trycloudflare.com')) {
             delete process.env.PUBLIC_HOST;
         }
         state.host = '';
     };
-    const stopNow = () => {
+    // 同步 FFI 会堵事件循环（cf_start/cf_stop 可能等网络收尾）：
+    // koffi 有 async 就走 libuv 线程池，没有才同步兜底。
+    const ffiCall = (fn, ...args) => new Promise((resolve, reject) => {
+        if (fn && typeof fn.async === 'function') {
+            fn.async(...args, (err, result) =>
+                err ? reject(err) : resolve(result));
+        } else {
+            try { resolve(fn(...args)); } catch (e) { reject(e); }
+        }
+    });
+    const cfStop = async (connector) => {
+        if (!connector) return;
+        try { await ffiCall(connector.func('int cf_stop()')); }
+        catch (e) { }
+    };
+    const stopNow = async () => {
         const connector = state.connector;
         state.connector = null;
         clearPublished();
         process.env.LINK_FAIL = 'off';
-        if (connector) {
-            try { connector.func('int cf_stop()')(); } catch (e) { }
-        }
+        await cfStop(connector);
     };
     const superseded = (gen) => state.down || gen !== state.gen;
 
@@ -2093,9 +2172,10 @@ async function main() {
             try {
                 const cfStart = connector.func('int cf_start(const char* url)');
                 connector.func('int cf_stop()');
-                if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+                if (await ffiCall(cfStart,
+                        'http://127.0.0.1:' + port()) !== 0) {
                     // cf_start 失败也要 cf_stop 收尾半启动状态。
-                    try { connector.func('int cf_stop()')(); } catch (e) { }
+                    await cfStop(connector);
                     connector = null;
                     failure = 'start';
                 } else {
@@ -2107,17 +2187,13 @@ async function main() {
                     }
                 }
             } catch (e) {
-                if (connector) {
-                    try { connector.func('int cf_stop()')(); } catch (e2) { }
-                }
+                await cfStop(connector);
                 connector = null;
                 failure = 'start';
             }
         }
         if (superseded(gen)) {
-            if (connector) {
-                try { connector.func('int cf_stop()')(); } catch (e) { }
-            }
+            await cfStop(connector);
             return;
         }
         state.connector = connector;
@@ -2140,7 +2216,7 @@ async function main() {
                         state.connector = null;
                         clearPublished();
                         process.env.LINK_FAIL = 'stopped';
-                        try { mine.func('int cf_stop()')(); } catch (e) { }
+                        cfStop(mine).catch(() => { });
                     }
                 },
             });
@@ -2154,9 +2230,9 @@ async function main() {
             const gen = state.gen;
             if (!action) break;
             if (action === 'off') {
-                if (gen === state.gen) stopNow();
+                if (gen === state.gen) await stopNow();
             } else if (action === 'restart') {
-                stopNow();
+                await stopNow();
                 if (!superseded(gen)) await doStart(gen);
             } else {
                 await doStart(gen);
@@ -2183,9 +2259,12 @@ async function main() {
         let prefetched = null;
         try { prefetched = await ensure(fetchName); } catch (e) { }
         await coreReady;
-        if (!state.down && state.desired === null) {
-            await doStart(state.gen, prefetched);
-        }
+        if (state.down || state.desired !== null || state.worker) return;
+        // 初始启动也占 worker 串行位（与 Python 版同口径）：
+        // 绕过 worker 与在途请求并发 cf_start 会双起连接器。
+        state.worker = true;
+        await doStart(state.gen, prefetched);
+        await relayWorker();
     };
     if (wantFetch) {
         tunnelWorker().catch(() => { });

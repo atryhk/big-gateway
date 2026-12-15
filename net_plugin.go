@@ -94,6 +94,17 @@ type netManager struct {
 	// phase; a duplicate on is a no-op, off/restart still
 	// proceed (they bump intentSeq).
 	starting bool
+	// startSeq is the intentSeq owning the in-flight start:
+	// a duplicate on adopts it instead of bumping intentSeq
+	// past it and killing the start it meant to keep, and a
+	// superseded start only clears starting when it still
+	// owns it (a queued restart owns it by then).
+	startSeq uint64
+	// wedged: registered hostname vanished past the
+	// disconnect grace while the connector still runs. The
+	// watchdog's self-heal "on" must restart a wedged
+	// connector, not no-op on running=true forever.
+	wedged bool
 	// stopped latches on manager shutdown (rt1): a staggered
 	// or queued on must not resurrect the connector after
 	// the engine stopped.
@@ -467,13 +478,30 @@ func (m *netManager) wakeWatchLocked() {
 func (m *netManager) clearPublishedHostLocked() {
 	host := m.lastPublishedHost
 	m.lastPublishedHost = ""
+	m.wedged = false
 	if host != "" && m.s.configuredRelayValue("PUBLIC_HOST") != host {
 		_ = envUnset("PUBLIC_HOST")
+	}
+	// Temporary-hostname residue from a previous run or a
+	// previous connector (this manager never published it,
+	// so lastPublishedHost does not know it): left in the
+	// environ it reads as registration evidence under the
+	// next warming and republishes a dead node. A configured
+	// fixed hostname is never temp-suffixed and stays.
+	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
+		if v := environValueOf(key); isTempRelayHost(v) &&
+			m.s.configuredRelayValue("PUBLIC_HOST") != v {
+			_ = envUnset(key)
+			if host == "" {
+				host = v
+			}
+		}
 	}
 	m.s.mu.Lock()
 	m.s.tunnelUp = false
 	m.s.linkGen++
-	if host != "" && m.s.argoDomain == host {
+	if m.s.argoDomain != "" &&
+		(m.s.argoDomain == host || isTempRelayHost(m.s.argoDomain)) {
 		m.s.argoDomain = ""
 		m.s.tunnelHost = ""
 	}
@@ -502,13 +530,63 @@ func (m *netManager) setLinkFail(reason string) {
 // The old shape held applyMu across the download, so off was
 // delayed by up to the full fetch and then applied after the
 // on it was meant to pre-empt.
+//
+// beginApply is the locked decision half; it returns the long
+// work (stop/load/start) as a closure, or nil when the action
+// completed synchronously. The relay.want watcher runs begin
+// in file order and the work in its own goroutine, so a
+// minutes-long download never blocks the watcher from reading
+// the off that pre-empts it (or rt1 from shutting down).
+// apply() runs both halves synchronously for other callers.
 func (m *netManager) apply(action string) {
+	if work := m.beginApply(action); work != nil {
+		work()
+	}
+}
+
+func (m *netManager) beginApply(action string) func() {
+	switch action {
+	case "on", "off", "restart":
+	default:
+		// An unknown action must not bump intentSeq: that
+		// killed an in-flight start for a typo in the file.
+		return nil
+	}
 	m.applyMu.Lock()
+	if action == "on" && !m.stopped {
+		if m.running && !m.wedged {
+			// Duplicate on: a no-op must not bump
+			// intentSeq past a retry/start it means
+			// to keep.
+			m.applyMu.Unlock()
+			return nil
+		}
+		if m.starting && m.intent != "off" {
+			// Duplicate on (or on behind a queued
+			// restart): adopt the in-flight start.
+			// Bumping here was the误杀: the start
+			// landed superseded, stopped itself,
+			// and nobody restarted it.
+			m.applyMu.Unlock()
+			return nil
+		}
+		if m.starting && m.intent == "off" {
+			// off->on while the superseded start is
+			// still in flight:接替 it -- rewind
+			// intent to that start's sequence so it
+			// lands as the wanted connector instead
+			// of stopping itself under the new on.
+			m.intent = "on"
+			m.intentSeq = m.startSeq
+			m.setLinkFail("warming")
+			m.applyMu.Unlock()
+			return nil
+		}
+	}
 	m.intentSeq++
 	seq := m.intentSeq
 	m.intent = action
-	switch action {
-	case "off":
+	if action == "off" {
 		m.runID++
 		// Stop even when running is already false: a
 		// self-dead connector still holds redirected stdio
@@ -521,23 +599,18 @@ func (m *netManager) apply(action string) {
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
 		m.s.refreshSubscription()
-		return
-	case "on", "restart":
-	default:
-		m.applyMu.Unlock()
-		return
+		return nil
 	}
 	if m.stopped {
 		m.applyMu.Unlock()
-		return
+		return nil
 	}
 	if m.s.tunnelIntent().offline {
-		// OFFLINE/DISABLE_ARGO is absolute: never start.
 		m.stopPluginLocked()
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
-		return
+		return nil
 	}
 	if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
 		// The credential pair that was the tunnel's only
@@ -549,7 +622,7 @@ func (m *netManager) apply(action string) {
 		m.setLinkFail("off")
 		m.applyMu.Unlock()
 		m.s.refreshSubscription()
-		return
+		return nil
 	}
 	if m.s.connectorSoftOffBlocked() {
 		// Soft explicit off (TUNNEL_MODE=off / TUNNEL_ENABLE=0)
@@ -568,27 +641,49 @@ func (m *netManager) apply(action string) {
 		if wasRunning {
 			m.s.refreshSubscription()
 		}
-		return
+		return nil
 	}
-	if action == "on" && (m.running || m.starting) {
-		m.applyMu.Unlock()
-		return
-	}
-	// restart, or "on" after a self-death the watcher has not
-	// processed yet: stop first even when running is already
-	// false -- starting over a still-redirected stdio is the
-	//套娃 leak, and the old published hostname is residue
-	// until the new run registers its own.
-	m.stopPluginLocked()
+	// restart, wedged on, or "on" after a self-death the
+	// watcher has not processed yet: stop first even when
+	// running is already false -- starting over a
+	// still-redirected stdio is the套娃 leak, and the old
+	// published hostname is residue until the new run
+	// registers its own. The stop runs in the work phase
+	// under startMu (cf_stop can be slow; begin must stay
+	// prompt for the watcher), state is latched here.
+	plugin := m.plugin
+	needStop := plugin != nil && (m.needsStop || m.running)
+	m.needsStop = false
+	m.running = false
+	m.wakeWatchLocked()
 	m.clearPublishedHostLocked()
 	m.setLinkFail("warming")
 	m.starting = true
-	plugin := m.plugin
+	m.startSeq = seq
 	m.applyMu.Unlock()
 
-	// Unlocked phase: download (serialised by loadMu so racing
-	// restarts fetch once) and cf_start.
+	return func() { m.runStart(seq, plugin, needStop) }
+}
+
+// runStart is the unlocked load+start phase of an on/restart.
+func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	m.startMu.Lock()
+	// Superseded before we even began (watcher work can run
+	// out of order): do not download or start at all.
+	m.applyMu.Lock()
+	current := seq == m.intentSeq && !m.stopped
+	m.applyMu.Unlock()
+	if !current {
+		if needStop && plugin != nil {
+			plugin.stop()
+		}
+		m.startMu.Unlock()
+		m.finishSupersededStart(seq)
+		return
+	}
+	if needStop && plugin != nil {
+		plugin.stop()
+	}
 	if plugin == nil {
 		m.loadMu.Lock()
 		m.applyMu.Lock()
@@ -616,17 +711,29 @@ func (m *netManager) apply(action string) {
 		}
 		m.loadMu.Unlock()
 	}
+	// Re-check before cf_start: an off that landed during
+	// the download must not see a connector start at all.
+	m.applyMu.Lock()
+	current = seq == m.intentSeq && !m.stopped
+	m.applyMu.Unlock()
+	if !current {
+		m.startMu.Unlock()
+		m.finishSupersededStart(seq)
+		return
+	}
 	origin := "http://127.0.0.1:" + itoa(m.s.port)
 	startRC := plugin.start(origin)
 	m.startMu.Unlock()
 
 	m.applyMu.Lock()
-	m.starting = false
+	if m.startSeq == seq {
+		m.starting = false
+	}
 	if seq != m.intentSeq || m.stopped {
-		// Superseded while loading/starting: the newer
-		// intent (off, restart, shutdown) owns the state.
-		// Stop a connector this stale start just brought
-		// up unless the newer intent already adopted it
+		// Superseded while starting: the newer intent
+		// (off, restart, shutdown) owns the state. Stop
+		// a connector this stale start just brought up
+		// unless the newer intent already adopted it
 		// as running.
 		if startRC == 0 && !m.running {
 			plugin.stop()
@@ -642,6 +749,7 @@ func (m *netManager) apply(action string) {
 	}
 	m.running = true
 	m.needsStop = true
+	m.wedged = false
 	m.runID++
 	m.watchWake = make(chan struct{})
 	wake := m.watchWake
@@ -653,6 +761,16 @@ func (m *netManager) apply(action string) {
 		defer close(done)
 		m.watchHost(runID, wake)
 	}()
+}
+
+// finishSupersededStart clears the starting latch when the
+// superseded start still owns it.
+func (m *netManager) finishSupersededStart(seq uint64) {
+	m.applyMu.Lock()
+	if m.startSeq == seq {
+		m.starting = false
+	}
+	m.applyMu.Unlock()
 }
 
 // finishStartFailure records a load/start failure if this
@@ -667,7 +785,9 @@ var netStartRetryDelay = 20 * time.Second
 
 func (m *netManager) finishStartFailure(seq uint64, reason string) {
 	m.applyMu.Lock()
-	m.starting = false
+	if m.startSeq == seq {
+		m.starting = false
+	}
 	current := seq == m.intentSeq && !m.stopped
 	if current {
 		m.setLinkFail(reason)
@@ -696,7 +816,8 @@ func (m *netManager) finishStartFailure(seq uint64, reason string) {
 		for attempt := 0; attempt < 3; attempt++ {
 			time.Sleep(netStartRetryDelay)
 			m.applyMu.Lock()
-			still := seq == m.intentSeq && !m.stopped && !m.running
+			still := seq == m.intentSeq && !m.stopped && !m.running &&
+				m.intent != "off"
 			m.applyMu.Unlock()
 			if !still {
 				return
@@ -710,8 +831,16 @@ func (m *netManager) finishStartFailure(seq uint64, reason string) {
 			}
 			// apply bumped intentSeq; adopt the new
 			// sequence so the next retry is not
-			// cancelled by our own retry.
+			// cancelled by our own retry -- but only
+			// when the current intent is still ours.
+			// Adopting an off that landed during the
+			// retry start resurrects a tunnel the
+			// operator just turned off.
 			m.applyMu.Lock()
+			if m.intent == "off" || m.stopped {
+				m.applyMu.Unlock()
+				return
+			}
 			seq = m.intentSeq
 			m.applyMu.Unlock()
 		}
@@ -835,6 +964,7 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 				if m.running && m.runID == runID {
 					_ = envSet("PUBLIC_HOST", host)
 					m.lastPublishedHost = host
+					m.wedged = false
 					m.setLinkFail("")
 					publishedHost = host
 					unpublished = false
@@ -858,6 +988,7 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 				m.applyMu.Lock()
 				if m.running && m.runID == runID {
 					m.setLinkFail("stopped")
+					m.wedged = true
 					unpublished = true
 					m.s.mu.Lock()
 					m.s.tunnelUp = false
@@ -993,7 +1124,13 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 				continue
 			}
 			m.lastGen = gen
-			m.apply(action)
+			// Begin in file order (intentSeq assigned
+			// here), long work async: a download must
+			// not block reading the off that pre-empts
+			// it, nor rt1 shutdown.
+			if work := m.beginApply(action); work != nil {
+				go work()
+			}
 		}
 	}
 }

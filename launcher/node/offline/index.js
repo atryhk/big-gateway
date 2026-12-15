@@ -8,7 +8,7 @@ process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || STATE_BASE;
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
 const START = Date.now();
 let players = 0;
-const humans = new Map(); let botDay = ['', 0];
+const humans = new Map(); let botDay = ['', 0, 0];
 function simCfg() {
   let marker = {};
   try { marker = JSON.parse(fs.readFileSync(path.join(STATE_BASE, '.local', 'state', 'driftline-game.json'), 'utf-8')); } catch (e) {}
@@ -32,6 +32,16 @@ function humanCount() {
   for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
   return humans.size;
 }
+function humanTouch(key) {
+  // 封顶：大量不同地址曾让表无界增长。
+  const now = Date.now();
+  for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
+  if (!humans.has(key) && humans.size >= 1024) {
+    humans.delete(humans.keys().next().value);
+  }
+  humans.delete(key);
+  humans.set(key, now);
+}
 const SCORE_FILE = path.join(STATE_BASE, '.local', 'state', 'driftline.json');
 function sanitizeName(s) {
   const cleaned = [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
@@ -46,6 +56,13 @@ function escapeHtml(s) {
 const scoreHits = new Map();
 function scoreAllowed(key) {
   const now = Date.now();
+  if (!scoreHits.has(key) && scoreHits.size >= 4096) {
+    // 硬封顶：只扫旧键会让新键洪流无界增长。
+    for (const [k, v] of scoreHits) {
+      if (!v.length || now - v[v.length - 1] >= 60000) scoreHits.delete(k);
+    }
+    if (scoreHits.size >= 4096) return false;
+  }
   const hits = (scoreHits.get(key) || []).filter((t) => now - t < 60000);
   if (hits.length >= 6) { scoreHits.set(key, hits); return false; }
   hits.push(now);
@@ -112,12 +129,14 @@ function tickPlayers() {
   peak = Math.max(0, Math.min(sim.cap, Math.round(peak * sim.scale)) - humanCount());
   if (players < peak && Math.random() < 0.4) players += 1;
   else if (players > peak && Math.random() < 0.3) players -= 1;
-  players = Math.min(players, sim.cap);
+  players = Math.min(players, sim.cap,
+    Math.max(0, 32 - humanCount()));
   if (players >= 1 && hour >= 6 && Math.random() <= 0.35) {
     const day = new Date().toDateString();
-    if (botDay[0] !== day) botDay = [day, 0];
-    if (botDay[1] < 24) {
-      botDay[1] += 1;
+    if (botDay[0] !== day) botDay = [day, 0, botDay[2]];
+    // bot 每 20 分钟记一分，不集中爆发。
+    if (botDay[1] < 24 && Date.now() - botDay[2] >= 1200000) {
+      botDay[1] += 1; botDay[2] = Date.now();
       scores.push({ name: 'pilot-' + String(1 + Math.floor(Math.random() * 28)).padStart(2, '0'),
         score: 100 + Math.floor(Math.random() * 838),
         at: Math.floor(Date.now() / 1000) });
@@ -129,21 +148,28 @@ function tickPlayers() {
   setTimeout(tickPlayers, 45000);
 }
 function rooms() {
-  const out = [];
-  let left = players + humanCount();
-  [16, 8, 8].forEach((capacity, i) => {
-    const n = Math.min(left, capacity);
-    if (i === 0 || n > 0) {
-      out.push({ name: 'arena-' + (i + 1), players: n, capacity });
-    }
-    left -= n;
-  });
-  return out;
+  // 总数不超大厅容量（曾报 42/32），飞行员分散到各
+  // 开放房间，不再集中一处。
+  const total = Math.min(32, players + humanCount());
+  const weights = [2, 1, 1].slice(0, total < 10 ? 1 : total < 20 ? 2 : 3);
+  const sum = weights.reduce((a, b) => a + b, 0);
+  const raw = weights.map((w) => total * w / sum);
+  const counts = raw.map((x) => Math.floor(x));
+  const order = weights.map((_, i) => i)
+    .sort((a, b) => (raw[b] - counts[b]) - (raw[a] - counts[a]));
+  for (const i of order) {
+    if (counts.reduce((a, b) => a + b, 0) >= total) break;
+    counts[i] += 1;
+  }
+  return counts.map((n, i) => ({ name: 'arena-' + (i + 1), players: n,
+      capacity: [16, 8, 8][i] }))
+    .filter((r, i) => i === 0 || r.players > 0);
 }
 function status() {
   return { game: 'driftline', version: '1.0',
     uptime_s: Math.floor((Date.now() - START) / 1000),
-    players_online: players + humanCount(), capacity: 32, rooms: rooms(),
+    players_online: Math.min(32, players + humanCount()),
+    capacity: 32, rooms: rooms(),
     asset_pack: 'driftline-assets-1.0' };
 }
 const GAME_CSS = 'body{font-family:system-ui,sans-serif;background:#0b1020;' +
@@ -244,12 +270,13 @@ const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<ol id=board></ol><p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a> - ' +
   '<a href="/media">Media</a></p><script>' +
-  "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{" +
-  "document.getElementById('s').textContent='Online '+d.players_online+" +
-  "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');" +
-  "document.getElementById('board').textContent=" +
-  "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}" +
-  'poll();setInterval(poll,3000)</script></body></html>';
+  'var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;' +
+  'var ctl=window.AbortController?new AbortController():null;var timer=ctl?setTimeout(()=>ctl.abort(),10000):0;' +
+  'fetch(\'/api/spectate\',ctl?{signal:ctl.signal}:undefined).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;' +
+  'document.getElementById(\'s\').textContent=\'Online \'+d.players_online+\' - \'+d.rooms.map(r=>r.name+\' \'+r.players+\'/\'+r.capacity).join(\' - \');' +
+  'document.getElementById(\'board\').textContent=d.top.scores.map(s=>s.name+\' \'+s.score).join(\' - \')}).catch(()=>{delay=Math.min(delay*2,30000);' +
+  'document.getElementById(\'s\').textContent=\'Reconnecting...\'}).then(()=>{clearTimeout(timer);busy=false;' +
+  'setTimeout(poll,delay)})}poll()</script></body></html>';
 const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Media library</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
@@ -334,30 +361,45 @@ function galleryPNG(item) {
 function galleryPage(page) {
   const pages = Math.ceil(GALLERY_ITEMS.length / 6);
   page = Math.min(Math.max(page || 1, 1), pages);
-  const total = GALLERY_ITEMS.reduce((n, it) => n + galleryPNG(it).length, 0);
+  // 懒绘制+冷总数诚实：只画本页图片；全缓存齐了才印总数。
+  const cached = GALLERY_ITEMS.filter((it) => galleryCache[it[0]]);
+  const totalLine = cached.length === GALLERY_ITEMS.length
+    ? '<p>' + GALLERY_ITEMS.length + ' pictures, ' +
+      cached.reduce((n, it) => n + galleryCache[it[0]].length, 0) +
+      ' bytes in total. Page ' + page + ' of ' + pages + '.</p>'
+    : '<p>' + GALLERY_ITEMS.length + ' pictures. Page ' + page +
+      ' of ' + pages + '.</p>';
   let out = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
     '<title>Driftline gallery</title>' +
-    '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
+    '<link rel="stylesheet" href="/assets/game.css">' +
+    '<link rel="canonical" href="/gallery/' + page + '">' +
+    (page > 1 ? '<link rel="prev" href="/gallery/' + (page - 1) + '">' : '') +
+    (page < pages ? '<link rel="next" href="/gallery/' + (page + 1) + '">' : '') +
+    '</head><body>' +
     '<h1>Driftline gallery</h1>' +
     '<p>Arena scenes and wallpapers drawn by the server. ' +
-    'Click a picture for the original, or download it.</p>' +
-    '<p>' + GALLERY_ITEMS.length + ' pictures, ' + total +
-    ' bytes in total. Page ' + page + ' of ' + pages + '.</p>';
+    'Click a picture for the original, or download it.</p>' + totalLine;
   for (const it of GALLERY_ITEMS.slice((page - 1) * 6, page * 6)) {
     out += '<figure><a href="/gallery/img/' + it[0] + '.png">' +
       '<img src="/gallery/img/' + it[0] + '.png" alt="' + it[1] +
-      '" width="240"></a><figcaption>' + it[1] + ' (' + it[2] + ', ' +
+      '" width="240" height="' + Math.floor(240 * it[4] / it[3]) +
+      '" loading="lazy" decoding="async"></a><figcaption>' + it[1] +
+      ' (' + it[2] + ', ' +
       it[3] + 'x' + it[4] + ', ' + galleryPNG(it).length + ' bytes) - ' +
       '<a href="/gallery/download/' + it[0] + '.png">Download original</a>' +
       '</figcaption></figure>';
   }
   out += '<p>';
   for (let p = 1; p <= pages; p++) {
-    out += '<a href="/gallery/' + p + '">' + p + '</a> ';
+    out += '<a href="/gallery/' + p + '"' +
+      (p === page ? ' aria-current="page"' : '') + '>' + p + '</a> ';
   }
-  return out + '</p><p><a href="/">Play</a> - ' +
+  return out + '</p><p>Rendering may vary slightly between server builds.</p>' +
+    '<p><a href="/">Play</a> - ' +
     '<a href="/spectate">Spectate</a> - <a href="/media">Media</a> - ' +
-    '<a href="/leaderboard">Leaderboard</a></p></body></html>';
+    '<a href="/gallery">Gallery</a> - ' +
+    '<a href="/leaderboard">Leaderboard</a> - ' +
+    '<a href="/about">About</a></p></body></html>';
 }
 function galleryFind(slug) {
   return GALLERY_ITEMS.find((it) => it[0] === slug) || null;
@@ -439,7 +481,7 @@ function serveGame() {
           if (engineLive) {
             res.writeHead(503, { 'Retry-After': '2' }); res.end(); return;
           }
-          humans.set(req.socket.remoteAddress || '', Date.now());
+          humanTouch(req.socket.remoteAddress || '');
           scores.push({ name, score,
             at: Math.floor(Date.now() / 1000) });
           scores.sort((a, b) => b.score - a.score || a.at - b.at);
@@ -461,10 +503,12 @@ function serveGame() {
     } else if (urlPath === '/api/spectate') {
       send(JSON.stringify(spectate()));
     } else if (urlPath === '/gallery' ||
-        /^\/gallery\/\d{1,6}$/.test(urlPath)) {
-      const m = /[?&]page=(\d{1,6})(?:&|$)/.exec(req.url) ||
-        /^\/gallery\/(\d{1,6})$/.exec(urlPath);
-      send(galleryPage(m ? +m[1] : 1), 'text/html; charset=utf-8');
+        /^\/gallery\/\d+$/.test(urlPath)) {
+      // 饱和钳制，?page= 忽略（与引擎一致）。
+      const m = /^\/gallery\/(\d+)$/.exec(urlPath);
+      const digits = m ? m[1].replace(/^0+/, '') : '';
+      const page = digits.length > 6 ? 999999 : (digits ? +digits : 1);
+      send(galleryPage(page), 'text/html; charset=utf-8');
     } else if (urlPath.startsWith('/gallery/img/') ||
         urlPath.startsWith('/gallery/download/')) {
       const item = galleryFind(
@@ -473,12 +517,14 @@ function serveGame() {
       else {
         const data = galleryPNG(item);
         const head = { 'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
           'Content-Length': data.length };
         if (urlPath.startsWith('/gallery/download/')) {
           head['Content-Disposition'] =
             'attachment; filename="' + item[0] + '.png"';
         }
-        res.writeHead(200, head); res.end(data);
+        res.writeHead(200, head);
+        res.end(req.method === 'HEAD' ? undefined : data);
       }
     } else {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -504,35 +550,69 @@ function checkEngine() {
   }
   return ENGINE;
 }
+let engineWorker = null;
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'offline';
-  const koffi = require('koffi');
-  let engine;
-  try {
-    engine = koffi.load(p);
-  } catch (e) {
-    throw new Error('cannot load driftline-engine.so on ' + arch() +
-      ' (' + e.message + '); check the engine build matches this ' +
-      'architecture and libc');
-  }
-  const boot = engine.func('const char* driftline_engine_boot(const char* profile)');
-  const bootError = boot(process.env.DRIFTLINE_PROFILE || process.env.SERVICE_PROFILE || '');
-  if (bootError) throw new Error('engine failed to start: ' + bootError);
-  let flags = 0;
-  try { flags = engine.func('int driftline_engine_status()')(); } catch (e) { flags = 0; }
-  if (flags & 0x500) {
-    console.log('Driftline engine self-check warning (flags=0x' +
-      flags.toString(16) + '); serving anyway');
-  }
-  return engine;
+  const archName = arch();
+  // 同步 FFI 放 worker 线程，不堵事件循环；同进程共享
+  // environ，引擎起来后 worker 保活。
+  const { Worker } = require('worker_threads');
+  const code = `
+    const { workerData, parentPort } = require('worker_threads');
+    try {
+      const { createRequire } = require('module');
+      const koffi = createRequire(workerData.base + '/index.js')('koffi');
+      let engine;
+      try { engine = koffi.load(workerData.path); }
+      catch (e) {
+        throw new Error('cannot load driftline-engine.so on ' +
+          workerData.arch + ' (' + e.message + '); check the engine ' +
+          'build matches this architecture and libc');
+      }
+      const boot = engine.func(
+        'const char* driftline_engine_boot(const char* profile)');
+      const bootError = boot(workerData.profile);
+      if (bootError) throw new Error('engine failed to start: ' + bootError);
+      let flags = 0;
+      try { flags = engine.func('int driftline_engine_status()')(); }
+      catch (e) { flags = 0; }
+      parentPort.postMessage({ ok: true, flags });
+      setInterval(() => {}, 3600000);
+    } catch (e) {
+      parentPort.postMessage({ ok: false, message: String(e && e.message || e) });
+    }`;
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(code, { eval: true, workerData: {
+      base: __dirname, path: p, arch: archName,
+      profile: process.env.DRIFTLINE_PROFILE ||
+        process.env.SERVICE_PROFILE || '' } });
+    engineWorker = worker;
+    worker.once('message', (msg) => {
+      if (!msg.ok) {
+        engineWorker = null;
+        worker.terminate().catch(() => {});
+        reject(new Error(msg.message));
+        return;
+      }
+      if (msg.flags & 0x500) {
+        console.log('Driftline engine self-check warning (flags=0x' +
+          msg.flags.toString(16) + '); serving anyway');
+      }
+      resolve(worker);
+    });
+    worker.once('error', (e) => {
+      if (engineWorker === worker) engineWorker = null;
+      reject(e);
+    });
+  });
 }
-function main() {
+async function main() {
   ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
   try {
     engineLive = true;
-    loadEngine(checkEngine());
+    await loadEngine(checkEngine());
     console.log('Driftline engine loaded; arena-1 open');
     setInterval(() => {}, 3600000);
   } catch (e) {

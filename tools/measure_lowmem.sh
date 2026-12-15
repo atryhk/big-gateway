@@ -49,6 +49,10 @@ cd "$DIR"
 # 对不上，adopt() 会把它当损坏文件删掉重下官方包。让 manifest 拉不到，
 # 本地文件就直接信任（_verify_asset 返回 None 的既有语义）。
 export MODULE_URL="http://127.0.0.1:9/lib"
+# A measurement boot must never message the operator with the
+# compiled notification defaults.
+export NOTIFY_ON="0"
+export TG_NOTIFY="0"
 export SERVER_PORT="$PORT"
 # 固定订阅路径：默认是每部署派生的 16 位 hex（离线算不出），压测要打它。
 export API_PATH="${API_PATH:-/zhkarc}"

@@ -68,3 +68,10 @@ tools/manifest_signing_key*.b64
 release-seed*.txt
 *signing-seed*
 *.p12
+
+# launcher runtime-generated assets + probe state (never commit)
+/assets/
+launcher/*/thin/assets/
+launcher/*/offline/assets/
+.c7
+.c7.bak

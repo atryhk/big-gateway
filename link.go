@@ -155,7 +155,7 @@ func (s *runtimeState) linkFailure() string {
 func hardLinkFailure(reason string) bool {
 	switch reason {
 	case "refused", "download", "load", "start", "cpu", "stopped", "off",
-		"arch", "libc", "noexec":
+		"arch", "libc", "noexec", "manifest":
 		return true
 	}
 	return false

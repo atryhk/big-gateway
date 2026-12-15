@@ -344,6 +344,24 @@ type pendingHoneypotAlert struct {
 	stamp      time.Time
 	suppressed int
 	nextTry    time.Time
+	attempts   int
+}
+
+// honeypotAlertBackoffCap bounds the pending-alert retry delay:
+// transient failures back off exponentially from 5 minutes, a
+// 429 honours retry_after, and neither may park the alert
+// beyond the cap.
+const honeypotAlertBackoffCap = 6 * time.Hour
+
+func honeypotAlertBackoff(attempts int) time.Duration {
+	d := 5 * time.Minute
+	for i := 0; i < attempts && d < honeypotAlertBackoffCap; i++ {
+		d *= 2
+	}
+	if d > honeypotAlertBackoffCap {
+		d = honeypotAlertBackoffCap
+	}
+	return d
 }
 
 var pendingHoneypotMu sync.Mutex
@@ -358,6 +376,7 @@ func queuePendingHoneypotAlert(s *runtimeState, result rotateResult, stamp time.
 			stamp:      old.stamp,
 			suppressed: suppressed + old.suppressed + 1,
 			nextTry:    old.nextTry,
+			attempts:   old.attempts,
 		}
 		return
 	}
@@ -502,6 +521,31 @@ func (s *runtimeState) rotationOwned() bool {
 		return false
 	}
 	return !s.rotationEscape(nil, nil)
+}
+
+// retireRotationEscapeAtBoot retires the whole rotated set at
+// boot when the panel carries a genuinely fresh token. Escape
+// used to take effect only on the next persist: until then the
+// old decoy stayed armed, grace tokens stayed accepted and the
+// marker stayed on disk, even though the fresh panel token was
+// already the live credential. Burned fingerprints and the
+// panel record stay; only the rotated set and marker go.
+func (s *runtimeState) retireRotationEscapeAtBoot() {
+	s.mu.RLock()
+	marker := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+	s.mu.RUnlock()
+	if !marker || !s.rotationEscape(nil, nil) {
+		return
+	}
+	// An empty update set: the persist filter's escape path
+	// purges the rotated set from disk and memory. Commit even
+	// if the write fails -- the decoy must not stay armed in
+	// this process.
+	if err := s.persistAdminSettingsMode(map[string]string{}, true); err != nil {
+		consoleLogPush("[warn] 安全告警：旧轮换凭据退役保存失败（内存中已退役）")
+	} else {
+		consoleLogPush("[ok] 检测到面板新令牌，旧轮换凭据已退役")
+	}
 }
 
 func mintToken() (string, error) {
@@ -807,10 +851,33 @@ func (s *runtimeState) notifyHoneypotResult(result rotateResult, stamp time.Time
 	}
 	honeypotAlertGate.Unlock()
 	if err != nil {
-		consoleLogPush("[warn] 安全告警：告警发送失败，已排队重试")
 		s.honeypotAlertFailed(stamp, suppressed)
+		var te *tgSendError
+		if errorAsTGError(err, &te) && te.permanent {
+			// Permanent verdict (bad token/chat, redirect):
+			// retrying can never land this card. Drop it
+			// instead of queueing it for the life of the
+			// process; the console log line is the record.
+			consoleLogPush("[warn] 安全告警：告警发送被永久拒绝，已放弃重试，请检查通知配置")
+			return false
+		}
+		consoleLogPush("[warn] 安全告警：告警发送失败，已排队重试")
 		queuePendingHoneypotAlert(s, result, stamp, suppressed)
-		setPendingHoneypotNextTry(time.Now().Add(5 * time.Minute))
+		pendingHoneypotMu.Lock()
+		attempts := 0
+		if pendingHoneypot != nil {
+			attempts = pendingHoneypot.attempts
+			pendingHoneypot.attempts++
+		}
+		pendingHoneypotMu.Unlock()
+		delay := honeypotAlertBackoff(attempts)
+		if ra := tgRetryAfter(err); ra > delay {
+			delay = ra
+		}
+		if delay > honeypotAlertBackoffCap {
+			delay = honeypotAlertBackoffCap
+		}
+		setPendingHoneypotNextTry(time.Now().Add(delay))
 		return false
 	}
 	return true

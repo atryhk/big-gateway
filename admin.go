@@ -272,10 +272,25 @@ const adminLoginGlobalCap = 8
 // false when the key is locked, its failure budget is already
 // fully reserved by in-flight attempts, or the global cap is
 // reached. The caller must call endLogin exactly once.
+// sweepFailuresLocked drops stale failure entries so the table
+// cannot grow without bound under a rotating-source flood. An
+// entry still inside its lock window is never swept.
+func (g *adminGuard) sweepFailuresLocked(now time.Time) {
+	if len(g.failures) <= 1024 {
+		return
+	}
+	for k, f := range g.failures {
+		if now.Sub(f.last) > time.Hour && !now.Before(f.lockedUntil) {
+			delete(g.failures, k)
+		}
+	}
+}
+
 func (g *adminGuard) beginLogin(key, scope string) bool {
 	limit, _ := adminLockLimit(scope)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.sweepFailuresLocked(time.Now())
 	if g.inflight == nil {
 		g.inflight = make(map[string]int)
 	}
@@ -389,6 +404,7 @@ func (g *adminGuard) recordFailure(key, scope string) int {
 	limit, lockFor := adminLockLimit(scope)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.sweepFailuresLocked(time.Now())
 	f := g.failures[key]
 	if f == nil || time.Since(f.last) > time.Hour {
 		f = &adminFailure{}
@@ -902,6 +918,36 @@ func parseSettingsLayer(plain []byte) map[string]string {
 	return layer
 }
 
+// filterPlaintextSettings drops lines the loader would ignore
+// (never-persist names, malformed keys/values, legacy keys) from
+// an operator plaintext upload BEFORE it is re-sealed. Sealing
+// the raw upload kept a plaintext ADMIN_PASSWORD (and friends)
+// inside the sealed copy and its backup forever, even though the
+// load itself filtered them out of memory.
+func filterPlaintextSettings(raw []byte) []byte {
+	var b strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		k, v, found := strings.Cut(trimmed, "=")
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if !found || !validSettingsKey(k) || neverPersistSettingsKey(k) {
+			continue
+		}
+		if v != "" && !validSettingsValue(v) {
+			continue
+		}
+		if v == "" && !tombstoneSettingsKey(k) && k != "RELAY_CONSOLE" {
+			continue
+		}
+		b.WriteString(k + "=" + v + "\n")
+	}
+	return []byte(b.String())
+}
+
 // readSettingsLayer returns the settings layer currently on disk:
 // the main file when it unseals (or is an operator plaintext
 // upload), otherwise the same-generation backup. A damaged main
@@ -956,6 +1002,20 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 	rotationOwned = !escape && (layer["ACCESS_TOKEN_ROTATED"] == "1" ||
 		updates["ACCESS_TOKEN_ROTATED"] == "1" || s.rotationOwned())
 	notifyOwned = layer["NOTIFY_CONSOLE"] == "1" || updates["NOTIFY_CONSOLE"] == "1" || s.notifyConsoleOwned()
+	// Ownership taken by THIS save must not adopt untouched stock
+	// entries: a settings copy sealed by an old build (or typed
+	// before the marker existed) whose live layer is still the
+	// panel would otherwise be sealed under the new marker and
+	// override every later panel rotation. Untouched family
+	// entries with layer == panel are stripped first; a genuine
+	// console value (no panel variable, layer == console) and
+	// entries this save actually touched are kept.
+	relayNewly := updates["RELAY_CONSOLE"] == "1" &&
+		layer["RELAY_CONSOLE"] != "1" && !s.relayConsoleOwned()
+	notifyNewly := updates["NOTIFY_CONSOLE"] == "1" &&
+		layer["NOTIFY_CONSOLE"] != "1" && !s.notifyConsoleOwned()
+	rotationNewly := !escape && updates["ACCESS_TOKEN_ROTATED"] == "1" &&
+		layer["ACCESS_TOKEN_ROTATED"] != "1" && !s.rotationOwned()
 	kept = make(map[string]string, len(layer))
 	for k, v := range layer {
 		if _, inUpdates := updates[k]; inUpdates {
@@ -986,6 +1046,21 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 			// A dead empty line: the loader ignores it.
 		case (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED" || k == "NOTIFY_CONSOLE") && v != "1":
 			// A dead marker value: ownership is "1" or nothing.
+		case v != "" && ((relayNewly && relayConsoleKey(k)) ||
+			(notifyNewly && notifyConsoleKey(k)) ||
+			(rotationNewly && rotationKey(k))) &&
+			s.envSourceLayer(k) == "env":
+			stripped = append(stripped, k)
+			// The in-memory copy is the stock settings value,
+			// not the panel snapshot: once the marker lands it
+			// would read as console-owned, so purge it from
+			// memory in the same commit.
+			s.mu.RLock()
+			memVal := s.envOverrides[k]
+			s.mu.RUnlock()
+			if memVal != "" && memVal != s.getEnv(k, "") {
+				purgeMemory = append(purgeMemory, k)
+			}
 		case k == "PUBLIC_HOST" && isTempRelayHost(v):
 			// The connector's runtime hostname is not operator
 			// configuration and must not be sealed as if it were.
@@ -1022,7 +1097,7 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 // markers, and the values those markers own. Nothing else is
 // healed from the merged view -- environ and profile values are
 // indistinguishable there, and copying them back is the bug.
-func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayOwned, rotationOwned, notifyOwned bool) {
+func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayOwned, rotationOwned, notifyOwned bool, skip ...map[string]bool) {
 	keys := []string{"ADMIN_PASSWORD_HASH"}
 	if relayOwned {
 		keys = append(keys, "RELAY_CONSOLE")
@@ -1054,6 +1129,12 @@ func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayO
 	}
 	s.mu.RUnlock()
 	for k, v := range mem {
+		if len(skip) > 0 && skip[0][k] {
+			// Stripped by this persist (stock copy / adoption
+			// guard): healing it back from the merged view
+			// would undo the strip in the same write.
+			continue
+		}
 		if _, ok := kept[k]; ok {
 			continue
 		}
@@ -1073,6 +1154,21 @@ func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayO
 		// snapshot. Sealing the panel copy is the original bug
 		// arriving through the heal path.
 		if v != "" && environValueOf(k) == v && !isSelfPublishedEnv(k, v) {
+			continue
+		}
+		// Same guard across alias spellings: a panel alias value
+		// mirrored into memory under the canonical name is still
+		// a panel copy, not a console value to heal.
+		aliasCopy := false
+		if v != "" {
+			for _, name := range settingsKeyNames(k) {
+				if name != k && environValueOf(name) == v &&
+					!isSelfPublishedEnv(name, v) {
+					aliasCopy = true
+				}
+			}
+		}
+		if aliasCopy {
 			continue
 		}
 		if k == "PUBLIC_HOST" && isTempRelayHost(v) {
@@ -1124,7 +1220,11 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 	layer := readSettingsLayer(path)
 	kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, stripped :=
 		s.filterSettingsLayer(layer, updates)
-	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned, notifyOwned)
+	strippedSet := make(map[string]bool, len(stripped))
+	for _, k := range stripped {
+		strippedSet[k] = true
+	}
+	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned, notifyOwned, strippedSet)
 	for k, v := range updates {
 		if v == "" && !tombstoneSettingsKey(k) {
 			delete(kept, k)
@@ -1230,6 +1330,10 @@ var relayToggleMu sync.Mutex
 func (s *runtimeState) applyRelayToggle(on bool, restart bool) {
 	relayToggleMu.Lock()
 	defer relayToggleMu.Unlock()
+	// Decision+write atomic against watchdog/applyForm
+	// relay.want writers (see relayDecisionMu).
+	relayDecisionMu.Lock()
+	defer relayDecisionMu.Unlock()
 	if on && (s.tunnelIntent().offline || reachTunnelModeOff(s)) {
 		// Hard explicit off (OFFLINE/DISABLE_ARGO, TUNNEL_MODE=off
 		// where that spelling exists) refuses toggle-on and
@@ -1509,6 +1613,8 @@ func adminFields(scope string) []adminField {
 		// and nothing about how entries are published.
 		return []adminField{
 			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=临时域名隧道节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。", false},
+			{"TUNNEL_MODE", "隧道模式", "select", []string{"", "quick", "fixed", "off"}, "fixed=固定域名（需凭据+域名成对）；quick=临时域名；off=关隧道；留空跟随隧道开关。存量设置里的旧模式可在此清除。重启后生效。", true},
+			{"OFFLINE_MODE", "离线模式", "select", []string{"", "1", "0"}, "1=硬关闭隧道（任何开关压不过）；0=明确不离线；留空不设。存量设置里的旧离线标记可在此清除。重启后生效。", true},
 			{"TUNNEL_SECRET", "隧道令牌", "secret", nil, "固定隧道令牌（推荐长期用：域名不变、不用每次重导订阅）。三步：①Cloudflare Zero Trust 建 Tunnel 复制 token 填这里；②下面填绑定的固定域名；③保存即自动切换重连。清空并保存回到临时隧道。", false},
 			{"PUBLIC_HOST", "隧道固定域名", "text", nil, "固定隧道域名，与上面令牌成对（在 Cloudflare 给隧道绑的那个域名）。填好保存即切换；清空并保存回到临时域名（每次重启会变）。", false},
 			{"NODE_HOST", "手动入口 IP/域名", "text", nil, "直连节点公布的入口地址，手动填写优先于自动探测（出入口 IP 不同时填入口）；留空自动探测。保存即生效。", false},
@@ -1725,7 +1831,7 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 			case "on":
 				v = "quick"
 			}
-		case "LOW_MEM", "DEBUG_LOG", "API_PATH_SEED", "SEED_MODE":
+		case "LOW_MEM", "DEBUG_LOG", "API_PATH_SEED", "SEED_MODE", "OFFLINE_MODE":
 			switch v {
 			case "true", "yes", "on":
 				v = "1"
@@ -2252,6 +2358,7 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	updates := make(map[string]string)
 	restart := false
 	relayOn := s.tunnelRequested()
+	wasRequested := relayOn
 	for _, f := range adminFields(scope) {
 		if s.envManaged(f.key) && !relayConsoleKey(f.key) {
 			continue
@@ -2269,9 +2376,10 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			if f.restart {
 				restart = true
 			}
-			if f.key == "TUNNEL_SECRET" {
-				relayOn = false
-			}
+			// Clearing the tunnel secret clears the pair back to
+			// the temporary tunnel; it is not an off switch.
+			// Forcing relayOn=false here inverted a same-save
+			// explicit toggle-on into off.
 			continue
 		}
 		if f.kind == "secret" && v == "" && f.key != "TUNNEL_SECRET" {
@@ -2347,9 +2455,9 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	_, hostChanged := updates["PUBLIC_HOST"]
 	relayRestart := secretChanged || hostChanged
 	if _, modeChosen := updates["TUNNEL_MODE"]; relayToggled && relayOn && !modeChosen && reachTunnelModeOff(s) {
-		// TUNNEL_MODE=off from the panel environment has no
-		// console field on this variant: an explicit console
-		// toggle-on is the escape hatch, recorded as a
+		// TUNNEL_MODE=off from the panel environment: an
+		// explicit console toggle-on is the escape hatch,
+		// recorded as a
 		// console-owned empty tombstone that wins over env. An
 		// explicit TUNNEL_MODE in this same save (e.g. fixed)
 		// must never be overwritten by the tombstone.
@@ -2393,6 +2501,48 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			}
 		}
 	}
+	// Pair cleared back to the temporary tunnel: a tunnel that
+	// was requested only by the pair (derived switch, no explicit
+	// TUNNEL_ENABLE) stays on as quick -- pin the on-state instead
+	// of letting the request evaporate with the credential. A
+	// fixed mode with no pair left auto-downgrades to quick
+	// instead of rejecting the clear.
+	{
+		effSecret := s.configuredRelayValue("TUNNEL_SECRET")
+		if v, ok := updates["TUNNEL_SECRET"]; ok {
+			effSecret = v
+		}
+		effHost := s.configuredRelayValue("PUBLIC_HOST")
+		if v, ok := updates["PUBLIC_HOST"]; ok {
+			effHost = v
+		}
+		pairCleared := secretChanged && hostChanged &&
+			effSecret == "" && effHost == ""
+		if pairCleared {
+			if _, modeChosen := updates["TUNNEL_MODE"]; !modeChosen &&
+				strings.EqualFold(strings.TrimSpace(s.getEnv("TUNNEL_MODE", "")), "fixed") {
+				updates["TUNNEL_MODE"] = "quick"
+			}
+			if wasRequested && !relayToggled {
+				updates["TUNNEL_ENABLE"] = "1"
+				relayOn = true
+				relayToggled = true
+				relaySaved = true
+			}
+		}
+		// Explicit fixed mode needs the pair in the same save.
+		if mode, ok := updates["TUNNEL_MODE"]; ok && mode == "fixed" &&
+			(effSecret == "" || effHost == "") {
+			return restart, fmt.Errorf("隧道模式 fixed 须与隧道令牌+固定域名成对填写；临时隧道请选 quick 或清空令牌与域名")
+		}
+	}
+	// OFFLINE_MODE console decision also clears the DISABLE_ARGO
+	// alias spelling in settings, or a stock alias entry keeps the
+	// tunnel hard-off after the operator cleared the field.
+	if v, ok := updates["OFFLINE_MODE"]; ok {
+		updates["DISABLE_ARGO"] = v
+		restart = true
+	}
 	if relaySaved {
 		updates["RELAY_CONSOLE"] = "1"
 	}
@@ -2432,9 +2582,15 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 				return restart, fmt.Errorf("诱饵凭据与订阅令牌（含宽限旧令牌）不能相同（%s 与 %s 相同则诱饵不触发或旧令牌复活）", other, k)
 			}
 			seen[v] = k
-			if tokenBurned(s, v) && k == "ACCESS_TOKEN" {
+			// All four token fields refuse a burned credential:
+			// re-arming it as a grace token resurrects it, and
+			// re-arming it as the decoy hands the cat a known
+			// trigger. Only a value this save actually changed
+			// is judged; an untouched stock entry does not block
+			// unrelated edits.
+			if tokenBurned(s, v) {
 				if _, changed := updates[k]; changed {
-					return restart, fmt.Errorf("该订阅令牌已被安全轮换烧掉，不能再设回当前令牌，请换一个新令牌")
+					return restart, fmt.Errorf("该凭据已被安全轮换烧掉，不能再设回订阅令牌/宽限令牌/诱饵凭据，请换一个新令牌")
 				}
 			}
 		}

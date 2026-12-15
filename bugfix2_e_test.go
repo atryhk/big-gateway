@@ -397,8 +397,11 @@ func TestBugfix2EPresenceGateAndUnion(t *testing.T) {
 			n++
 		}
 	}
-	if n != driftlineCapacity {
-		t.Fatalf("presenceReserve winners = %d, want %d", n, driftlineCapacity)
+	// Presence leaves relayReserveSlots for the relay gate
+	// (fake-session presence must not fill the room).
+	if n != driftlineCapacity-relayReserveSlots {
+		t.Fatalf("presenceReserve winners = %d, want %d", n,
+			driftlineCapacity-relayReserveSlots)
 	}
 	// Origin gate.
 	mkReq := func(origin, host string) *requestHead {

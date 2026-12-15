@@ -116,6 +116,16 @@ func (s *runtimeState) publishUDPGameGateEnv() {
 	for key, v := range map[string]string{
 		"UDP_MASK": mask, "HY2_OBFS": mask, "UDP_GAME": game,
 	} {
+		// A genuine panel value already in the environ
+		// stays panel-managed: republishing it and
+		// recording it self-published unlocked the
+		// console field and let settings shadow the
+		// panel lock. The overlay reads the panel value
+		// as-is; only our own derived values publish.
+		if cur := environValueOf(key); cur != "" &&
+			!isSelfPublishedEnv(key, cur) {
+			continue
+		}
 		if err := envSet(key, v); err == nil {
 			noteSelfPublishedEnv(key, v)
 		}
@@ -265,7 +275,10 @@ func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standa
 		return nil
 	}
 	if (typ == udpGameJoin || typ == udpGameHeartbeat) && addr != nil {
-		s.driftState().udpJoin(addr.String(), now)
+		// Key by client IP (v6 /64), not IP:port: rotating
+		// source ports minted a fresh pilot per packet and
+		// filled the room / session table from one address.
+		s.driftState().udpJoin(clientKeyAddr(addr.String()), now)
 	}
 	snap, uptime := s.snapshotValues()
 	players := snap.players

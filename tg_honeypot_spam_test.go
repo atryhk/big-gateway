@@ -166,22 +166,16 @@ func TestHoneypotAlertFailureBacksOffNotResends(t *testing.T) {
 	t.Setenv("NOTIFY_ON", "1")
 	tgSpamHit(t)
 	cap.waitCount(t, 1)
-	// Wait for the failure to queue the pending retry.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		pendingHoneypotMu.Lock()
-		p := pendingHoneypot
-		pendingHoneypotMu.Unlock()
-		if p != nil {
-			if time.Until(p.nextTry) < time.Minute {
-				t.Fatalf("failed alert retry not backed off: nextTry in %v", time.Until(p.nextTry))
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("failed alert was not queued for retry")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// A permanent 400 verdict drops the alert: queueing it
+	// would retry a card that can never land for the life of
+	// the process. (Transient/429 queueing with capped
+	// backoff is pinned in bugfix4_a_test.go.)
+	time.Sleep(300 * time.Millisecond)
+	pendingHoneypotMu.Lock()
+	p := pendingHoneypot
+	pendingHoneypotMu.Unlock()
+	if p != nil {
+		t.Fatalf("permanent failure queued for retry: %+v", p)
 	}
 	// A fresh hit after the failure merges; it must not re-alert
 	// immediately (the old stamp rollback did exactly that).

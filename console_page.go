@@ -198,7 +198,7 @@ func consoleFieldOrder() []string {
 		"NODE_HOST", "NODE_PORT",
 		"NODE_TCP", "NODE_UDP", "NODE_WS",
 		"CHANNEL_MODE", "CHANNEL_PROTOCOL", "SUB_MODE",
-		"DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE",
+		"DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE", "OFFLINE_MODE",
 		"API_PATH", "NODE_PREFIX", "EDGE_HOST", "EDGE_PORT",
 		"MEDIA_ENABLE", "MEDIA_PUBLIC_IMG", "MEDIA_MAX_STREAMS",
 		"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_NAME",
@@ -253,6 +253,7 @@ func consoleOptionLabel(key, opt string) string {
 		"SUB_MODE":         {"account": "无订阅端点（默认）", "mixed": "恢复订阅端点"},
 		"DISGUISE":         {"game": "游戏站", "webhook": "游戏站 + webhook 接收"},
 		"TUNNEL_MODE":      {"": "跟随隧道开关", "quick": "临时域名（开发/兜底）", "fixed": "固定域名（推荐）", "off": "关隧道"},
+		"OFFLINE_MODE":     {"": "不设（跟随面板）", "1": "离线（硬关隧道）", "0": "明确不离线"},
 		"RESOURCE_TIER":    {"auto": "自动（按 cgroup）", "strict": "128MB 档", "roomy": "关低内存档"},
 		"SEED_MODE":        {"1": "种子化（默认）", "0": "固定配置"},
 	}

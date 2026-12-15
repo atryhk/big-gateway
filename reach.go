@@ -452,7 +452,7 @@ func backoffFor(attempt int) time.Duration {
 
 func hardConnectorFailure(reason string) bool {
 	switch reason {
-	case "arch", "libc", "noexec", "cpu", "refused":
+	case "arch", "libc", "noexec", "cpu", "refused", "manifest":
 		return true
 	}
 	return false
@@ -492,8 +492,14 @@ type reachState struct {
 	connectorAttempt     int
 	connectorNextTry     time.Time
 	connectorStableSince time.Time
-	engineBuilt          bool
-	engineForm           reachForm // form of last successful engine build
+	// warmingSince: first watchdog tick that saw
+	// LINK_FAIL=warming with no live tunnel. Warming had
+	// no deadline: a connector wedged before registration
+	// (or a launcher that died mid-start) left the node
+	// unpublished and unretried forever.
+	warmingSince time.Time
+	engineBuilt  bool
+	engineForm   reachForm // form of last successful engine build
 	// engineFingerprint is the engine-affecting settings snapshot
 	// at the last successful build (CHANNEL_*/DIRECT_ENABLE/
 	// DISGUISE). A save whose rebuild was dropped behind a busy
@@ -668,8 +674,14 @@ func (s *runtimeState) relayPairCleared() bool {
 // manual form. Values only; no secrets are in this key set.
 func (s *runtimeState) engineSettingsFingerprint() string {
 	var b strings.Builder
+	// UDP gate keys included: the overlay wrap decision
+	// reads the published gate environ at listener build,
+	// so a hot UDP_MASK-off / UDP_GAME-on save that does
+	// not rebuild leaves the responder unwrapped (gate
+	//热开失效) until restart.
 	for _, k := range []string{"CHANNEL_MODE", "CHANNEL_PROTOCOL",
-		"DIRECT_ENABLE", "DISGUISE"} {
+		"DIRECT_ENABLE", "DISGUISE",
+		"UDP_MASK", "HY2_OBFS", "UDP_GAME"} {
 		b.WriteString(k)
 		b.WriteByte('=')
 		b.WriteString(strings.TrimSpace(s.getEnv(k, "")))
@@ -802,7 +814,18 @@ func (s *runtimeState) engineSettingsStale() bool {
 	return built && fp != s.engineSettingsFingerprint()
 }
 
+// relayDecisionMu serialises every relay.want writer's
+// decision+write as one step: console save (applyForm /
+// applyRelayToggle), node restart and the connector
+// watchdog. writeRelayWant alone was locked, but the
+// decision sampled before it was not, so a watchdog "on"
+// sampled before a save's "off" could land after it and
+// invert the operator's switch with no self-heal.
+var relayDecisionMu sync.Mutex
+
 func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleared bool) {
+	relayDecisionMu.Lock()
+	defer relayDecisionMu.Unlock()
 	r := s.reach()
 	r.mu.Lock()
 	hook := r.connectorFn
@@ -1120,6 +1143,12 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		if rollback.runUDP {
 			s.stopUDPHeartbeat()
 		}
+		if s.reachStopped() {
+			// rt1 landed during the failed build: the
+			// rollback build must not resurrect an
+			// engine behind the stopped runtime.
+			return
+		}
 		if err2 := build(); err2 != nil {
 			debugf("engine rollback rebuild failed: %v", err2)
 			r.mu.Lock()
@@ -1191,6 +1220,8 @@ func (s *runtimeState) noteEngineBuilt(f reachForm, tcp, udp, ws bool) {
 // cannot bind for another reason does not flap the heartbeat
 // on every build. The periodic reconcile retries after the
 // cooldown if the steal is still present.
+const heartbeatHealMaxAttempts = 6
+
 func (s *runtimeState) queueHeartbeatHeal() {
 	if s.reachStopped() {
 		return
@@ -1202,6 +1233,15 @@ func (s *runtimeState) queueHeartbeatHeal() {
 	// attempt: the first retry is still prompt, a HY2 that
 	// can never bind stops flapping the whole engine --
 	// REALITY/VMess included -- every minute forever.
+	// Termination cap: after this many consecutive heals
+	// without HY2 recovering, stop rebuilding the whole
+	// engine (hourly flap forever was the old shape). A
+	// form change or a successful HY2 bind resets the
+	// counter, so an operator fix re-arms the heal.
+	if r.heartbeatHealAttempts >= heartbeatHealMaxAttempts {
+		r.mu.Unlock()
+		return
+	}
 	cooldown := backoffFor(r.heartbeatHealAttempts)
 	if r.heartbeatHealQueue ||
 		!r.heartbeatHealAt.IsZero() &&
@@ -1294,7 +1334,15 @@ func (s *runtimeState) syncArgoInboundLive() {
 
 // --- connector watchdog ---
 
+// connectorWarmingTimeout bounds LINK_FAIL=warming with no
+// live tunnel before the watchdog escalates to a restart.
+// Registration is normally well under two minutes; ten
+// leaves room for a slow module download on a bad link.
+const connectorWarmingTimeout = 10 * time.Minute
+
 func (s *runtimeState) connectorWatchdog() {
+	relayDecisionMu.Lock()
+	defer relayDecisionMu.Unlock()
 	f := s.currentForm()
 	if !f.wantConnector {
 		return
@@ -1309,17 +1357,52 @@ func (s *runtimeState) connectorWatchdog() {
 		s.mu.RUnlock()
 		r.mu.Lock()
 		if up && reason == "" {
+			r.warmingSince = time.Time{}
 			if r.connectorStableSince.IsZero() {
 				r.connectorStableSince = now
 			} else if now.Sub(r.connectorStableSince) >= 10*time.Minute {
 				r.connectorAttempt = 0
 			}
-		} else {
-			r.connectorStableSince = time.Time{}
+			r.mu.Unlock()
+			return
+		}
+		r.connectorStableSince = time.Time{}
+		if reason == "" || up {
+			r.warmingSince = time.Time{}
+			r.mu.Unlock()
+			return
+		}
+		// Warming with no live tunnel: start the clock,
+		// escalate to restart past the timeout (backoff
+		// ladder between escalations). A wedged thin
+		// connector restarts on this; a classic one gets
+		// a fresh cf_start. Explicit off never escalates.
+		if r.warmingSince.IsZero() {
+			r.warmingSince = now
+		}
+		escalate := now.Sub(r.warmingSince) >= connectorWarmingTimeout &&
+			!now.Before(r.connectorNextTry) &&
+			!in.intent.explicitOff && !in.intent.offline
+		var actionHook func(string)
+		if escalate {
+			r.connectorAttempt++
+			r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
+			r.warmingSince = now
+			actionHook = r.connectorActionFn
 		}
 		r.mu.Unlock()
+		if escalate {
+			if actionHook != nil {
+				actionHook("restart")
+			} else {
+				s.writeRelayWant("restart")
+			}
+		}
 		return
 	}
+	r.mu.Lock()
+	r.warmingSince = time.Time{}
+	r.mu.Unlock()
 	if hardConnectorFailure(reason) || reason == "off" {
 		return
 	}
@@ -1570,14 +1653,17 @@ func (s *runtimeState) tunnelGateAllowed(req *requestHead) bool {
 func (s *runtimeState) adminLockKey(req *requestHead, scope string) string {
 	key := clientKeyAddr(req.remote)
 	if s.tunnelOrigin(req) {
+		// Same /64 aggregation as direct peers on every path:
+		// a raw v6 header value let an attacker rotate inside
+		// its prefix and wash the lockout clean per address.
 		if v := strings.TrimSpace(req.headers["cf-connecting-ip"]); v != "" &&
 			net.ParseIP(v) != nil {
-			key = v
+			key = clientKeyAddr(v)
 		} else if xff := req.headers["x-forwarded-for"]; xff != "" {
 			parts := strings.Split(xff, ",")
 			last := strings.TrimSpace(parts[len(parts)-1])
 			if net.ParseIP(last) != nil {
-				key = last
+				key = clientKeyAddr(last)
 			}
 		}
 	}

@@ -67,6 +67,10 @@ type simState struct {
 	roomLowSince [3]time.Time
 	scoreDay     string
 	scoresToday  int
+	// lastScoreAt spaces bot scores out: a yield burst (humans
+	// fill the room, every bot departs in one step) used to land
+	// several bot scores in the same second.
+	lastScoreAt time.Time
 }
 
 type simConfig struct {
@@ -176,8 +180,16 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 		st.sim.bots = nil
 	}
 	bots := 0
+	var botRooms [3]int
 	if st.sim != nil {
 		bots = len(st.sim.bots)
+		for _, b := range st.sim.bots {
+			if b.room >= 0 && b.room < 3 {
+				botRooms[b.room]++
+			} else {
+				botRooms[0]++
+			}
+		}
 	}
 	st.mu.Unlock()
 
@@ -194,22 +206,36 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 	}
 	// Room capacities partition the lobby capacity (16+8+8=32),
 	// so the room list and the lobby total can never disagree.
-	// Pilots fill arena-1 first, then the overflow rooms.
+	// Bots sit in the rooms pickRoom/rebalanceRooms actually put
+	// them in (sequential fill used to report every pilot in
+	// arena-1 until it capped, making the room assignment dead
+	// code and the distribution a concentration artefact);
+	// humans, whose room is unknown, fill arena-1 first.
 	rooms := make([]driftlineRoom, 0, 3)
-	left := players
+	counts := botRooms
+	left := humans
 	for i, capacity := range [3]int{16, 8, 8} {
-		n := left
-		if n > capacity {
-			n = capacity
+		if counts[i] > capacity {
+			left += counts[i] - capacity
+			counts[i] = capacity
 		}
-		if i == 0 || n > 0 {
+	}
+	for i, capacity := range [3]int{16, 8, 8} {
+		add := left
+		if room := capacity - counts[i]; add > room {
+			add = room
+		}
+		counts[i] += add
+		left -= add
+	}
+	for i, capacity := range [3]int{16, 8, 8} {
+		if i == 0 || counts[i] > 0 {
 			rooms = append(rooms, driftlineRoom{
 				Name:     "arena-" + strconv.Itoa(i+1),
-				Players:  n,
+				Players:  counts[i],
 				Capacity: capacity,
 			})
 		}
-		left -= n
 	}
 	return simSnapshot{players: players, humans: humans, bots: bots, rooms: rooms}
 }
@@ -469,9 +495,16 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 		st.sim.scoreDay = day
 		st.sim.scoresToday = 0
 	}
-	over := st.sim == nil || st.sim.scoresToday >= 24
+	// At most one bot score per 20 minutes of event time, so a
+	// departure burst cannot concentrate the day's bot scores
+	// into one second (and the 24/day budget spreads over the
+	// day instead of burning out by mid-morning).
+	over := st.sim == nil || st.sim.scoresToday >= 24 ||
+		(!st.sim.lastScoreAt.IsZero() &&
+			b.leave.Sub(st.sim.lastScoreAt) < 20*time.Minute)
 	if !over {
 		st.sim.scoresToday++
+		st.sim.lastScoreAt = b.leave
 	}
 	st.mu.Unlock()
 	if over {

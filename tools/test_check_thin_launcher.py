@@ -20,7 +20,8 @@ class TestMemfdWhitelistGate(unittest.TestCase):
             root = pathlib.Path(tmp)
             shutil.copytree(ROOT / "launcher", root / "launcher")
             (root / "tools").mkdir()
-            for name in ("check_thin_launcher.py", "clean_engine.c"):
+            for name in ("check_thin_launcher.py", "clean_engine.c",
+                         "signing_policy.json"):
                 shutil.copy(ROOT / "tools" / name, root / "tools" / name)
             if mutate:
                 thin = root / "launcher/python/thin/app.py"

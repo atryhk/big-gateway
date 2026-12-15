@@ -20,7 +20,9 @@ class PublishPackTest(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         for key in ("MANIFEST_SIGNING_KEY", "REQUIRE_SIGNING",
-                    "EDGE_TOKEN", "GITHUB_STEP_SUMMARY"):
+                    "EDGE_TOKEN", "GITHUB_STEP_SUMMARY",
+                    "RELEASE_KEY_ID", "GITHUB_RUN_ID",
+                    "GITHUB_RUN_ATTEMPT"):
             os.environ.pop(key, None)
 
     def tearDown(self):
@@ -66,10 +68,61 @@ class PublishPackTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(pp, "sign_manifest"), "legacy heying")
     def test_signed_when_key_present(self):
         import base64
+        seed = bytes(range(32))
+        os.environ["MANIFEST_SIGNING_KEY"] = base64.b64encode(
+            seed).decode()
+        pub, _sig = pp.ed25519_sign(seed, b"")
+        pub_b64 = base64.b64encode(pub).decode()
+        with mock.patch.object(pp, "launcher_update_keys",
+                               return_value=[{pub_b64}, {pub_b64}]):
+            raw, sig = pp.sign_manifest({"assets": []})
+        self.assertEqual(json.loads(sig)["alg"], "ed25519")
+        # key_id 绑定公钥指纹，manifest/sig 两处一致。
+        self.assertEqual(json.loads(raw)["key_id"],
+                         pp.derived_key_id(pub))
+        self.assertEqual(json.loads(sig)["key_id"],
+                         json.loads(raw)["key_id"])
+
+    @unittest.skipUnless(hasattr(pp, "sign_manifest"), "legacy heying")
+    def test_wrong_key_refused(self):
+        # 错钥对账：公钥不在启动器 UPDATE_KEYS 白名单（空名单/
+        # 别仓钥）拒发，绝不产出启动器验不过的已签清单。
+        import base64
         os.environ["MANIFEST_SIGNING_KEY"] = base64.b64encode(
             bytes(range(32))).decode()
-        raw, sig = pp.sign_manifest({"assets": []})
-        self.assertEqual(json.loads(sig)["alg"], "ed25519")
+        with mock.patch.object(pp, "launcher_update_keys",
+                               return_value=[set(), set()]):
+            with self.assertRaises(SystemExit):
+                pp.sign_manifest({"assets": []})
+        # env key_id 与派生值不符拒发（key_id 不是自由文本）。
+        pub, _sig = pp.ed25519_sign(bytes(range(32)), b"")
+        pub_b64 = base64.b64encode(pub).decode()
+        os.environ["RELEASE_KEY_ID"] = "someone-elses-key-1"
+        with mock.patch.object(pp, "launcher_update_keys",
+                               return_value=[{pub_b64}, {pub_b64}]):
+            with self.assertRaises(SystemExit):
+                pp.sign_manifest({"assets": []})
+
+    @unittest.skipUnless(hasattr(pp, "next_counter"), "legacy heying")
+    def test_counter_monotonic_unique(self):
+        os.environ["GITHUB_RUN_ID"] = "20000000000"
+        os.environ["GITHUB_RUN_ATTEMPT"] = "1"
+        first = pp.next_counter(0, "ab" * 32)
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        second = pp.next_counter(first, "cd" * 32)
+        self.assertGreater(second, first)
+        # pack 下限永远赢：时钟/候选变小不回滚。
+        self.assertEqual(pp.next_counter(10 ** 15, "ab" * 32),
+                         10 ** 15 + 1)
+
+    @unittest.skipUnless(hasattr(pp, "validate_asset_names"),
+                         "legacy heying")
+    def test_reserved_asset_names_refused(self):
+        for bad in (["assets.json"], ["_rollback_counter"],
+                    ["../x.so"], ["a.so", "a.so"], [".hidden.so"]):
+            with self.assertRaises(SystemExit):
+                pp.validate_asset_names(bad)
+        pp.validate_asset_names(["engine-x86.so", "default.c7"])
 
     @unittest.skipUnless(hasattr(pp, "previously_signed"), "legacy")
     def test_previously_signed_detection(self):
@@ -87,6 +140,22 @@ class PublishPackTest(unittest.TestCase):
             (work / pp.SIGNING_STATE).write_text(
                 json.dumps({"signed": True}))
             self.assertTrue(pp.previously_signed(work))
+
+    @unittest.skipUnless(hasattr(pp, "previously_signed"), "legacy")
+    def test_corrupt_signing_state_fail_closed(self):
+        # 状态损坏绝不当"从未签过"：降级/计数判定无从证明即拒发。
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / pp.SIGNING_STATE).parent.mkdir(parents=True)
+            for broken in ("{corrupt", '["x"]', '{"signed": "yes"}'):
+                (work / pp.SIGNING_STATE).write_text(broken)
+                with self.assertRaises(SystemExit):
+                    pp.previously_signed(work)
+                with self.assertRaises(SystemExit):
+                    pp.previous_counter(work)
+            (work / pp.SIGNING_STATE).write_text(json.dumps(
+                {"signed": True, "rollback_counter": 42}))
+            self.assertEqual(pp.previous_counter(work), 42)
 
 
 class MissingTokenPolicyTest(unittest.TestCase):

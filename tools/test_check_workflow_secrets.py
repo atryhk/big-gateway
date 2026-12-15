@@ -159,6 +159,93 @@ jobs: {gate: {runs-on: ubuntu-24.04, steps: [{run: "true"}]}}
             fails = self._with_step_env(env)
             self.assertTrue(any("loopback" in f for f in fails), fails)
 
+    def test_index_and_bare_context_bypasses(self):
+        # 索引语法/toJSON 裸上下文/github.token/vars/动态索引：
+        # 与点语法同判，裸与动态无条件拒。
+        for expr in ("${{ secrets['EDGE_TOKEN'] }}",
+                     '${{ secrets["EDGE_TOKEN"] }}',
+                     "${{ toJSON(secrets) }}",
+                     "${{ secrets[github.ref] }}",
+                     "${{ secrets.* }}",
+                     "${{ github.token }}",
+                     "${{ github['token'] }}",
+                     "${{ inputs['evil'] }}",
+                     "${{ github.event.inputs['evil'] }}",
+                     "${{ toJSON(inputs) }}",
+                     "${{ vars.FOO }}"):
+            fails = mutated(lambda d, e=expr: d["jobs"]["gate"]
+                            ["steps"].append({"run": "echo " + e}))
+            self.assertTrue(fails, expr)
+        # release job 内 github.token 合法（等价 GITHUB_TOKEN）。
+        self.assertEqual(mutated(lambda d: d["jobs"]["release"]
+                                 ["steps"].append(
+                                     {"env": {"GH_TOKEN":
+                                              "${{ github.token }}"},
+                                      "run": "x"})), [])
+        # run 脚本里 Python secrets 模块不误伤。
+        self.assertEqual(mutated(lambda d: d["jobs"]["gate"]
+                                 ["steps"].append(
+                                     {"run": "python3 -c "
+                                      "'import secrets; "
+                                      "print(secrets.token_hex(4))'"})), [])
+
+    def test_release_if_must_match_exactly(self):
+        for cond in ("github.event_name == 'push' || true",
+                     "github.event_name == 'push' || "
+                     "github.event_name == 'workflow_dispatch'",
+                     "always() && github.event_name == 'push'",
+                     "github.event_name != 'pull_request'"):
+            fails = mutated(lambda d, c=cond: d["jobs"]["release"]
+                            .update({"if": c}))
+            self.assertTrue(fails, cond)
+        # ${{ }} 包裹与双引号归一后等价，放行。
+        self.assertEqual(mutated(lambda d: d["jobs"]["release"]
+                                 .update({"if": '${{ github.event_name'
+                                          ' == "push" }}'})), [])
+
+    def test_trigger_and_action_allowlists(self):
+        for trigger in ("workflow_run", "issue_comment", "schedule",
+                        "release", "repository_dispatch"):
+            fails = mutated(lambda d, t=trigger: d[True]
+                            .update({t: None}))
+            self.assertTrue(fails, trigger)
+        # SHA 钉版的第三方 action 仍拒（白名单外）。
+        fails = mutated(lambda d: d["jobs"]["gate"]["steps"].append(
+            {"uses": "evil/backdoor@" + "a" * 40}))
+        self.assertTrue(fails)
+        fails = mutated(lambda d: d["jobs"]["gate"]["steps"].append(
+            {"uses": "./.github/actions/local"}))
+        self.assertTrue(fails)
+
+    def test_top_level_refs_and_read_all(self):
+        self.assertTrue(mutated(
+            lambda d: d.update(
+                {"run-name": "${{ secrets.EDGE_TOKEN }}"})))
+        self.assertTrue(mutated(
+            lambda d: d.update({"permissions": "read-all"})))
+        self.assertTrue(mutated(
+            lambda d: d["jobs"]["gate"].update(
+                {"permissions": "read-all"})))
+        self.assertTrue(mutated(
+            lambda d: d["jobs"]["gate"].update(
+                {"runs-on": "self-hosted"})))
+        self.assertTrue(mutated(
+            lambda d: d["jobs"]["gate"].update(
+                {"environment": "prod"})))
+
+    def test_workflow_enumeration(self):
+        import os
+        import tempfile
+        from tools.check_workflow_secrets import workflow_files
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(directory)
+            for name in ("main.yml", "launcher.yml", "evil.yaml",
+                         "notes.txt"):
+                open(os.path.join(directory, name), "w").close()
+            self.assertEqual(workflow_files(tmp),
+                             ["evil.yaml", "launcher.yml", "main.yml"])
+
     def test_unpinned_action_and_pr_target(self):
         self.assertTrue(mutated(
             lambda d: d["jobs"]["gate"]["steps"].append(
