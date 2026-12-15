@@ -12,16 +12,16 @@ import (
 	"time"
 )
 
-// Browser presence socket (/ws) when the relay channel is not live.
+// Browser presence socket (/api/presence), its own route: the
+// relay node owns /ws, so the game socket never collides with it
+// when the tunnel inbound is live.
 //
 // The game page always opens this socket and the about page describes
 // it as a silent join: the upgrade completes, no welcome or state
 // message follows, and the lobby count includes the joined socket for
 // its lifetime. When the relay inbound is live the same upgrade is
-// handed to it instead (isRelayUpgrade, checked first); this handler
-// is the ordinary game answer for every other deployment shape, so
-// the claimed presence channel exists whether or not relay content
-// is enabled. A plain non-upgrade GET /ws stays the app 404.
+// claimed presence channel exists in every deployment shape,
+// relay live or not. A plain non-upgrade GET stays the app 404.
 
 const presenceWSIdle = 90 * time.Second
 
@@ -34,7 +34,7 @@ func isPresenceUpgrade(req *requestHead) bool {
 	if !strings.EqualFold(strings.TrimSpace(req.headers["upgrade"]), "websocket") {
 		return false
 	}
-	return req.exactPath() == "/ws"
+	return req.exactPath() == "/api/presence"
 }
 
 func wsKeyValid(key string) bool {
@@ -76,7 +76,7 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = writeResponse(bw, req, status, htmlContent, errorPageFor(status), extras, false)
 		if conn.RemoteAddr() != nil {
-			s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/ws", status)
+			s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", status)
 		}
 		return
 	}
@@ -85,7 +85,7 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		_ = writeResponse(bw, req, 503, jsonContent,
 			[]byte(`{"error":"room full","capacity":32}`), nil, false)
 		if conn.RemoteAddr() != nil {
-			s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/ws", 503)
+			s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", 503)
 		}
 		return
 	}
@@ -108,7 +108,7 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	st.socketJoined()
 	defer st.socketLeft()
 	if conn.RemoteAddr() != nil {
-		s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/ws", 101)
+		s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", 101)
 	}
 
 	for {

@@ -151,7 +151,7 @@ func parityCases() []struct{ name, request string } {
 		{"unknown page", get("/nope")},
 		{"unknown api", get("/api/nope")},
 		{"unknown api query", get("/api/nope?x=1")},
-		{"plain ws", get("/ws")},
+		{"plain ws", get("/api/presence")}, {"plain relay ws", get("/ws")},
 		{"unknown head", parityRequest("HEAD", "/nope", "", "")},
 		{"options page", parityRequest("OPTIONS", "/", "", "")},
 		{"options asterisk", parityRequest("OPTIONS", "*", "", "")},
@@ -448,29 +448,29 @@ func TestCoverByteParityEdgeCases(t *testing.T) {
 		{"score name bool", parityScore(`{"name":true,"score":1}`)},
 		{"leaderboard edge populated",
 			parityRequest("GET", "/leaderboard", "", "")},
-		{"ws bad key", parityRequest("GET", "/ws",
+		{"ws bad key", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Key: !!!notbase64!!!\r\n"+
 				"Sec-WebSocket-Version: 13\r\n", "")},
-		{"ws short key", parityRequest("GET", "/ws",
+		{"ws short key", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Key: aGk=\r\n"+
 				"Sec-WebSocket-Version: 13\r\n", "")},
-		{"ws missing key", parityRequest("GET", "/ws",
+		{"ws missing key", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Version: 13\r\n", "")},
-		{"ws bad version", parityRequest("GET", "/ws",
+		{"ws bad version", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+
 				"Sec-WebSocket-Version: 12\r\n", "")},
-		{"ws missing version", parityRequest("GET", "/ws",
+		{"ws missing version", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "")},
-		{"ws head upgrade", parityRequest("HEAD", "/ws",
+		{"ws head upgrade", parityRequest("HEAD", "/api/presence",
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 				"Sec-WebSocket-Key: !!!notbase64!!!\r\n"+
 				"Sec-WebSocket-Version: 13\r\n", "")},
-		{"ws missing connection token", parityRequest("GET", "/ws",
+		{"ws missing connection token", parityRequest("GET", "/api/presence",
 			"Upgrade: websocket\r\n"+
 				"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+
 				"Sec-WebSocket-Version: 13\r\n", "")},

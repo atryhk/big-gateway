@@ -11,7 +11,9 @@ const spectatePage = `<!doctype html><html lang="en"><head><meta charset="utf-8"
 	`<title>Driftline spectate</title>` +
 	`<link rel="stylesheet" href="/assets/game.css"></head><body>` +
 	`<h1>Driftline spectate</h1><p id=s>Loading...</p>` +
-	`<ol id=board></ol><p><a href="/">Play</a></p><script>` +
+	`<ol id=board></ol><p><a href="/">Play</a> - ` +
+	`<a href="/leaderboard">Leaderboard</a> - ` +
+	`<a href="/media">Media</a></p><script>` +
 	`function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{` +
 	`document.getElementById('s').textContent='Online '+d.players_online+` +
 	`' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');` +

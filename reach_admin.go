@@ -4,8 +4,8 @@ package main
 // judgement UI (user ruling 2026-12-15): nodes are manual
 // switches, the panel entrance follows the tunnel switch, and
 // this card only reports facts -- tunnel/panel entrance, publish
-// address candidate, explicit-off and engine errors. Cat/mouse
-// elements live here and nowhere else.
+// address candidate, explicit-off and engine errors. Plain
+// wording only (user ruling 2026-12-15: no cat/mouse elements).
 
 import (
 	"bufio"
@@ -14,11 +14,6 @@ import (
 	"net/url"
 	"strings"
 )
-
-const reachBadgeSVG = `<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true" style="vertical-align:middle">` +
-	`<path d="M17 2 L29 6 V16 C29 24 24 29 17 32 C10 29 5 24 5 16 V6 Z" fill="none" stroke="#7fb2ff" stroke-width="2"/>` +
-	`<circle cx="12" cy="13" r="3.2" fill="#7fb2ff"/><circle cx="22" cy="13" r="3.2" fill="#7fb2ff"/>` +
-	`<path d="M11 21 Q17 26 23 21" fill="none" stroke="#ffd479" stroke-width="2" stroke-linecap="round"/></svg>`
 
 // reachStatusHTML keeps the combined nodes+status rendering for
 // callers/tests; the console page uses the split parts.
@@ -37,19 +32,19 @@ func (s *runtimeState) nodeBlockedReason(proto string) string {
 	switch proto {
 	case "tcp", "udp":
 		if !in.directCap {
-			return "直连未启用（策略关闭/本形态不含），先在设置里开启直连再启动"
+			return "直连未启用（策略关闭/当前配置不含），先在设置里开启直连再启动"
 		}
 		if proto == "udp" && !in.hy2Cap {
-			return "本形态未包含 UDP 直连，启动不了"
+			return "当前配置未包含 UDP 直连，启动不了"
 		}
 	case "ws":
 		switch {
 		case in.intent.offline:
 			return "隧道被 OFFLINE/DISABLE_ARGO 硬关闭，任何开关压不过；改面板变量并重启后才能启动"
 		case in.intent.explicitOff:
-			return "隧道已显式关闭（TUNNEL_ENABLE=0 或 TUNNEL_MODE=off），先开中继接入/改隧道模式再启动"
+			return "隧道已显式关闭（TUNNEL_ENABLE=0 或 TUNNEL_MODE=off），先开隧道接入/改隧道模式再启动"
 		case in.offlineForm:
-			return "本形态无隧道组件，启动不了"
+			return "当前配置无隧道组件，启动不了"
 		}
 	}
 	return ""
@@ -97,7 +92,7 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		nb.WriteString(`<p class="muted">` + html.EscapeString(cardNote) + `</p>`)
 	}
 	if showTCP {
-		nb.WriteString(s.reachNodeCard(base, csrf, "tcp", "大门 · REALITY", "直连 TCP",
+		nb.WriteString(s.reachNodeCard(base, csrf, "tcp", "REALITY", "直连 TCP",
 			f.runTCP, pubTCP, f.cutTCPReason, in.nodeTCP, engineBuilt, liveTCP))
 	}
 	if showUDP {
@@ -105,7 +100,7 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		if f.runUDP && !certOK {
 			reason = "no-cert"
 		}
-		nb.WriteString(s.reachNodeCard(base, csrf, "udp", "小径 · Hysteria2", "直连 UDP",
+		nb.WriteString(s.reachNodeCard(base, csrf, "udp", "Hysteria2", "直连 UDP",
 			f.runUDP, pubUDP, reason, in.nodeUDP, engineBuilt, liveUDP))
 	}
 	wsState := "已停用"
@@ -127,11 +122,11 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	case f.runWS && argoDomain == "":
 		wsState = "未公布：等连接器域名"
 	case f.runWS && !inboundLive:
-		wsState = "未公布：WS 入站未建"
+		wsState = "未公布：WS 服务未建立"
 	case f.runWS:
-		wsState = "未公布：引擎入站未确认"
+		wsState = "未公布：引擎服务未确认"
 	case !f.wantConnector:
-		wsState = "隧道未开启（开中继接入或把本节点设为开）"
+		wsState = "隧道未开启（开隧道接入或把本节点设为开）"
 	}
 	wsLive := f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS &&
 		!hardLinkFailure(linkFail)
@@ -147,10 +142,10 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 
 	// --- status card ---
 	var b strings.Builder
-	b.WriteString(`<div class="card">` + reachBadgeSVG +
+	b.WriteString(`<div class="card">` +
 		` <strong>状态</strong> <span class="muted">默认三节点全开，不通逐个关；面板入口随隧道开关。</span>`)
 	if legacy := s.legacyReachKeysPresent(); len(legacy) > 0 {
-		fmt.Fprintf(&b, `<p class="warn">旧档位 %s 已废弃（哨兵判定已删除），现默认三节点全开、不通逐个关；下次保存会自动清除旧键。</p>`,
+		fmt.Fprintf(&b, `<p class="warn">旧设置 %s 已废弃，现默认三节点全开、不通逐个关；下次保存会自动清除旧键。</p>`,
 			html.EscapeString(strings.Join(legacy, "/")))
 	}
 	if raw := s.getEnv("NODE_HOST", ""); raw != "" && s.manualNodeHost() == "" {
@@ -200,7 +195,7 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 			b.WriteString(`<p class="muted">临时隧道域名重启会变；固定隧道可稳定入口。</p>`)
 		}
 	} else {
-		b.WriteString(`<p class="muted">面板入口：直连（隧道未开启；没有直连入口的部署请开中继接入，面板随隧道进来）。</p>`)
+		b.WriteString(`<p class="muted">面板入口：直连（隧道未开启；没有直连入口的部署请开隧道接入，面板随隧道进来）。</p>`)
 	}
 	if in.intent.offline {
 		b.WriteString(`<p class="warn">隧道硬显式关闭（OFFLINE/DISABLE_ARGO），面板隧道入口不启用，任何开关都压不过；订阅只公布真正在跑的节点。</p>`)
@@ -208,14 +203,14 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		b.WriteString(`<p class="warn">隧道已显式关闭，面板走直连；订阅只公布真正在跑的节点。</p>`)
 	}
 	if engineErr != "" {
-		fmt.Fprintf(&b, `<p class="bad">引擎实际状态异常：%s，节点行与订阅已按实际入站标注。</p>`,
+		fmt.Fprintf(&b, `<p class="bad">引擎实际状态异常：%s，节点行与订阅已按实际服务状态标注。</p>`,
 			html.EscapeString(engineErrLabel(engineErr)))
 	}
 	if f.comboNote == "offline-form" {
-		b.WriteString(`<p class="warn">本形态无隧道组件，面板隧道入口不可用。</p>`)
+		b.WriteString(`<p class="warn">当前配置无隧道组件，面板隧道入口不可用。</p>`)
 	}
 	if reachWebhookActive(s) {
-		b.WriteString(`<p class="muted">伪装接收面：运行中</p>`)
+		b.WriteString(`<p class="muted">接收服务：运行中</p>`)
 	}
 	b.WriteString(`</div>`)
 
@@ -339,15 +334,15 @@ func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string, run bool
 func engineErrLabel(code string) string {
 	switch code {
 	case "hy2-bind-failed":
-		return "HY2 入站绑定失败，已摘公布"
+		return "HY2 服务绑定失败，已摘公布"
 	case "rebuild-failed":
-		return "形态重建失败，已回滚到上一形态"
+		return "配置切换失败，已恢复上一配置"
 	case "rollback-failed":
 		return "重建与回滚均失败，节点未公布"
 	case "engine-failed":
 		return "引擎启动失败"
 	case "rebuild-exhausted":
-		return "形态切换重建多次未成功，引擎仍跑旧形态，订阅按实际入站公布；后续评估会再重试（自动切换限速/迟滞窗口内可能延后），也可手动重启节点"
+		return "配置切换多次未成功，引擎仍按旧配置运行，订阅按实际服务状态公布；稍后会自动重试，也可手动重启节点"
 	}
 	return code
 }
@@ -377,15 +372,15 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 		case "direct-disabled":
 			state = "直连未启用（策略关闭）"
 		case "not-compiled":
-			state = "本形态未包含"
+			state = "当前配置未包含"
 		default:
 			state = "已停用"
 		}
 	} else if engineBuilt && !live {
 		if proto == "udp" {
-			state = "未运行，未公布：HY2 入站未绑定（端口被占或绑定失败）"
+			state = "未运行，未公布：HY2 服务未绑定（端口被占或绑定失败）"
 		} else {
-			state = "未运行，未公布：引擎入站未建"
+			state = "未运行，未公布：引擎服务未建立"
 		}
 	} else if !engineBuilt {
 		state = "等待引擎启动，未公布确认"
@@ -461,7 +456,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 				return reject(409, "隧道已显式关闭，重启未执行。")
 			}
 			if deriveForm(s.currentFormInput()).role == roleOff {
-				return reject(409, "隧道未开启，重启未执行；先启动隧道节点或开中继接入。")
+				return reject(409, "隧道未开启，重启未执行；先启动隧道节点或开隧道接入。")
 			}
 			// Signal only: the launcher owns the connector, so this
 			// is queued, not applied. Temporary domain may change.
@@ -499,7 +494,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			s.argoRebuildBusy = false
 			s.mu.Unlock()
 			if err != nil {
-				return reject(500, "引擎重启失败，未应用；卡片与订阅已按实际入站标注。")
+				return reject(500, "引擎重启失败，未应用；卡片与订阅已按实际服务状态标注。")
 			}
 			go s.refreshSubscription()
 			resultTitle, resultBody = "已重启", "引擎已重建，正在返回…"

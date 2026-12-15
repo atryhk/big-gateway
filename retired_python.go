@@ -165,10 +165,11 @@ def _budgeted_log(budget, message):
 
 
 _KNOWN_PATHS = frozenset([
-    "/", "/leaderboard", "/about", "/api/status", "/api/rooms",
+    "/", "/leaderboard", "/about", "/media", "/spectate", "/gallery",
+    "/api/spectate", "/api/status", "/api/rooms",
     "/api/leaderboard", "/api/assets", "/api/score",
     "/health", "/healthz", "/ping",
-    "/favicon.ico", "/robots.txt", "/ws",
+    "/favicon.ico", "/robots.txt", "/ws", "/api/presence",
 ])
 
 
@@ -355,8 +356,129 @@ def leaderboard_page():
             "<title>Driftline leaderboard</title>"
             "<style>body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;max-width:760px;margin:0 auto;padding:20px;line-height:1.5}a{color:#8fd0ff}</style>"
             "</head><body><h1>Leaderboard</h1><ol>" + items + "</ol>"
-            "<p><a href=\"/\">Play</a> - <a href=\"/about\">About</a></p>"
+            "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
+            "<a href=\"/media\">Media</a> - <a href=\"/about\">About</a></p>"
             "</body></html>")
+
+
+SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<title>Driftline spectate</title>"
+    "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+    "<h1>Driftline spectate</h1><p id=s>Loading...</p>"
+    "<ol id=board></ol><p><a href=\"/\">Play</a> - "
+    "<a href=\"/leaderboard\">Leaderboard</a> - "
+    "<a href=\"/media\">Media</a></p><script>"
+    "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{"
+    "document.getElementById('s').textContent='Online '+d.players_online+"
+    "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');"
+    "document.getElementById('board').textContent="
+    "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}"
+    "poll();setInterval(poll,3000)</script></body></html>")
+
+MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<title>Media library</title>"
+    "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+    "<h1>Media library</h1>"
+    "<p>A small private media library for the server owner. "
+    "Direct fetch, no transcoding, no cache library; playback "
+    "links are signed and shared by the owner.</p>"
+    "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
+    "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+
+
+def spectate_obj():
+    body = status_obj()
+    body["top"] = {"scores": top_scores(10)}
+    body["at"] = body["uptime_s"]
+    return body
+
+
+# Gallery: arena scenes and wallpapers drawn in code as real PNGs
+# (same library as the engine face; bytes counted honestly).
+GALLERY_ITEMS = [
+    ("arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11),
+    ("falcon-run", "Falcon run", "scene", 480, 640, 23),
+    ("wraith-drift", "Wraith drift", "scene", 480, 640, 37),
+    ("titan-wall", "Titan wall", "scene", 480, 640, 41),
+    ("capital-approach", "Capital ship approach", "scene", 480, 640, 53),
+    ("bomb-away", "Bomb away", "scene", 480, 640, 67),
+    ("wallpaper-nebula", "Nebula wallpaper", "wallpaper", 960, 540, 71),
+    ("wallpaper-formation", "Formation wallpaper", "wallpaper", 960, 540, 83),
+    ("wallpaper-capital", "Capital wallpaper", "wallpaper", 960, 540, 97),
+    ("wallpaper-asteroids", "Asteroid field wallpaper", "wallpaper",
+     960, 540, 103),
+    ("wallpaper-dusk", "Dusk patrol wallpaper", "wallpaper", 960, 540, 113),
+    ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
+]
+_gallery_cache = {}
+def _gallery_png(item):
+    slug, _title, _kind, w, h, seed = item
+    if slug in _gallery_cache:
+        return _gallery_cache[slug]
+    import struct, zlib
+    s = (seed * 2654435761 + 97) & 0xFFFFFFFF
+    def rnd(n):
+        nonlocal s
+        s ^= (s << 13) & 0xFFFFFFFF; s ^= s >> 17
+        s ^= (s << 5) & 0xFFFFFFFF; s &= 0xFFFFFFFF
+        return s % n
+    rows = []
+    stars = {(rnd(w), rnd(h)) for _ in range(w * h // 900)}
+    for y in range(h):
+        row = bytearray(b"\x00")
+        r = 10 + y * 14 // h; g = 18 + y * 46 // h; b = 38 + y * 72 // h
+        for x in range(w):
+            if (x, y) in stars:
+                row += bytes((220, 230, 255))
+            elif abs(x - w // 2) + abs(y - h * 4 // 5) < w // 14:
+                row += bytes((232, 238, 247))
+            elif abs(x - w // 2) < 3 and h // 2 < y < h * 4 // 5 - 30:
+                row += bytes((255, 240, 170))
+            else:
+                row += bytes((r, g, b))
+        rows.append(bytes(row))
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+           + chunk(b"IEND", b""))
+    _gallery_cache[slug] = png
+    return png
+def _gallery_page(page):
+    pages = (len(GALLERY_ITEMS) + 5) // 6
+    page = min(max(page, 1), pages)
+    total = sum(len(_gallery_png(it)) for it in GALLERY_ITEMS)
+    out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<title>Driftline gallery</title>"
+           "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+           "<h1>Driftline gallery</h1>"
+           "<p>Arena scenes and wallpapers drawn by the server. "
+           "Click a picture for the original, or download it.</p>"
+           "<p>%d pictures, %d bytes in total. Page %d of %d.</p>"
+           % (len(GALLERY_ITEMS), total, page, pages)]
+    for it in GALLERY_ITEMS[(page - 1) * 6:page * 6]:
+        out.append(
+            "<figure><a href=\"/gallery/img/%s.png\">"
+            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"
+            "<figcaption>%s (%s, %dx%d, %d bytes) - "
+            "<a href=\"/gallery/download/%s.png\">Download original</a>"
+            "</figcaption></figure>"
+            % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
+               len(_gallery_png(it)), it[0]))
+    out.append("<p>" + " ".join(
+        "<a href=\"/gallery?page=%d\">%d</a>" % (p, p)
+        for p in range(1, pages + 1)) + "</p>"
+        "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
+        "<a href=\"/media\">Media</a> - "
+        "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+    return "".join(out)
+def _gallery_find(slug):
+    for it in GALLERY_ITEMS:
+        if it[0] == slug:
+            return it
+    return None
 
 
 def _favicon():
@@ -987,8 +1109,8 @@ def run_websocket(conn, request, internal=False):
         # error still answers the HTML 400).
         _, too_large = read_body(conn, request, MAX_DISCARD_BODY)
         alive = wants_keep_alive(request) and not too_large
-        send_error(conn, 404, "/ws", keep_alive=alive)
-        log_access(conn.ip, request["method"], "/ws", 404)
+        send_error(conn, 404, "/api/presence", keep_alive=alive)
+        log_access(conn.ip, request["method"], "/api/presence", 404)
         return alive
     if internal:
         if "upgrade" not in conn_tokens or not key:
@@ -1016,7 +1138,7 @@ def run_websocket(conn, request, internal=False):
             read_body(conn, request, MAX_DISCARD_BODY)
             send_error(conn, status, "/ws", keep_alive=False,
                        extra=extra)
-            log_access(conn.ip, request["method"], "/ws", status)
+            log_access(conn.ip, request["method"], "/api/presence", status)
             return False
     with _lock:
         full = len(_sessions) >= CAPACITY
@@ -1026,7 +1148,7 @@ def run_websocket(conn, request, internal=False):
             return False
         send_json(conn, 503, {"error": "room full", "capacity": CAPACITY},
                   keep_alive=wants_keep_alive(request))
-        log_access(conn.ip, request["method"], "/ws", 503)
+        log_access(conn.ip, request["method"], "/api/presence", 503)
         return wants_keep_alive(request)
 
     lines = ["HTTP/1.1 101 Switching Protocols"]
@@ -1041,7 +1163,7 @@ def run_websocket(conn, request, internal=False):
     ]
     conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin1"))
     if not internal:
-        log_access(conn.ip, request["method"], "/ws", 101)
+        log_access(conn.ip, request["method"], "/api/presence", 101)
 
     session = Session(conn)
     upgrade_at = time.monotonic()
@@ -1286,8 +1408,8 @@ def route_request(conn, request, service):
         # Minimal internal protocol: the exact /ws upgrade serves the
         # presence socket; every plain HTTP request, whatever its path
         # or method, gets the bare 404 and the connection closes.
-        if method == "GET" and path == "/ws" \
-                and request.get("raw_path") == "/ws":
+        if method == "GET" and path == "/api/presence" \
+                and request.get("raw_path") == "/api/presence":
             return run_websocket(conn, request, internal=True)
         _, too_large = read_body(conn, request, MAX_DISCARD_BODY)
         send_bare(conn, 404)
@@ -1325,8 +1447,8 @@ def route_request(conn, request, service):
         log_access(conn.ip, method, path, 405)
         return alive
 
-    if path == "/ws":
-        if request.get("raw_path") != "/ws" or request.get("authority"):
+    if path == "/api/presence":
+        if request.get("raw_path") != "/api/presence" or request.get("authority"):
             # Only the exact /ws spelling upgrades; a normalised
             # variant (/ws/, //ws, an encoded spelling) is an unknown
             # route and gets the HTML app 404.
@@ -1371,6 +1493,38 @@ def route_request(conn, request, service):
     elif path == "/about":
         send_html(conn, 200, ABOUT, head_only=head_only, keep_alive=alive)
         status = 200
+    elif path == "/media":
+        send_html(conn, 200, MEDIA_PAGE, head_only=head_only,
+                  keep_alive=alive)
+        status = 200
+    elif path == "/spectate":
+        send_html(conn, 200, SPECTATE_PAGE, head_only=head_only,
+                  keep_alive=alive)
+        status = 200
+    elif path == "/api/spectate":
+        send_json(conn, 200, spectate_obj(), head_only=head_only,
+                  keep_alive=alive)
+        status = 200
+    elif path == "/gallery" or path.startswith("/gallery/") and             path[9:].isdigit():
+        page = int(path[9:]) if path[9:].isdigit() else 1
+        send_html(conn, 200, _gallery_page(page), head_only=head_only,
+                  keep_alive=alive)
+        status = 200
+    elif path.startswith("/gallery/img/") or \
+            path.startswith("/gallery/download/"):
+        item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
+        if item is None:
+            send_error(conn, 404, path, head_only=head_only,
+                       keep_alive=alive)
+            status = 404
+        else:
+            extra = None
+            if path.startswith("/gallery/download/"):
+                extra = [("Content-Disposition",
+                          'attachment; filename="%s.png"' % item[0])]
+            send_response(conn, 200, _gallery_png(item), "image/png",
+                          head_only=head_only, keep_alive=alive, extra=extra)
+            status = 200
     elif path in ("/health", "/healthz", "/ping"):
         if request.get("raw_path") != path or request.get("authority"):
             send_error(conn, 404, path, head_only=head_only,
@@ -2003,7 +2157,9 @@ margin-top:3px}@media(max-width:520px){.upgrade-panel{padding:13px}.upgrade-choi
 }</style>
 </head>
 <body><header><h1>Driftline</h1><nav><a href="/">Play</a>
-<a href="/leaderboard">Leaderboard</a><a href="/about">About</a>
+<a href="/leaderboard">Leaderboard</a><a href="/spectate">Spectate</a>
+<a href="/media">Media</a><a href="/gallery">Gallery</a>
+<a href="/about">About</a>
 <a href="/api/status">Server status</a></nav>
 <p>Endless arena sci-fi shooter. Survive escalating drone waves, install combat upgrades, and destroy a capital ship every fifth wave.</p>
 <p class="muted small">Move with arrows, WASD, mouse or touch drag. Guns fire on their own; B or Space drops a bomb, Q uses your ship skill, F transforms into a trio, P pauses.
@@ -2500,7 +2656,7 @@ submitScore(!1)};function pollStatus(){document.hidden||fetch('/api/status').the
 ).catch(function(){})}newGame(),requestAnimationFrame(frame),pollStatus(),setInterval(pollStatus,5e3),refreshTop(),
 fetch('/api/assets').then(function(r){if(!r.ok)throw new Error("assets");return r.json()}).then(function(a){document.getElementById("assets").textContent="Asset pack "+a.asset_pack+": "+a.present+"/"+a.total+" verified."}
 ).catch(function(){document.getElementById("assets").textContent="Asset pack verification unavailable."});try{
-var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");ws.onopen=function(){
+var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){
 try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){
 }}catch{}</script></body></html>"""
 
@@ -2573,10 +2729,11 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
+<p>Watch the arena live from <a href="/spectate">Spectate</a>: rooms, pilots online and the current top scores, refreshed every few seconds. The server also hosts a small <a href="/media">media library</a> for the owner -- direct fetch, no transcoding, playback by signed link.</p>
 <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
 Administrator settings are kept in driftline-settings.dat in the
 server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
-<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>"""
+<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> - <a href="/media">Media</a> - <a href="/gallery">Gallery</a></p></body></html>"""
 
 ROBOTS = "User-agent: *\nDisallow: /api/\n"
 

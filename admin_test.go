@@ -84,12 +84,12 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	// Ordinary door: game settings only, no node variables.
 	resp := driftRespond(t, s, "GET", "/admin", "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	for _, want := range []string{"bot 暖场", "UDP 游戏回包"} {
+	for _, want := range []string{"机器人陪练", "UDP 游戏回包"} {
 		if !strings.Contains(resp, want) {
 			t.Errorf("/admin missing %q", want)
 		}
 	}
-	for _, banned := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "中继接入"} {
+	for _, banned := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "隧道接入"} {
 		if strings.Contains(resp, banned) {
 			t.Errorf("/admin leaks node field %q", banned)
 		}
@@ -132,7 +132,7 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 			t.Errorf("secret door 404 missing %q", want)
 		}
 	}
-	for _, banned := range []string{"管理员口令", "中继接入", "Driftline 服务器后台"} {
+	for _, banned := range []string{"管理员口令", "隧道接入", "Driftline 服务器后台"} {
 		if strings.Contains(resp, banned) {
 			t.Errorf("secret door 404 leaks %q", banned)
 		}
@@ -147,7 +147,7 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	cookie = adminCookieFrom(t, resp)
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	for _, want := range []string{"中继接入", "中继凭据", "小规格模式"} {
+	for _, want := range []string{"隧道接入", "隧道令牌", "小规格模式"} {
 		if !strings.Contains(resp, want) {
 			t.Errorf("secret door missing %q", want)
 		}

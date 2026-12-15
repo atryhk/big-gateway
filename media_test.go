@@ -41,14 +41,27 @@ func TestMediaSSRFTable(t *testing.T) {
 	}
 }
 
-func TestMediaDefaultOffAndSign(t *testing.T) {
+func TestMediaDefaultOnAndSign(t *testing.T) {
 	s := &runtimeState{runtimeDir: t.TempDir()}
-	if s.mediaEnabled() {
-		t.Fatal("media enabled by default")
+	// Default ON and homepage-visible: unset serves the face.
+	if !s.mediaEnabled() {
+		t.Fatal("media not enabled by default")
 	}
 	resp := driftRespond(t, s, "GET", "/media", "192.0.2.40:1", nil, "")
+	if !strings.Contains(resp, "Media library") ||
+		!strings.Contains(resp, "items in the library") {
+		t.Fatalf("/media default face = %.160q", resp)
+	}
+	// Only an explicit off spelling disables it.
+	for _, off := range []string{"0", "false", "no", "off", " OFF "} {
+		t.Setenv("MEDIA_ENABLE", off)
+		if s.mediaEnabled() {
+			t.Fatalf("MEDIA_ENABLE=%q still enabled", off)
+		}
+	}
+	resp = driftRespond(t, s, "GET", "/media", "192.0.2.40:1", nil, "")
 	if !strings.Contains(resp, "404") {
-		t.Fatalf("/media while off = %.80q, want 404", resp)
+		t.Fatalf("/media while explicitly off = %.80q, want 404", resp)
 	}
 	t.Setenv("MEDIA_ENABLE", "1")
 	if !s.mediaEnabled() {
@@ -128,4 +141,79 @@ func TestMediaConcurrencyCap(t *testing.T) {
 	}
 	s.mediaRelease()
 	s.mediaRelease()
+}
+
+// The disguise faces are visible from the homepage, not hidden
+// behind the operator door: nav links Media and Spectate, both
+// resolve, the media face leaks no item/operator detail, and
+// spectate reports the same online count as the status API.
+func TestVisibleFacesNavAndSpectate(t *testing.T) {
+	s := &runtimeState{runtimeDir: t.TempDir()}
+	for _, want := range []string{
+		`<a href="/media">Media</a>`, `<a href="/spectate">Spectate</a>`,
+	} {
+		if !strings.Contains(driftlineArenaPage, want) {
+			t.Errorf("homepage nav missing %q", want)
+		}
+		if !strings.Contains(arenaShell, want) {
+			t.Errorf("served shell nav missing %q", want)
+		}
+		for _, target := range []string{"/tmp/app.py", "/tmp/index.js"} {
+			if !strings.Contains(s.buildRetiredServer(target), want) {
+				t.Errorf("retired %s nav missing %q", target, want)
+			}
+		}
+	}
+	// Seed a private item: the public face shows aggregates only.
+	st := s.mediaLoad()
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	st.Items = append(st.Items, &mediaItem{ID: "abc123",
+		URL:   "https://origin.example/secret-title.mp4",
+		Title: "secret-title", Kind: "prog"})
+	rt.mu.Unlock()
+	face := driftRespond(t, s, "GET", "/media", "192.0.2.41:1", nil, "")
+	if !strings.Contains(face, "1 items in the library (1 video)") {
+		t.Fatalf("media face aggregates wrong: %.200q", face)
+	}
+	for _, banned := range []string{"secret-title", "origin.example",
+		"MEDIA_ENABLE", "sig=", "/media/enter"} {
+		if strings.Contains(face, banned) {
+			t.Errorf("media face leaks %q", banned)
+		}
+	}
+	// Desk stays gated without a session/entry cookie.
+	desk := driftRespond(t, s, "GET", "/media/desk", "192.0.2.41:1", nil, "")
+	if !strings.Contains(desk, "404") {
+		t.Fatal("desk without auth not 404")
+	}
+	page := driftRespond(t, s, "GET", "/spectate", "192.0.2.41:1", nil, "")
+	if !strings.Contains(page, "Driftline spectate") ||
+		!strings.Contains(page, `<a href="/media">Media</a>`) {
+		t.Fatalf("spectate page wrong: %.160q", page)
+	}
+	status := driftRespond(t, s, "GET", "/api/status", "192.0.2.41:1", nil, "")
+	spec := driftRespond(t, s, "GET", "/api/spectate", "192.0.2.41:1", nil, "")
+	field := func(doc, key string) string {
+		i := strings.Index(doc, `"`+key+`":`)
+		if i < 0 {
+			t.Fatalf("%s missing in %.160q", key, doc)
+		}
+		rest := doc[i+len(key)+3:]
+		j := strings.IndexAny(rest, ",}")
+		return rest[:j]
+	}
+	if field(status, "players_online") != field(spec, "players_online") {
+		t.Fatalf("spectate online %s != status online %s",
+			field(spec, "players_online"), field(status, "players_online"))
+	}
+	if !strings.Contains(spec, `"top":{"scores":[`) {
+		t.Fatalf("spectate top scores missing: %.160q", spec)
+	}
+	// Console toggle shows the default-on truth, not empty=off.
+	for _, f := range adminFields("secret") {
+		if f.key == "MEDIA_ENABLE" && s.adminFieldCurrent(f) != "1" {
+			t.Fatal("MEDIA_ENABLE toggle does not show default on")
+		}
+	}
 }

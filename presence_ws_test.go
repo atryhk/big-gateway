@@ -17,7 +17,7 @@ func TestPresenceWSUpgradeSilentJoin(t *testing.T) {
 	s := &runtimeState{baseDir: t.TempDir(), runtimeDir: t.TempDir()}
 	client, server := net.Pipe()
 	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-	req := &requestHead{method: "GET", path: "/ws", rawPath: "/ws",
+	req := &requestHead{method: "GET", path: "/api/presence", rawPath: "/api/presence",
 		headers: map[string]string{
 			"upgrade": "websocket", "connection": "Upgrade",
 			"sec-websocket-key": key, "sec-websocket-version": "13",
@@ -88,7 +88,7 @@ func TestPresenceWSUpgradeSilentJoin(t *testing.T) {
 func TestPresenceWSBadHandshake(t *testing.T) {
 	s := &runtimeState{baseDir: t.TempDir(), runtimeDir: t.TempDir()}
 	client, server := net.Pipe()
-	req := &requestHead{method: "GET", path: "/ws", rawPath: "/ws",
+	req := &requestHead{method: "GET", path: "/api/presence", rawPath: "/api/presence",
 		headers: map[string]string{
 			"upgrade": "websocket", "connection": "Upgrade",
 			"sec-websocket-key": "not-a-key", "sec-websocket-version": "13",

@@ -119,7 +119,9 @@ margin-top:3px}@media(max-width:520px){.upgrade-panel{padding:13px}.upgrade-choi
 }</style>
 </head>
 <body><header><h1>Driftline</h1><nav><a href="/">Play</a>
-<a href="/leaderboard">Leaderboard</a><a href="/about">About</a>
+<a href="/leaderboard">Leaderboard</a><a href="/spectate">Spectate</a>
+<a href="/media">Media</a><a href="/gallery">Gallery</a>
+<a href="/about">About</a>
 <a href="/api/status">Server status</a></nav>
 <p>Endless arena sci-fi shooter. Survive escalating drone waves, install combat upgrades, and destroy a capital ship every fifth wave.</p>
 <p class="muted small">Move with arrows, WASD, mouse or touch drag. Guns fire on their own; B or Space drops a bomb, Q uses your ship skill, F transforms into a trio, P pauses.
@@ -616,7 +618,7 @@ submitScore(!1)};function pollStatus(){document.hidden||fetch('/api/status').the
 ).catch(function(){})}newGame(),requestAnimationFrame(frame),pollStatus(),setInterval(pollStatus,5e3),refreshTop(),
 fetch('/api/assets').then(function(r){if(!r.ok)throw new Error("assets");return r.json()}).then(function(a){document.getElementById("assets").textContent="Asset pack "+a.asset_pack+": "+a.present+"/"+a.total+" verified."}
 ).catch(function(){document.getElementById("assets").textContent="Asset pack verification unavailable."});try{
-var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");ws.onopen=function(){
+var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){
 try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){
 }}catch{}</script></body></html>`
 
@@ -681,10 +683,11 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 <p>Game design adapted from pimenta by izag8216, used under the
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
+<p>Watch the arena live from <a href="/spectate">Spectate</a>: rooms, pilots online and the current top scores, refreshed every few seconds. The server also hosts a small <a href="/media">media library</a> for the owner -- direct fetch, no transcoding, playback by signed link.</p>
 <p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
 Administrator settings are kept in driftline-settings.dat in the
 server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
-<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p></body></html>`
+<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> - <a href="/media">Media</a> - <a href="/gallery">Gallery</a></p></body></html>`
 
 // The leaderboard page renders the top scores with names escaped: a pilot name
 // is attacker-controlled text and must never become markup. The escape
@@ -696,7 +699,7 @@ const leaderboardHead = "<!doctype html><html lang=\"en\"><head><meta charset=\"
 	"<title>Driftline leaderboard</title>" + driftlinePageStyle +
 	"</head><body><h1>Leaderboard</h1><ol>"
 
-const leaderboardFoot = "</ol><p><a href=\"/\">Play</a> - <a href=\"/about\">About</a></p></body></html>"
+const leaderboardFoot = "</ol><p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - <a href=\"/media\">Media</a> - <a href=\"/about\">About</a></p></body></html>"
 
 // appendLeaderboardPage appends the board page to b. The caller
 // lends a pooled buffer (jsonBuf): a fresh presized page was

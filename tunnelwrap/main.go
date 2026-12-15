@@ -505,8 +505,10 @@ var driftlineLinePattern = regexp.MustCompile(
 		// Access: client address, allowlisted method, known path, status.
 		`|(?:` + driftlineIPv4Pattern + `|` + driftlineIPv6Pattern + `) ` +
 		`(?:GET|HEAD|POST|OPTIONS) ` +
-		`(?:/|/leaderboard|/about|/api/status|/api/rooms|/api/leaderboard|` +
-		`/api/assets|/api/score|/health|/healthz|/ping|/favicon\.ico|/robots\.txt|/ws) ` +
+		`(?:/|/leaderboard|/about|/media|/spectate|/gallery|/api/spectate|` +
+		`/api/status|/api/rooms|/api/leaderboard|` +
+		`/api/assets|/api/score|/api/presence|/health|/healthz|/ping|` +
+		`/favicon\.ico|/robots\.txt|/ws) ` +
 		`(?:101|200|201|400|404|405|413|414|426|429|500|503)` +
 		// Score, suppressed summary, status.
 		`|score submitted score=\d{1,7}` +

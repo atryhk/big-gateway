@@ -198,7 +198,9 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 always get priority and bots yield as humans join.</p>
 <p id=s>Loading...</p>
 <h2>Leaderboard</h2><ol id=board></ol>
-<p><a href="/leaderboard">Leaderboard</a> - <a href="/about">About</a> -
+<p><a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> -
+<a href="/media">Media</a> - <a href="/gallery">Gallery</a> -
+<a href="/about">About</a> -
 <a href="/admin">Admin</a></p>
 <script src="/assets/game.js"></script></body></html>"""
 
@@ -212,6 +214,125 @@ ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
          'autocomplete="current-password"></label> '
          '<button type="submit">Sign in</button></form>'
          '</body></html>')
+
+# 降级面同样门外可见：观战报本服真实 status/榜单，媒体面只说
+# 库是什么（站长台与播放由引擎服务，降级期不冒充可用）。
+SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<title>Driftline spectate</title>"
+    "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+    "<h1>Driftline spectate</h1><p id=s>Loading...</p>"
+    "<ol id=board></ol><p><a href=\"/\">Play</a> - "
+    "<a href=\"/leaderboard\">Leaderboard</a> - "
+    "<a href=\"/media\">Media</a></p><script>"
+    "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{"
+    "document.getElementById('s').textContent='Online '+d.players_online+"
+    "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');"
+    "document.getElementById('board').textContent="
+    "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}"
+    "poll();setInterval(poll,3000)</script></body></html>")
+MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<title>Media library</title>"
+    "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+    "<h1>Media library</h1>"
+    "<p>A small private media library for the server owner. "
+    "Direct fetch, no transcoding, no cache library; playback "
+    "links are signed and shared by the owner.</p>"
+    "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
+    "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+def _spectate():
+    body = status()
+    body["top"] = {"scores": _scores[:10]}
+    body["at"] = body["uptime_s"]
+    return body
+
+
+# Gallery: arena scenes and wallpapers drawn in code as real PNGs
+# (same library as the engine face; bytes counted honestly).
+GALLERY_ITEMS = [
+    ("arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11),
+    ("falcon-run", "Falcon run", "scene", 480, 640, 23),
+    ("wraith-drift", "Wraith drift", "scene", 480, 640, 37),
+    ("titan-wall", "Titan wall", "scene", 480, 640, 41),
+    ("capital-approach", "Capital ship approach", "scene", 480, 640, 53),
+    ("bomb-away", "Bomb away", "scene", 480, 640, 67),
+    ("wallpaper-nebula", "Nebula wallpaper", "wallpaper", 960, 540, 71),
+    ("wallpaper-formation", "Formation wallpaper", "wallpaper", 960, 540, 83),
+    ("wallpaper-capital", "Capital wallpaper", "wallpaper", 960, 540, 97),
+    ("wallpaper-asteroids", "Asteroid field wallpaper", "wallpaper",
+     960, 540, 103),
+    ("wallpaper-dusk", "Dusk patrol wallpaper", "wallpaper", 960, 540, 113),
+    ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
+]
+_gallery_cache = {}
+def _gallery_png(item):
+    slug, _title, _kind, w, h, seed = item
+    if slug in _gallery_cache:
+        return _gallery_cache[slug]
+    import struct, zlib
+    s = (seed * 2654435761 + 97) & 0xFFFFFFFF
+    def rnd(n):
+        nonlocal s
+        s ^= (s << 13) & 0xFFFFFFFF; s ^= s >> 17
+        s ^= (s << 5) & 0xFFFFFFFF; s &= 0xFFFFFFFF
+        return s % n
+    rows = []
+    stars = {(rnd(w), rnd(h)) for _ in range(w * h // 900)}
+    for y in range(h):
+        row = bytearray(b"\x00")
+        r = 10 + y * 14 // h; g = 18 + y * 46 // h; b = 38 + y * 72 // h
+        for x in range(w):
+            if (x, y) in stars:
+                row += bytes((220, 230, 255))
+            elif abs(x - w // 2) + abs(y - h * 4 // 5) < w // 14:
+                row += bytes((232, 238, 247))
+            elif abs(x - w // 2) < 3 and h // 2 < y < h * 4 // 5 - 30:
+                row += bytes((255, 240, 170))
+            else:
+                row += bytes((r, g, b))
+        rows.append(bytes(row))
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+           + chunk(b"IEND", b""))
+    _gallery_cache[slug] = png
+    return png
+def _gallery_page(page):
+    pages = (len(GALLERY_ITEMS) + 5) // 6
+    page = min(max(page, 1), pages)
+    total = sum(len(_gallery_png(it)) for it in GALLERY_ITEMS)
+    out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<title>Driftline gallery</title>"
+           "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+           "<h1>Driftline gallery</h1>"
+           "<p>Arena scenes and wallpapers drawn by the server. "
+           "Click a picture for the original, or download it.</p>"
+           "<p>%d pictures, %d bytes in total. Page %d of %d.</p>"
+           % (len(GALLERY_ITEMS), total, page, pages)]
+    for it in GALLERY_ITEMS[(page - 1) * 6:page * 6]:
+        out.append(
+            "<figure><a href=\"/gallery/img/%s.png\">"
+            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"
+            "<figcaption>%s (%s, %dx%d, %d bytes) - "
+            "<a href=\"/gallery/download/%s.png\">Download original</a>"
+            "</figcaption></figure>"
+            % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
+               len(_gallery_png(it)), it[0]))
+    out.append("<p>" + " ".join(
+        "<a href=\"/gallery?page=%d\">%d</a>" % (p, p)
+        for p in range(1, pages + 1)) + "</p>"
+        "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
+        "<a href=\"/media\">Media</a> - "
+        "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+    return "".join(out)
+def _gallery_find(slug):
+    for it in GALLERY_ITEMS:
+        if it[0] == slug:
+            return it
+    return None
+
 
 class Handler(BaseHTTPRequestHandler):
     # 与引擎同口径：Server 头只报游戏名，不露运行时版本。
@@ -349,6 +470,31 @@ class Handler(BaseHTTPRequestHandler):
             self._send(ADMIN, "text/html; charset=utf-8", head)
         elif path == "/about":
             self._send(ABOUT, "text/html; charset=utf-8", head)
+        elif path == "/media":
+            self._send(MEDIA_PAGE, "text/html; charset=utf-8", head)
+        elif path == "/spectate":
+            self._send(SPECTATE_PAGE, "text/html; charset=utf-8", head)
+        elif path == "/api/spectate":
+            self._send(json.dumps(_spectate()), head=head)
+        elif path == "/gallery" or path.startswith("/gallery/") and                 path[9:].isdigit():
+            page = int(path[9:]) if path[9:].isdigit() else 1
+            self._send(_gallery_page(page), "text/html; charset=utf-8", head)
+        elif path.startswith("/gallery/img/") or \
+                path.startswith("/gallery/download/"):
+            item = _gallery_find(path.rsplit("/", 1)[1].removesuffix(".png"))
+            if item is None:
+                self.send_response(404); self.end_headers()
+            else:
+                data = _gallery_png(item)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                if path.startswith("/gallery/download/"):
+                    self.send_header("Content-Disposition",
+                                     'attachment; filename="%s.png"' % item[0])
+                self.end_headers()
+                if not head:
+                    self.wfile.write(data)
         else:
             data = NOT_FOUND.encode()
             self.send_response(404)

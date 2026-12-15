@@ -71,12 +71,20 @@ func materializeArenaAssets(baseDir string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	for name, body := range map[string][]byte{
+	files := map[string][]byte{
 		"arena.css": arenaCSSBytes, "arena.js": arenaJSBytes,
 		"arena.json": arenaJSONBytes, "game.css": gameCSSBytes,
 		"game.js": gameJSBytes, "favicon.ico": faviconICO,
-	} {
+	}
+	// Gallery pictures land beside the other assets so the disk
+	// listing matches the served library byte for byte.
+	for i := range galleryItems {
+		data, _ := galleryPNG(galleryItems[i].Slug)
+		files[filepath.Join("gallery", galleryItems[i].Slug+".png")] = data
+	}
+	for name, body := range files {
 		path := filepath.Join(dir, name)
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
 		if cur, err := os.ReadFile(path); err == nil &&
 			bytes.Equal(cur, body) {
 			continue

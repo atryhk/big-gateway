@@ -1,9 +1,11 @@
 package main
 
 // Private media fetch desk (operator's own library, direct fetch,
-// no transcoding, no cache library). Default OFF: MEDIA_ENABLE must
-// be turned on in the operator console, and while off every /media
-// path answers exactly like an unknown game page. Playback is
+// no transcoding, no cache library). Default ON and linked from
+// the homepage nav: the /media face is public, while the desk
+// and playback stay gated below. Only an explicit MEDIA_ENABLE
+// 0/false/no/off turns it off; while off every /media path
+// answers exactly like an unknown game page. Playback is
 // signature-triggered only; the desk needs the operator session or
 // a media entry cookie. Upstream fetching is SSRF-gated on every
 // hop (see mediaValidateTarget) and streamed, never buffered whole
@@ -83,12 +85,15 @@ func (s *runtimeState) mediaRT() *mediaRuntime {
 	return rt.(*mediaRuntime)
 }
 
+// mediaEnabled defaults ON: only an explicit off spelling
+// (0/false/no/off) disables the desk. Unset, empty and the
+// on spellings all serve the public face.
 func (s *runtimeState) mediaEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(s.getEnv("MEDIA_ENABLE", ""))) {
-	case "1", "true", "yes", "on":
-		return true
+	case "0", "false", "no", "off":
+		return false
 	}
-	return false
+	return true
 }
 
 func (s *runtimeState) mediaMaxStreams() int {
@@ -508,11 +513,8 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 	}
 	switch {
 	case path == "/media" && (req.method == "GET" || req.method == "HEAD"):
-		page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
-			"<title>Media library</title></head><body><h1>Media library</h1>" +
-			"<p>A small private media library. Direct fetch, no transcoding.</p>" +
-			"<p><a href=\"/media/desk\">Owner desk</a> - <a href=\"/\">Play</a></p></body></html>"
-		_ = writeResponse(bw, req, 200, htmlContent, []byte(page), nil, keep)
+		_ = writeResponse(bw, req, 200, htmlContent,
+			[]byte(s.mediaFacePage()), nil, keep)
 	case path == "/media/enter" && req.method == "GET":
 		exp, _ := strconv.ParseInt(queryValue(req.query, "exp"), 10, 64)
 		if !s.mediaVerify("entry", "desk", queryValue(req.query, "sig"), exp) {
@@ -574,6 +576,57 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 		s.writeError(bw, req, 404, keep)
 	}
 	return keep
+}
+
+// mediaFacePage is the public /media face: what the library is
+// and its real aggregate shape (item count by kind, bytes that
+// really moved today / this week). Titles, source URLs and every
+// operator value stay behind the desk; a visitor learns the
+// library exists and is used, nothing about its contents.
+func (s *runtimeState) mediaFacePage() string {
+	st := s.mediaLoad()
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	kinds := map[string]int{}
+	for _, it := range st.Items {
+		kinds[it.Kind]++
+	}
+	today := st.Daily[time.Now().Format("2006-01-02")]
+	var week int64
+	for i := 0; i < 7; i++ {
+		week += st.Daily[time.Now().AddDate(0, 0, -i).Format("2006-01-02")]
+	}
+	items := len(st.Items)
+	rt.mu.Unlock()
+	var b strings.Builder
+	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+		"<title>Media library</title>" +
+		"<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>" +
+		"<h1>Media library</h1>" +
+		"<p>A small private media library for the server owner. " +
+		"Direct fetch, no transcoding, no cache library; playback " +
+		"links are signed and shared by the owner.</p>")
+	fmt.Fprintf(&b, "<p>%d items in the library", items)
+	if items > 0 {
+		parts := []string{}
+		for _, kind := range []string{"prog", "hls", "audio", "img"} {
+			if n := kinds[kind]; n > 0 {
+				label := map[string]string{"prog": "video", "hls": "HLS",
+					"audio": "audio", "img": "image"}[kind]
+				parts = append(parts, fmt.Sprintf("%d %s", n, label))
+			}
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(parts, ", "))
+		}
+	}
+	fmt.Fprintf(&b, ". Served today: %d bytes; last 7 days: %d bytes. "+
+		"At most %d streams play at once.</p>",
+		today, week, s.mediaMaxStreams())
+	b.WriteString("<p><a href=\"/media/desk\">Owner desk</a> - " +
+		"<a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - " +
+		"<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+	return b.String()
 }
 
 func (s *runtimeState) mediaFind(id string) *mediaItem {
@@ -657,8 +710,8 @@ func (s *runtimeState) mediaDeskPage() string {
 	items := append([]*mediaItem(nil), st.Items...)
 	rt.mu.Unlock()
 	var b strings.Builder
-	b.WriteString("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>站长媒体台</title></head><body>")
-	b.WriteString("<h1>站长私人媒体库</h1><p>直出取回、无转码、无缓存库。空库就是空库，不宣称改道收益；用起来后看统计。</p>")
+	b.WriteString("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>媒体库管理</title></head><body>")
+	b.WriteString("<h1>私人媒体库</h1><p>直接播放、无转码、无缓存。空库就是空库，用起来后看统计。</p>")
 	b.WriteString("<form method=\"post\" action=\"/media/add\">")
 	fmt.Fprintf(&b, "<input type=\"hidden\" name=\"csrf\" value=\"%s\">", s.mediaCSRF())
 	b.WriteString("<label>直链（文件/HLS/音频/图片）<input name=\"url\" size=\"60\"></label> ")
@@ -783,7 +836,7 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 	rt := s.mediaRT()
 	now := time.Now()
 	rt.mu.Lock()
-	key := clientKeyAddr(req.remote)
+	key := s.clientRateKey(req)
 	hits := rt.imgRL[key][:0]
 	for _, t := range rt.imgRL[key] {
 		if now.Sub(t) < time.Minute {
@@ -851,8 +904,8 @@ func (s *runtimeState) mediaStatsJSON() []byte {
 // Empty library claims no rerouting benefit.
 func (s *runtimeState) mediaDivisionCard() string {
 	if !s.mediaEnabled() {
-		return `<div class="card"><label>媒体取回台</label>` +
-			`<p class="note">未开启。在上方变量里把 MEDIA_ENABLE ` +
+		return `<div class="card"><label>媒体库</label>` +
+			`<p class="note">已显式关闭（默认开）。在上方变量里把 MEDIA_ENABLE ` +
 			`设为 1 保存后，这里会出现入口链接与流量分工账。` +
 			`开启后媒体走本站签名链接取回，节点只跑游戏与轻流量；` +
 			`空库时不宣称任何改道收益。</p></div>`
@@ -870,9 +923,9 @@ func (s *runtimeState) mediaDivisionCard() string {
 	entry := "/media/enter?" +
 		s.mediaSignedPath("entry", "desk", 30*24*time.Hour)
 	var b strings.Builder
-	b.WriteString(`<div class="card"><label>媒体取回台 · 流量分工</label>`)
+	b.WriteString(`<div class="card"><label>媒体库 · 流量统计</label>`)
 	b.WriteString(`<p class="note">库里 ` + strconv.Itoa(items) +
-		` 件；近 7 天媒体实测出站 ` +
+		` 件；近 7 天媒体传输 ` +
 		strconv.FormatInt(week/1024/1024, 10) +
 		` MB（本站真账）。节点字节未接入统计，不估算冒充实测，` +
 		`改道占比等真账积累后再调默认。</p>`)

@@ -1034,10 +1034,32 @@ func isLoopbackRemote(remote string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isCoverPath reports whether path is part of the public game
+// face: pages, assets, status/score APIs, media, spectate and the
+// ordinary /admin door. The secret console, subscription, relay
+// /ws and hook are gated separately by the caller.
+func isCoverPath(path string) bool {
+	switch path {
+	case "/", "/leaderboard", "/about", "/media", "/spectate",
+		"/api/status", "/api/rooms", "/api/leaderboard",
+		"/api/assets", "/api/score", "/api/spectate",
+		"/api/presence", "/favicon.ico", "/robots.txt", "/gallery",
+		"/admin":
+		return true
+	}
+	return strings.HasPrefix(path, "/assets/") ||
+		strings.HasPrefix(path, "/gallery/") ||
+		strings.HasPrefix(path, "/media/") ||
+		strings.HasPrefix(path, "/admin/")
+}
+
 // tunnelGateAllowed decides whether a request may pass given the
 // connector role. Direct (non-tunnel) requests always pass here;
 // other gates apply. Panel-only/panel+hook fail closed on
-// loopback regardless of headers (M-16).
+// loopback regardless of headers (M-16). Node+panel serves the
+// whole public face through the tunnel domain too -- the game,
+// media and spectate are the site the domain names -- so only
+// non-cover, non-operator paths stay closed there.
 func (s *runtimeState) tunnelGateAllowed(req *requestHead) bool {
 	f := s.currentForm()
 	if f.role == roleOff {
@@ -1071,7 +1093,8 @@ func (s *runtimeState) tunnelGateAllowed(req *requestHead) bool {
 		if !s.tunnelOrigin(req) {
 			return true
 		}
-		return isSecret || isHealth || isWS || isSub || isHook
+		return isSecret || isHealth || isWS || isSub || isHook ||
+			isCoverPath(path)
 	}
 	return true
 }
@@ -1094,6 +1117,20 @@ func (s *runtimeState) adminLockKey(req *requestHead, scope string) string {
 		}
 	}
 	return key + "|" + scope
+}
+
+// clientRateKey buckets per-client limits (score, media image):
+// tunnel visitors by their CF-Connecting-IP, everyone else by
+// peer address. Without this every tunnel visitor shares the
+// connector's loopback bucket and one player rate-limits all.
+func (s *runtimeState) clientRateKey(req *requestHead) string {
+	if s.tunnelOrigin(req) {
+		if v := strings.TrimSpace(req.headers["cf-connecting-ip"]); v != "" &&
+			net.ParseIP(v) != nil {
+			return v
+		}
+	}
+	return clientKeyAddr(req.remote)
 }
 
 // reachDiag: form codes only, no IPs or hostnames.

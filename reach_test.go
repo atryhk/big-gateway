@@ -223,9 +223,9 @@ func TestReachConsoleIsolation(t *testing.T) {
 	cookie := loginAndChange(t, s, secret)
 	resp := driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
-	wants := []string{"鼠洞", "邻居鼠 100 轮已收官", "末日鼠 107 有效轮已收官（111 台账行，6 缺陷已修复·本地未推）", "复制节点", "保存 / 重启"}
+	wants := []string{"隧道 WS", "复制节点", "保存 / 重启", "控制面板"}
 	if reachDirectCap(s) {
-		wants = append(wants, "大门", "小径")
+		wants = append(wants, "REALITY", "Hysteria2")
 	}
 	for _, banned := range []string{"重新检测", "入口判定", "已证实", "待证实", "哨兵", "DIRECT_MODE", "PANEL_MODE"} {
 		if strings.Contains(resp, banned) {
@@ -242,7 +242,12 @@ func TestReachConsoleIsolation(t *testing.T) {
 			t.Errorf("secret console missing reveal/copy %q", want)
 		}
 	}
-	if strings.Contains(resp, "末日鼠鏖战中") || strings.Contains(resp, "src=\"http") {
+	for _, banned := range []string{"猫鼠", "鼠洞", "邻居鼠", "末日鼠", "藏得住", "冠军活得久", "🐭"} {
+		if strings.Contains(resp, banned) {
+			t.Errorf("secret console still has cat-mouse wording %q", banned)
+		}
+	}
+	if strings.Contains(resp, "src=\"http") {
 		t.Error("stale record or external resource in console")
 	}
 	respAdmin := driftRespond(t, s, "GET", "/admin", "192.0.2.40:1",
@@ -416,11 +421,11 @@ func TestReachStatusHonest(t *testing.T) {
 	if len(html) > 24*1024 {
 		t.Fatalf("status HTML %d bytes over 24KB", len(html))
 	}
-	if !strings.Contains(html, "HY2 入站未绑定") {
+	if !strings.Contains(html, "HY2 服务未绑定") {
 		t.Fatal("HY2 card does not admit unbound inbound")
 	}
-	if !strings.Contains(s.consoleOutputCard(), "末日鼠 107 有效轮已收官（111 台账行，6 缺陷已修复·本地未推）") {
-		t.Fatal("record corner not at ruled wording")
+	if strings.Contains(s.consoleOutputCard(), "末日鼠") {
+		t.Fatal("record corner wording still in console")
 	}
 	// Connector hard failure is not "starting".
 	t.Setenv("LINK_FAIL", "arch")
@@ -996,7 +1001,7 @@ func TestReachEngineFailedUnpublishes(t *testing.T) {
 	r2.engineBuilt, r2.liveWS = true, true
 	r2.mu.Unlock()
 	html = s2.reachStatusHTML(s2.adminSecretPath(), "csrf")
-	if strings.Contains(html, "鼠洞入口") || !strings.Contains(html, "面板入口：直连") {
+	if strings.Contains(html, "隧道入口") || !strings.Contains(html, "面板入口：直连") {
 		t.Fatal("direct panel entrance wording missing")
 	}
 }
@@ -1138,7 +1143,7 @@ func TestReachClaimRetryFreshAndExhausted(t *testing.T) {
 	if f := s2.currentForm(); !f.runTCP {
 		t.Fatalf("exhaustion did not roll desired back to engine form: %+v", f)
 	}
-	if html := s2.reachStatusHTML(s2.adminSecretPath(), "csrf"); !strings.Contains(html, "引擎仍跑旧形态") {
+	if html := s2.reachStatusHTML(s2.adminSecretPath(), "csrf"); !strings.Contains(html, "引擎仍按旧配置运行") {
 		t.Fatal("exhaustion banner not explicit")
 	}
 	s2.mu.Lock()
@@ -1325,5 +1330,69 @@ func TestReachRefreshConcurrentWrites(t *testing.T) {
 	raw, _ := base64.StdEncoding.DecodeString(s.refreshSubscription())
 	if !strings.Contains(string(raw), "vless://") {
 		t.Fatalf("final subscription does not match final form: %q", raw)
+	}
+}
+
+// Node+panel tunnel origin (loopback + CF headers, as cloudflared
+// delivers it) serves the whole public face -- game, assets, APIs,
+// score POST, media, spectate, ordinary /admin -- plus console,
+// subscription and relay /ws. Unknown paths stay closed, and
+// panel-only keeps failing closed on loopback.
+func TestReachNodePanelTunnelCover(t *testing.T) {
+	s := adminTestState(t)
+	s.subPath = "subpath"
+	r := s.reach()
+	r.mu.Lock()
+	r.form = reachForm{role: roleNodePanel, runWS: true, wantConnector: true}
+	r.formInit = true
+	r.mu.Unlock()
+	cf := map[string]string{"cf-ray": "x", "cf-connecting-ip": "198.51.100.9",
+		"x-forwarded-proto": "https", "x-forwarded-host": "node.example.test"}
+	mk := func(method, path string) *requestHead {
+		return &requestHead{method: method, path: path, rawPath: path,
+			remote: "127.0.0.1:1", headers: cf}
+	}
+	for _, path := range []string{"/", "/leaderboard", "/about",
+		"/media", "/media/desk", "/media/stream/abc", "/spectate",
+		"/api/status", "/api/rooms", "/api/leaderboard", "/api/assets",
+		"/api/spectate", "/api/presence", "/assets/arena.css",
+		"/assets/arena.js", "/assets/game.css", "/favicon.ico",
+		"/robots.txt", "/admin", "/admin/login", "/health",
+		"/ws", "/subpath", s.adminSecretPath()} {
+		if !s.tunnelGateAllowed(mk("GET", path)) {
+			t.Errorf("node+panel tunnel denied cover %s", path)
+		}
+	}
+	if !s.tunnelGateAllowed(mk("POST", "/api/score")) {
+		t.Error("node+panel tunnel denied score POST")
+	}
+	for _, path := range []string{"/nope", "/api/nope", "/metrics"} {
+		if s.tunnelGateAllowed(mk("GET", path)) {
+			t.Errorf("node+panel tunnel allowed unknown %s", path)
+		}
+	}
+	// End to end through respond(): the tunnel visitor gets the
+	// game page with Media/Spectate nav, not a 404.
+	resp := driftRespond(t, s, "GET", "/", "127.0.0.1:1", cf, "")
+	if !strings.Contains(resp, "200") ||
+		!strings.Contains(resp, `<a href="/media">Media</a>`) {
+		t.Fatalf("tunnel homepage = %.160q", resp)
+	}
+	for _, path := range []string{"/media", "/spectate", "/api/spectate",
+		"/assets/arena.js", "/api/status"} {
+		resp = driftRespond(t, s, "GET", path, "127.0.0.1:1", cf, "")
+		if !strings.Contains(resp, "200") {
+			t.Errorf("tunnel GET %s = %.80q, want 200", path, resp)
+		}
+	}
+	// Score rate bucket: tunnel visitors split by CF-Connecting-IP.
+	if got := s.clientRateKey(mk("POST", "/api/score")); got != "198.51.100.9" {
+		t.Errorf("clientRateKey tunnel = %q", got)
+	}
+	direct := &requestHead{method: "POST", path: "/api/score",
+		rawPath: "/api/score", remote: "198.51.100.7:1",
+		headers: map[string]string{"cf-connecting-ip": "10.0.0.1"}}
+	if got := s.clientRateKey(direct); got == "10.0.0.1" {
+		t.Error("clientRateKey trusted forged header from direct source")
 	}
 }

@@ -309,7 +309,7 @@ func TestBatch7CapacityStatusReadableAllForms(t *testing.T) {
 				"HTTP/1.1 200 OK"},
 			{"about", parityRequest("GET", "/about", "", ""),
 				"HTTP/1.1 503 Service Unavailable"},
-			{"ws join", parityRequest("GET", "/ws",
+			{"ws join", parityRequest("GET", "/api/presence",
 				"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
 					"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+
 					"Sec-WebSocket-Version: 13\r\n", ""),

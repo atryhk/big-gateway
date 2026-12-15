@@ -25,7 +25,7 @@ func TestBlue7HomepageCoherent(t *testing.T) {
 	body := respBody(home) + arenaJS
 	for _, want := range []string{"Driftline", "Endless arena",
 		`href="/leaderboard"`, `href="/about"`, `href="/api/status"`,
-		"/api/score", "/ws", "<canvas"} {
+		"/api/score", "/api/presence", "<canvas"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("homepage missing %q", want)
 		}

@@ -45,7 +45,7 @@ func reachCardPlan(s *runtimeState) (tcp, udp bool, note string) {
 // empty environment.
 func adminToggleDefaultOn(key string) bool {
 	switch key {
-	case "NOTIFY_ON", "SIM_PLAYERS", "UDP_GAME", "UDP_LAX":
+	case "NOTIFY_ON", "SIM_PLAYERS", "UDP_GAME", "UDP_LAX", "MEDIA_ENABLE":
 		return true
 	case "UDP_BRUTAL":
 		return true // big-mouse code default: Brutal on (core.go)

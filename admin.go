@@ -819,56 +819,56 @@ func adminFields(scope string) []adminField {
 		// game settings only, so probing it reveals a game backend
 		// and nothing about how entries are published.
 		return []adminField{
-			{"TUNNEL_ENABLE", "中继接入", "toggle", nil, "实质：中继隧道开关，开=临时域名中继节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。", false},
-			{"TUNNEL_SECRET", "中继凭据", "secret", nil, "实质：固定隧道令牌（推荐长期用：域名不变、不用每次重导订阅）。三步：①Cloudflare Zero Trust 建 Tunnel 复制 token 填这里；②下面填绑定的固定域名；③保存即自动切换重连。清空并保存回到临时隧道。", false},
-			{"PUBLIC_HOST", "中继固定域名", "text", nil, "实质：固定隧道域名，与上面令牌成对（在 Cloudflare 给隧道绑的那个域名）。填好保存即切换；清空并保存回到临时域名（每次重启会变）。", false},
-			{"NODE_HOST", "手动入口 IP/域名", "text", nil, "实质：直连节点公布的入口地址，手动填写优先于自动探测（出入口 IP 不同时填入口）；留空自动探测。保存即生效。", false},
-			{"NODE_PORT", "手动入口端口", "text", nil, "实质：直连节点公布的入口端口，NAT/面板映射端口与监听端口不同时填写；留空用监听端口。保存即生效。", false},
-			{"NODE_TCP", "直连TCP节点", "select", []string{"auto", "on", "off"}, "实质：REALITY 节点手动开关，auto/on=开（默认全开），off=停用，保存即生效且重启不擅自恢复。", false},
-			{"NODE_UDP", "直连UDP节点", "select", []string{"auto", "on", "off"}, "实质：HY2 节点手动开关，auto/on=开（默认全开），off=停用，保存即生效且重启不擅自恢复。", false},
-			{"NODE_WS", "隧道WS节点", "select", []string{"auto", "on", "off"}, "实质：隧道 WS 节点手动开关，auto=随隧道开关，on=请求起隧道，off=不建不公布（隧道开时面板仍可走隧道）。保存即生效。", false},
-			{"MEDIA_ENABLE", "媒体取回台", "toggle", nil, "实质：站长私人媒体库开关（默认关）；开后 /media 为门面、站长台需入口链接或本控制台会话，播放走签名链接。保存即生效。", false},
-			{"MEDIA_PUBLIC_IMG", "公开贴图代理", "toggle", nil, "实质：公开图片代理开关（默认关）；仅图片、限流、SSRF 防护。保存即生效。", false},
-			{"MEDIA_MAX_STREAMS", "媒体并发路数", "text", nil, "实质：同时播放路数 1-4，默认 2。保存即生效。", false},
-			{"NOTIFY_ON", "值班提醒", "toggle", nil, "实质：启动通知开关，推送订阅地址与节点。", false},
-			{"NOTIFY_TOKEN", "值班提醒令牌", "secret", nil, "实质：通知机器人令牌。", false},
-			{"NOTIFY_CHAT", "值班提醒频道", "text", nil, "实质：通知接收频道/会话编号。", false},
-			{"NOTIFY_NAME", "实例标识名", "text", nil, "实质：通知与蜜罐告警里标注是哪一只（多台部署时区分）；留空依次用节点前缀/主机名。保存即生效。", false},
-			{"LOW_MEM", "小规格模式", "select", []string{"", "1", "0"}, "实质：低内存档（连接数/堆/并发）；自动/开/关，重启后生效。", true},
-			{"NODE_PREFIX", "节点名称前缀", "text", nil, "实质：订阅里各节点显示名前缀，重启后生效。", true},
-			{"TLS_SNI", "直连入口名称", "text", nil, "实质：直连 TCP 节点借用的握手域名，重启后生效。", true},
-			{"UDP_SNI", "UDP 入口名称", "text", nil, "实质：UDP 节点证书/握手域名，重启后生效。", true},
-			{"CDN_PROTOCOL", "中继传输方式", "select", []string{"http2", "quic"}, "实质：隧道传输协议 http2/quic，重启后生效。", true},
-			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "实质：订阅路径访问令牌，设置后订阅地址需带令牌。", false},
-			{"ACCESS_TOKEN_PREV", "订阅令牌轮换宽限（旧令牌）", "secret", nil, "实质：轮换订阅令牌时填旧令牌，宽限期内旧订阅仍可拉取；留空不启用。", false},
-			{"ACCESS_TOKEN_PREV_UNTIL", "旧令牌宽限截止（Unix 秒）", "text", nil, "实质：旧订阅令牌失效时刻（Unix 秒）；过期后仅新令牌有效。", false},
-			{"HONEYPOT_TOKEN", "蜜罐凭据（可选）", "secret", nil, "实质：业务永不使用的诱饵令牌，有人用它拉订阅即判定未授权读取，自动轮换订阅令牌（旧令牌宽限24小时，节点与隧道不动）并告警；留空关闭。", false},
-			{"API_PATH", "订阅路径", "text", nil, "实质：自定义订阅路径（不带斜杠）；留空用默认固定路径。重启后生效，旧订阅地址随之失效。", true},
-			{"API_PATH_SEED", "订阅路径模式", "select", []string{"", "0", "1"}, "实质：空/0=默认固定路径，1=每部署派生不可猜路径（API_PATH 填写时优先）。重启后生效。", true},
-			{"EDGE_HOST", "中继优选入口", "text", nil, "实质：中继节点公布的优选入口地址（IP/域名）；留空用内置默认。重启后生效。", true},
-			{"EDGE_PORT", "中继优选端口", "text", nil, "实质：中继节点公布的优选入口端口；留空 443。重启后生效。", true},
-			{"TLS_PORT", "直连独立端口", "text", nil, "实质：直连 TCP 节点独立监听端口（面板多端口映射时用）；留空与主端口相同。重启后生效。", true},
-			{"UDP_PORT", "UDP 独立端口", "text", nil, "实质：UDP 节点独立监听端口；留空与主端口相同。重启后生效。", true},
-			{"UDP_BRUTAL", "UDP Brutal 拥塞", "toggle", nil, "实质：开=信任客户端声明带宽强发（大规格默认开、小规格默认关）；重启后生效，客户端需重新导入订阅。", true},
-			{"UDP_UP_MBPS", "Brutal 上传上限 Mbps", "text", nil, "实质：客户端下载方向上限；留空默认 100。重启后生效。", true},
-			{"UDP_DOWN_MBPS", "Brutal 下载上限 Mbps", "text", nil, "实质：客户端上传方向上限；留空默认 50。重启后生效。", true},
-			{"UDP_LAX", "UDP 不安全连接", "toggle", nil, "实质：订阅 UDP 节点带 insecure=1（默认开）；关=仅证书指纹。保存即刷新订阅。", false},
-			{"UDP_MASK", "UDP 混淆", "toggle", nil, "实质：UDP 流量混淆；开启后 UDP 游戏回包自动停用。重启后生效，客户端需重新导入订阅。", true},
-			{"UDP_MASK_KEY", "UDP 混淆口令", "secret", nil, "实质：混淆口令，未设置时自动派生，留空不改。重启后生效。", true},
-			{"CONN_LIMIT", "连接数上限", "text", nil, "实质：全局并发连接上限；留空按规格档位。重启后生效。", true},
-			{"DNS_FINAL", "出口 DNS", "text", nil, "实质：节点出口解析用的 DNS（如 1.1.1.1 或 https://…/dns-query）；留空自动。重启后生效。", true},
-			{"AS_TAG", "节点地区标签", "text", nil, "实质：订阅节点名地区标签，填 0 关闭自动探测；留空自动。保存即刷新订阅。", false},
-			{"NOTIFY_API", "值班提醒接口", "text", nil, "实质：通知接口基地址（自建反代时填）；留空官方。保存即生效。", false},
-			{"UUID", "节点身份 UUID", "secret", nil, "实质：全部节点共用身份（v4 UUID）；改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
-			{"DEBUG_LOG", "调试日志", "select", []string{"", "1", "0"}, "实质：详细诊断日志开关；排查问题时开。重启后生效。", true},
+			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=临时域名隧道节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。", false},
+			{"TUNNEL_SECRET", "隧道令牌", "secret", nil, "固定隧道令牌（推荐长期用：域名不变、不用每次重导订阅）。三步：①Cloudflare Zero Trust 建 Tunnel 复制 token 填这里；②下面填绑定的固定域名；③保存即自动切换重连。清空并保存回到临时隧道。", false},
+			{"PUBLIC_HOST", "隧道固定域名", "text", nil, "固定隧道域名，与上面令牌成对（在 Cloudflare 给隧道绑的那个域名）。填好保存即切换；清空并保存回到临时域名（每次重启会变）。", false},
+			{"NODE_HOST", "手动入口 IP/域名", "text", nil, "直连节点公布的入口地址，手动填写优先于自动探测（出入口 IP 不同时填入口）；留空自动探测。保存即生效。", false},
+			{"NODE_PORT", "手动入口端口", "text", nil, "直连节点公布的入口端口，NAT/面板映射端口与监听端口不同时填写；留空用监听端口。保存即生效。", false},
+			{"NODE_TCP", "直连TCP节点", "select", []string{"auto", "on", "off"}, "REALITY 节点手动开关，auto/on=开（默认全开），off=停用，保存即生效且重启不擅自恢复。", false},
+			{"NODE_UDP", "直连UDP节点", "select", []string{"auto", "on", "off"}, "HY2 节点手动开关，auto/on=开（默认全开），off=停用，保存即生效且重启不擅自恢复。", false},
+			{"NODE_WS", "隧道WS节点", "select", []string{"auto", "on", "off"}, "隧道 WS 节点手动开关，auto=随隧道开关，on=请求起隧道，off=不建不公布（隧道开时面板仍可走隧道）。保存即生效。", false},
+			{"MEDIA_ENABLE", "媒体库", "toggle", nil, "私人媒体库开关（默认开，首页导航可见）；/media 页面公开，管理页需入口链接或本控制台会话，播放走签名链接；显式关才下线。保存即生效。", false},
+			{"MEDIA_PUBLIC_IMG", "公开贴图代理", "toggle", nil, "公开图片代理开关（默认关）；仅图片、限流、SSRF 防护。保存即生效。", false},
+			{"MEDIA_MAX_STREAMS", "媒体并发路数", "text", nil, "同时播放路数 1-4，默认 2。保存即生效。", false},
+			{"NOTIFY_ON", "启动通知", "toggle", nil, "启动通知开关，推送订阅地址与节点。", false},
+			{"NOTIFY_TOKEN", "通知令牌", "secret", nil, "通知机器人令牌。", false},
+			{"NOTIFY_CHAT", "通知频道", "text", nil, "通知接收频道/会话编号。", false},
+			{"NOTIFY_NAME", "实例标识名", "text", nil, "通知与安全告警里标注是哪一台（多台部署时区分）；留空依次用节点前缀/主机名。保存即生效。", false},
+			{"LOW_MEM", "小规格模式", "select", []string{"", "1", "0"}, "低内存档（连接数/堆/并发）；自动/开/关，重启后生效。", true},
+			{"NODE_PREFIX", "节点名称前缀", "text", nil, "订阅里各节点显示名前缀，重启后生效。", true},
+			{"TLS_SNI", "直连入口名称", "text", nil, "直连 TCP 节点借用的握手域名，重启后生效。", true},
+			{"UDP_SNI", "UDP 入口名称", "text", nil, "UDP 节点证书/握手域名，重启后生效。", true},
+			{"CDN_PROTOCOL", "隧道传输方式", "select", []string{"http2", "quic"}, "隧道传输协议 http2/quic，重启后生效。", true},
+			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "订阅路径访问令牌，设置后订阅地址需带令牌。", false},
+			{"ACCESS_TOKEN_PREV", "订阅令牌轮换宽限（旧令牌）", "secret", nil, "轮换订阅令牌时填旧令牌，宽限期内旧订阅仍可拉取；留空不启用。", false},
+			{"ACCESS_TOKEN_PREV_UNTIL", "旧令牌宽限截止（Unix 秒）", "text", nil, "旧订阅令牌失效时刻（Unix 秒）；过期后仅新令牌有效。", false},
+			{"HONEYPOT_TOKEN", "诱饵凭据（可选）", "secret", nil, "业务永不使用的诱饵令牌，有人用它拉订阅即判定未授权读取，自动轮换订阅令牌（旧令牌宽限24小时，节点与隧道不动）并告警；留空关闭。", false},
+			{"API_PATH", "订阅路径", "text", nil, "自定义订阅路径（不带斜杠）；留空用默认固定路径。重启后生效，旧订阅地址随之失效。", true},
+			{"API_PATH_SEED", "订阅路径模式", "select", []string{"", "0", "1"}, "空/0=默认固定路径，1=每部署派生不可猜路径（API_PATH 填写时优先）。重启后生效。", true},
+			{"EDGE_HOST", "隧道入口地址", "text", nil, "隧道节点公布的入口地址（IP/域名）；留空用内置默认。重启后生效。", true},
+			{"EDGE_PORT", "隧道入口端口", "text", nil, "隧道节点公布的入口端口；留空 443。重启后生效。", true},
+			{"TLS_PORT", "直连独立端口", "text", nil, "直连 TCP 节点独立监听端口（面板多端口映射时用）；留空与主端口相同。重启后生效。", true},
+			{"UDP_PORT", "UDP 独立端口", "text", nil, "UDP 节点独立监听端口；留空与主端口相同。重启后生效。", true},
+			{"UDP_BRUTAL", "UDP Brutal 拥塞", "toggle", nil, "开=信任客户端声明带宽强发（大规格默认开、小规格默认关）；重启后生效，客户端需重新导入订阅。", true},
+			{"UDP_UP_MBPS", "Brutal 上传上限 Mbps", "text", nil, "客户端下载方向上限；留空默认 100。重启后生效。", true},
+			{"UDP_DOWN_MBPS", "Brutal 下载上限 Mbps", "text", nil, "客户端上传方向上限；留空默认 50。重启后生效。", true},
+			{"UDP_LAX", "UDP 不安全连接", "toggle", nil, "订阅 UDP 节点带 insecure=1（默认开）；关=只校验证书。保存即刷新订阅。", false},
+			{"UDP_MASK", "UDP 报文处理", "toggle", nil, "UDP 报文变换处理；开启后 UDP 游戏回包自动停用。重启后生效，客户端需重新导入订阅。", true},
+			{"UDP_MASK_KEY", "UDP 报文处理口令", "secret", nil, "处理口令，未设置时自动派生，留空不改。重启后生效。", true},
+			{"CONN_LIMIT", "连接数上限", "text", nil, "全局并发连接上限；留空按规格档位。重启后生效。", true},
+			{"DNS_FINAL", "出口 DNS", "text", nil, "节点出口解析用的 DNS（如 1.1.1.1 或 https://…/dns-query）；留空自动。重启后生效。", true},
+			{"AS_TAG", "节点地区标签", "text", nil, "订阅节点名地区标签，填 0 关闭自动探测；留空自动。保存即刷新订阅。", false},
+			{"NOTIFY_API", "通知接口", "text", nil, "通知接口基地址（自建反代时填）；留空官方。保存即生效。", false},
+			{"UUID", "节点身份 UUID", "secret", nil, "全部节点共用身份（v4 UUID）；改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
+			{"DEBUG_LOG", "调试日志", "select", []string{"", "1", "0"}, "详细诊断日志开关；排查问题时开。重启后生效。", true},
 		}
 	}
 	return []adminField{
-		{"SIM_PLAYERS", "bot 暖场", "toggle", nil, "暖场 bot 填充房间，声明身份。", false},
-		{"SIM_LEVEL", "暖场强度", "select", []string{"quiet", "normal", "lively"}, "", false},
+		{"SIM_PLAYERS", "机器人陪练", "toggle", nil, "陪练机器人 填充房间，声明身份。", false},
+		{"SIM_LEVEL", "陪练强度", "select", []string{"quiet", "normal", "lively"}, "", false},
 		{"UDP_GAME", "UDP 游戏回包", "toggle", nil, "关闭时 UDP 只走数据面。", false},
-		{"SIM_MAX", "暖场人数上限", "text", nil, "bot 暖场最多人数；留空按强度档位。保存即生效。", false},
-		{"SIM_TZ", "暖场时区", "text", nil, "昼夜曲线时区（如 Asia/Shanghai）；留空跟随服务器。保存即生效。", false},
+		{"SIM_MAX", "陪练人数上限", "text", nil, "机器人陪练最多人数；留空按强度档位。保存即生效。", false},
+		{"SIM_TZ", "陪练时区", "text", nil, "昼夜曲线时区（如 Asia/Shanghai）；留空跟随服务器。保存即生效。", false},
 	}
 }
 
@@ -1008,7 +1008,7 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 		fields = consoleOrderedFields(fields)
 		badges, nodes, status := s.reachConsoleParts(base, csrf)
 		b.WriteString("<h1>" + html.EscapeString(consoleTitle) +
-			` <span class="badge">` + html.EscapeString(teamBadge) + `</span> ` + badges + "</h1>")
+			" " + badges + "</h1>")
 		b.WriteString(s.consoleCopyRow())
 		b.WriteString(nodes)
 		b.WriteString(status)
@@ -1142,11 +1142,11 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 				b.WriteString("<p class=\"note\">由面板环境变量接管，如需修改请改面板变量后重启。</p>")
 			}
 		} else if secret && (f.key == "NODE_TCP" || f.key == "NODE_UDP") && !reachDirectCap(s) {
-			b.WriteString("<p class=\"note\">直连未启用（策略关闭/本形态不含），此开关暂不生效；先在设置里开启直连再调它。</p>")
+			b.WriteString("<p class=\"note\">直连未启用（策略关闭/当前配置不含），此开关暂不生效；先在设置里开启直连再调它。</p>")
 		} else if secret && f.key == "NODE_UDP" && !reachHy2Cap(s) {
-			b.WriteString("<p class=\"note\">本形态未包含 UDP 直连，此开关不生效。</p>")
+			b.WriteString("<p class=\"note\">当前配置未包含 UDP 直连，此开关不生效。</p>")
 		} else if secret && f.key == "NODE_WS" && s.tunnelIntent().explicitOff {
-			b.WriteString("<p class=\"note\">隧道已显式关闭，此开关压不过它；先开中继接入（或改隧道模式）再调它。</p>")
+			b.WriteString("<p class=\"note\">隧道已显式关闭，此开关压不过它；先开隧道接入（或改隧道模式）再调它。</p>")
 		} else if secret && f.key == "TUNNEL_ENABLE" && s.tunnelIntent().offline {
 			b.WriteString("<p class=\"note\">隧道被 OFFLINE/DISABLE_ARGO 硬关闭，此开关压不过它；改面板变量并重启后才恢复。</p>")
 		} else if secret && s.envSourceLayer(f.key) == "default" && val != "" {
@@ -1261,7 +1261,7 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			return restart, fmt.Errorf("%s 过长或含非法字符，未保存", f.label)
 		}
 		if f.key == "PUBLIC_HOST" && v != "" && normalizeRelayHost(v) == "" {
-			return restart, fmt.Errorf("中继固定域名格式不正确（只填域名，不要带 https:// 或路径）")
+			return restart, fmt.Errorf("隧道固定域名格式不正确（只填域名，不要带 https:// 或路径）")
 		}
 		if f.key == "NODE_PORT" && v != "" {
 			if p, err := strconv.Atoi(v); err != nil || p < 1 || p > 65535 {

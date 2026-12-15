@@ -177,7 +177,7 @@ func TestAuditLegacyKeysMigrated(t *testing.T) {
 	s := reachTestState(t)
 	s.envOverrides["DIRECT_MODE"] = "relay"
 	_, _, status := s.reachConsoleParts("/x", "csrf")
-	if !strings.Contains(status, "旧档位") || !strings.Contains(status, "已废弃") {
+	if !strings.Contains(status, "旧设置") || !strings.Contains(status, "已废弃") {
 		t.Fatalf("legacy notice missing: %s", status)
 	}
 	if err := s.persistAdminSettings(map[string]string{"NOTIFY_NAME": "x"}); err != nil {

@@ -48,10 +48,13 @@ const (
 // the game itself claims. Any other path is never logged.
 var driftlineKnownPaths = map[string]bool{
 	"/": true, "/leaderboard": true, "/about": true,
+	"/media": true, "/spectate": true, "/api/spectate": true,
+	"/gallery": true,
 	"/api/status": true, "/api/rooms": true, "/api/leaderboard": true,
 	"/api/assets": true,
 	"/api/score":  true, "/health": true, "/healthz": true, "/ping": true,
 	"/favicon.ico": true, "/robots.txt": true, "/ws": true,
+	"/api/presence": true,
 }
 
 // driftlineKnownMethods is the access-log method allowlist.

@@ -15,7 +15,7 @@ import (
 )
 
 // --- 最近日志环形缓冲 -------------------------------------------------
-// 只收已脱敏的行：logf 的 redact 结果、operatorWarnf、蜜罐事件与
+// 只收已脱敏的行：logf 的 redact 结果、operatorWarnf、安全告警事件与
 // 控制台动作。入环前再强制 scrub 一遍秘密值（TUNNEL_DEBUG 打开时
 // redact 会放行原文，环里绝不许躺秘密）。上限 50 行，内存可忽略。
 
@@ -240,9 +240,9 @@ func consoleOptionLabel(key, opt string) string {
 		"CHANNEL_PROTOCOL": {"auto": "自动（种子选一）", "vless": "VLESS", "vmess": "VMess", "trojan": "Trojan"},
 		"SUB_MODE":         {"account": "无订阅端点（默认）", "mixed": "恢复订阅端点"},
 		"DISGUISE":         {"game": "游戏站", "webhook": "游戏站 + webhook 接收"},
-		"TUNNEL_MODE":      {"": "跟随中继开关", "quick": "临时域名（开发/兜底）", "fixed": "固定域名（推荐）", "off": "关隧道"},
+		"TUNNEL_MODE":      {"": "跟随隧道开关", "quick": "临时域名（开发/兜底）", "fixed": "固定域名（推荐）", "off": "关隧道"},
 		"RESOURCE_TIER":    {"auto": "自动（按 cgroup）", "strict": "128MB 档", "roomy": "关低内存档"},
-		"SEED_MODE":        {"1": "种子化（默认）", "0": "固定形态"},
+		"SEED_MODE":        {"1": "种子化（默认）", "0": "固定配置"},
 	}
 	if m, ok := labels[key]; ok {
 		if v, ok := m[opt]; ok {
@@ -319,7 +319,7 @@ func (s *runtimeState) consoleOutputCard() string {
 		b.WriteString(html.EscapeString(strings.Join(lines, "\n")))
 	}
 	b.WriteString(`</pre><p class="note">` + html.EscapeString(consoleNote) + `</p>`)
-	b.WriteString(`<p class="note">` + recordLine + `</p></div>`)
+	b.WriteString(`</div>`)
 	return b.String()
 }
 

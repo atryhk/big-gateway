@@ -192,6 +192,6 @@ func (s *runtimeState) udpHeartbeatStatus() string {
 	case !s.udpGameStandaloneEnabled():
 		return "UDP 游戏心跳已关（UDP_GAME=0）"
 	default:
-		return "UDP 游戏心跳由 HY2 端口分流应答"
+		return "UDP 游戏心跳由 HY2 端口应答"
 	}
 }

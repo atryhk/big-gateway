@@ -3660,7 +3660,7 @@ func rt0(profile *C.char) *C.char {
 		// One port, one listener: the multiplexer serves both protocols and
 		// hands plain HTTP to the frontend in place.
 		materializeArenaAssets(app.baseDir)
-	if err := app.listenMultiplexer(); err != nil {
+		if err := app.listenMultiplexer(); err != nil {
 			app.abortStart()
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
 		}
@@ -5494,10 +5494,37 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		return keep
 	}
 
-	// Media desk (default off): while disabled /media falls
-	// through to the ordinary game 404, indistinguishable.
+	// Media desk (default on, homepage-linked): while explicitly
+	// disabled /media falls through to the ordinary game 404.
 	if s.mediaEnabled() && (path == "/media" || strings.HasPrefix(path, "/media/")) {
 		return s.respondMedia(bw, req, body, keep)
+	}
+	if (req.method == "GET" || req.method == "HEAD") &&
+		(strings.HasPrefix(path, "/gallery/img/") ||
+			strings.HasPrefix(path, "/gallery/download/")) {
+		download := strings.HasPrefix(path, "/gallery/download/")
+		slug := strings.TrimSuffix(path[strings.LastIndex(path, "/")+1:], ".png")
+		data, item := galleryPNG(slug)
+		if data == nil || req.exactPath() != path {
+			s.writeError(bw, req, 404, keep)
+			return keep
+		}
+		var extras []headerPair
+		if download {
+			extras = []headerPair{{"Content-Disposition",
+				"attachment; filename=\"" + item.Slug + ".png\""}}
+		}
+		_ = writeResponse(bw, req, 200, "image/png", data, extras, keep)
+		return keep
+	}
+	if (req.method == "GET" || req.method == "HEAD") &&
+		strings.HasPrefix(path, "/gallery/") {
+		if n, err := strconv.Atoi(path[len("/gallery/"):]); err == nil &&
+			req.exactPath() == path {
+			_ = writeResponse(bw, req, 200, htmlContent,
+				[]byte(galleryPage(n)), nil, keep)
+			return keep
+		}
 	}
 
 	// Method gate: POST is only for the score route, and every other
@@ -5555,6 +5582,9 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 	case "/api/spectate":
 		_ = writeResponse(bw, req, 200, jsonContent,
 			s.spectateJSON(), nil, keep)
+	case "/gallery":
+		_ = writeResponse(bw, req, 200, htmlContent,
+			[]byte(galleryPage(1)), nil, keep)
 	case "/leaderboard":
 		bp, b := jsonBuf()
 		b = s.driftState().appendLeaderboardHTML(b, 20)
@@ -5684,7 +5714,7 @@ func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body cov
 	if payload.Score != nil {
 		score = clampScoreNumber(*payload.Score)
 	}
-	key := clientKeyAddr(req.remote)
+	key := s.clientRateKey(req)
 	st := s.driftState()
 	if !st.allowScore(key) {
 		writeJSONError(bw, req, 429, "too many requests", scoreRetryExtras, keep)
@@ -5923,7 +5953,7 @@ func (s *runtimeState) isRelayUpgrade(req *requestHead) bool {
 		return false
 	}
 	// Exact spelling only, no trailing-slash tolerance: "/ws" is the
-	// one presence-socket route the site claims, so "/ws/" and every
+	// relay route (presence lives at /api/presence), so "/ws/" and every
 	// other variant are ordinary unknown cover routes and get the
 	// app-shaped 404 (Server/Date included), never the bare stack
 	// answer the loopback inbound gives a path it does not serve.

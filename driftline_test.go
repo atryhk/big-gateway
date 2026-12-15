@@ -155,7 +155,7 @@ func TestDriftlineLiveRoutesAndHeaders(t *testing.T) {
 	}
 	// The game page claims the arena shooter and links the board.
 	home := respBody(driftRespond(t, s, "GET", "/", "192.0.2.10:1234", nil, "")) + arenaJS
-	for _, want := range []string{"Endless arena", `href="/leaderboard"`, `href="/about"`, "/ws", "/api/score", "/api/status"} {
+	for _, want := range []string{"Endless arena", `href="/leaderboard"`, `href="/about"`, "/api/presence", "/api/score", "/api/status"} {
 		if !strings.Contains(home, want) {
 			t.Errorf("game page missing %q", want)
 		}
@@ -399,7 +399,7 @@ func TestDriftlineRetiredTemplatesClean(t *testing.T) {
 		}
 		for _, route := range []string{"/leaderboard", "/about", "/api/status",
 			"/api/rooms", "/api/leaderboard", "/api/assets", "/api/score", "/health",
-			"/healthz", "/ping", "/favicon.ico", "/robots.txt", "/ws",
+			"/healthz", "/ping", "/favicon.ico", "/robots.txt", "/api/presence",
 			"driftline.json"} {
 			if !strings.Contains(rendered, route) {
 				t.Errorf("%s: template missing %q", tc.target, route)

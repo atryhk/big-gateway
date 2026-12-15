@@ -33,7 +33,7 @@ func TestConsoleReskinCoverage(t *testing.T) {
 			t.Errorf("ordinary door leaks secret-style label %s", f.key)
 		}
 	}
-	for _, banned := range []string{"TUNNEL_ENABLE", "复制节点", "大门", "鼠洞", teamBadge} {
+	for _, banned := range []string{"TUNNEL_ENABLE", "复制节点", "大门", "鼠洞", "猫鼠队"} {
 		if strings.Contains(ordinary, banned) {
 			t.Errorf("ordinary door leaks %q", banned)
 		}

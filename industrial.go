@@ -66,7 +66,7 @@ func (s *runtimeState) checkHoneypot(tok string) {
 		return
 	}
 	if s.tokenOK(tok, hp) {
-		consoleLogPush("[warn] 蜜罐凭据被使用，疑似未授权读取，已自动轮换")
+		consoleLogPush("[warn] 安全告警：诱饵凭据被使用，疑似未授权读取，已自动轮换")
 		rotated := s.rotateOnHoneypot(time.Now())
 		if s.tgNotifyEnabled() {
 			go s.notifyHoneypot(rotated)
@@ -124,7 +124,7 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	}
 	newHP, err := mintToken()
 	if err != nil {
-		consoleLogPush("[warn] 蜜罐轮换生成失败")
+		consoleLogPush("[warn] 安全告警：令牌轮换生成失败")
 		return false
 	}
 	updates := map[string]string{
@@ -135,7 +135,7 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	if cur := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")); cur != "" {
 		newTok, err := mintToken()
 		if err != nil {
-			consoleLogPush("[warn] 蜜罐轮换生成失败")
+			consoleLogPush("[warn] 安全告警：令牌轮换生成失败")
 			return false
 		}
 		updates["ACCESS_TOKEN"] = newTok
@@ -147,10 +147,10 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 	// this process is protected either way; the failure is logged.
 	// (Ordinary saves commit memory only after a successful write.)
 	if err := s.persistAdminSettingsMode(updates, true); err != nil {
-		consoleLogPush("[warn] 蜜罐轮换保存失败（内存中已生效）")
+		consoleLogPush("[warn] 安全告警：令牌轮换保存失败（内存中已生效）")
 	}
 	s.lastHoneypotRotate = now
-	consoleLogPush("[warn] 蜜罐触发：凭据已自动轮换，旧令牌宽限 24 小时")
+	consoleLogPush("[warn] 安全告警：凭据已自动轮换，旧令牌宽限 24 小时")
 	return rotated
 }
 
@@ -276,7 +276,7 @@ func (s *runtimeState) honeypotCardAt(now time.Time, rotated bool) string {
 	name, form, host := s.notifyParts()
 	lock := alertLockLine
 	if !rotated {
-		lock = "🔐 蜜罐已换新，节点隧道照常（未设订阅令牌，未自动轮换）"
+		lock = "订阅令牌已换新，节点与隧道照常（未设订阅令牌，未自动轮换）"
 	}
 	return alertHeadLine +
 		"📍 " + html.EscapeString(name) + " · " + html.EscapeString(form) + "\n" +

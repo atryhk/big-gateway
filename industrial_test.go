@@ -112,14 +112,14 @@ func TestHoneypotAutoRotate(t *testing.T) {
 	}
 }
 
-func TestHoneypotCardCuteUTC8(t *testing.T) {
+func TestHoneypotCardPlainUTC8(t *testing.T) {
 	s := &runtimeState{port: 443, serverIP: "203.0.113.7"}
 	t.Setenv("NOTIFY_NAME", "服务器A")
 	t.Setenv("DRIFTLINE_ENGINE_MODE", "plugin")
 	// 15:46 UTC == 23:46 UTC+8.
 	now := time.Date(2026, 12, 13, 15, 46, 0, 0, time.UTC)
 	card := s.honeypotCardAt(now, true)
-	for _, want := range []string{"🐭💨 猫翻内存，鼠跑啦！", "📍 服务器A · thin", "🌐 203.0.113.7:443 · 2026-12-13 23:46:00 +08:00", "🔐 已换锁"} {
+	for _, want := range []string{"安全告警：诱饵凭据被使用", "📍 服务器A · thin", "🌐 203.0.113.7:443 · 2026-12-13 23:46:00 +08:00", "已换新令牌"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("card %q missing %q", card, want)
 		}

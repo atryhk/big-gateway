@@ -132,9 +132,8 @@ def main():
     lib.rt1.restype = ctypes.c_int
 
     os.environ["SERVER_PORT"] = str(PORT)
-    # The presence socket is relayed only when the tunnel is
-    # requested; without it /ws is an unknown route and the
-    # handshake checks below would audit the wrong answer.
+    # Presence lives at /api/presence (the relay owns /ws);
+    # the handshake checks below audit its app-shaped errors.
     os.environ["TUNNEL_ENABLE"] = "1"
     os.environ["LINK_MODE"] = "off"
     os.environ["NOTIFY_ON"] = "0"
@@ -168,7 +167,7 @@ def main():
     check("GET / has no validator/range headers", not forbidden,
           ", ".join(forbidden) or "none")
     check("GET / is the shooter",
-          b"Driftline" in body and b"<canvas" in body and b"/ws" in body
+          b"Driftline" in body and b"<canvas" in body and b"/api/presence" in body
           and b"vertical shooter" in body and b"pimenta" in body
           and b"innerHTML" not in body and b"http://" not in body
           and b"https://" not in body,
@@ -206,7 +205,7 @@ def main():
         # Raw, not http(): that helper adds its own Connection: close,
         # and a duplicated Connection header is itself a handshake
         # error, which would mask the one under test.
-        req = ("GET /ws HTTP/1.1\r\nHost: example.com\r\n"
+        req = ("GET /api/presence HTTP/1.1\r\nHost: example.com\r\n"
                + "\r\n".join(extra) + "\r\n\r\n").encode()
         sock = socket.create_connection(("127.0.0.1", PORT), timeout=5)
         try:
