@@ -641,14 +641,9 @@ def _try_engine(srv):
         raise RuntimeError("resource update disabled by operator")
     else:
         path = update_engine()
-    srv.shutdown(); srv._drift_serving = False
-    srv.socket.set_inheritable(True)
-    os.environ["DRIFTLINE_LISTEN_FD"] = str(srv.socket.fileno())
-    try:
-        return load_engine(path)
-    except Exception:
-        os.environ.pop("DRIFTLINE_LISTEN_FD", None)
-        raise
+    # 关监听后引擎自绑：占着端口会让引擎 bind 撞车。
+    srv.shutdown(); srv.server_close(); srv._drift_serving = False
+    return load_engine(path)
 def main():
     _ensure_assets()
     try: os.unlink(ENGINE + ".part")
@@ -681,11 +676,16 @@ def main():
                                    "bad_package") else 900
             wait = min(delay, cap) * (0.75 + random.random() * 0.5)
             print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
-                  % (kind.replace("_", " "), fails, wait), flush=True)
-            # 只有已 shutdown 才重启 accept, 防僵尸线程抢连接。
+                  % (exc, fails, wait), flush=True)
             if not srv._drift_serving:
-                srv._drift_serving = True
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+                    srv.daemon_threads = True
+                    srv.request_queue_size, srv._drift_serving = 128, True
+                    threading.Thread(target=srv.serve_forever,
+                                     daemon=True).start()
+                except OSError:
+                    pass
             delay = min(delay * 2, cap)
             time.sleep(wait)
 
