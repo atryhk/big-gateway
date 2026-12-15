@@ -25,6 +25,7 @@ func bootSettingsFixture(t *testing.T, body string) string {
 		"LOW_MEM", "RESOURCE_TIER", "TUNNEL_MODE", "TUNNEL_ENABLE",
 		"TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN",
 		"PUBLIC_HOST", "ARGO_DOMAIN", "APP_BASE_DIR",
+		"OFFLINE_MODE", "DISABLE_ARGO",
 	} {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)
@@ -165,22 +166,58 @@ func TestBugfixDRelayReplayClearsAliases(t *testing.T) {
 	}
 }
 
-// 令牌/域名成对拒绝（environ 侧）：恰有一边时落单值被清，
-// 隧道模块不会拿半套凭据起固定隧道；成对时原样保留；
-// TUNNEL_MODE=off 时落单值惰性不清。
+// 令牌/域名不成对（environ 侧）与隧道模块同口径：固定域名
+// 落单降级临时隧道（清域名、保留请求），临时域名落单是
+// quick 已上线形态原样保留，令牌落单不清（连接器拒绝、
+// 核心报 nodomain）；成对原样保留；显式关时落单值惰性不清。
 func TestBugfixDUnpairedTunnelValueRejected(t *testing.T) {
+	// Lone token: kept, so the connector refusal / nodomain
+	// diagnosis stays honest instead of silently going quick.
 	bootSettingsFixture(t, "")
 	t.Setenv("TUNNEL_SECRET", "lone-token")
 	_ = lowMemWanted(512 << 20)
-	if os.Getenv("TUNNEL_SECRET") != "" {
-		t.Fatal("lone tunnel token not rejected from environ")
+	if os.Getenv("TUNNEL_SECRET") == "" {
+		t.Fatal("lone tunnel token must be kept for nodomain refusal")
 	}
 
+	// Lone fixed hostname: cleared so it is never published as
+	// live, but the tunnel request it carried survives as an
+	// explicit enable, or the quick fallback never starts.
 	bootSettingsFixture(t, "")
 	t.Setenv("PUBLIC_HOST", "lone.example.test")
 	_ = lowMemWanted(512 << 20)
 	if os.Getenv("PUBLIC_HOST") != "" {
 		t.Fatal("lone fixed hostname not rejected from environ")
+	}
+	if os.Getenv("TUNNEL_ENABLE") != "1" {
+		t.Fatalf("quick fallback request lost: TUNNEL_ENABLE=%q",
+			os.Getenv("TUNNEL_ENABLE"))
+	}
+
+	// Lone temporary hostname (the selftest injection shape):
+	// a registered quick tunnel's published name, kept verbatim
+	// and no enable synthesised on top of it.
+	bootSettingsFixture(t, "")
+	t.Setenv("ARGO_DOMAIN", "selftest-quick.trycloudflare.com")
+	_ = lowMemWanted(512 << 20)
+	if os.Getenv("ARGO_DOMAIN") != "selftest-quick.trycloudflare.com" {
+		t.Fatal("lone temporary hostname must be kept (quick is up)")
+	}
+	if os.Getenv("TUNNEL_ENABLE") != "" {
+		t.Fatalf("temporary hostname must not synthesise TUNNEL_ENABLE=%q",
+			os.Getenv("TUNNEL_ENABLE"))
+	}
+
+	// Fixed + temporary, no token: only the fixed half is
+	// dropped; the live temporary name stays publishable.
+	bootSettingsFixture(t, "")
+	t.Setenv("PUBLIC_HOST", "lone.example.test")
+	t.Setenv("ARGO_DOMAIN", "selftest-quick.trycloudflare.com")
+	_ = lowMemWanted(512 << 20)
+	if os.Getenv("PUBLIC_HOST") != "" ||
+		os.Getenv("ARGO_DOMAIN") != "selftest-quick.trycloudflare.com" {
+		t.Fatalf("fixed+temporary mishandled: PUBLIC_HOST=%q ARGO_DOMAIN=%q",
+			os.Getenv("PUBLIC_HOST"), os.Getenv("ARGO_DOMAIN"))
 	}
 
 	bootSettingsFixture(t, "")
@@ -198,6 +235,19 @@ func TestBugfixDUnpairedTunnelValueRejected(t *testing.T) {
 	_ = lowMemWanted(512 << 20)
 	if os.Getenv("TUNNEL_SECRET") == "" {
 		t.Fatal("parked token under TUNNEL_MODE=off must not be cleared")
+	}
+
+	// Explicit off parks a lone fixed hostname too: not cleared,
+	// and the fallback must not resurrect the tunnel.
+	bootSettingsFixture(t, "")
+	t.Setenv("TUNNEL_ENABLE", "0")
+	t.Setenv("PUBLIC_HOST", "parked.example.test")
+	_ = lowMemWanted(512 << 20)
+	if os.Getenv("PUBLIC_HOST") != "parked.example.test" ||
+		os.Getenv("TUNNEL_ENABLE") != "0" {
+		t.Fatalf("parked hostname under TUNNEL_ENABLE=0 mishandled: "+
+			"PUBLIC_HOST=%q TUNNEL_ENABLE=%q",
+			os.Getenv("PUBLIC_HOST"), os.Getenv("TUNNEL_ENABLE"))
 	}
 }
 

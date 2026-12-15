@@ -224,11 +224,20 @@ func lowMemExplicit() (bool, bool) {
 //     连旧拼写别名一起清，免得 ARGO_* 把旧值带回来（与
 //     classic 启动器 apply_console_relay_settings 同口径，
 //     只是 classic 漏了 TUNNEL_MODE、thin 根本不回放）。
-//   - 令牌与固定域名不成对（恰有一边）时拒绝这一半：警告并
-//     把落单那边的 environ 清掉，隧道模块不会拿半套凭据去
-//     起固定隧道、公布一个永远连不上的域名。面板变量本身
-//     不动，操作员在控制台补齐成对保存即可恢复；直连节点
-//     不受影响。TUNNEL_MODE=off 时落单值是惰性的，不清。
+//   - 固定域名落单（有域名没令牌）时降级临时隧道（与隧道
+//     模块同口径）：警告并清掉固定域名，免得核心把一个没人
+//     注册的域名当已上线公布；但隧道请求本身保留——域名本
+//     是请求信号时补 TUNNEL_ENABLE=1，否则清完域名请求也
+//     没了，降级变 absent、连接器根本不起。临时域名
+//     （*.trycloudflare.com）不是固定域名：那是连接器注册
+//     成功后发布的结果（selftest 也这样注入），落单正是
+//     quick 已上线的形态，不清、不警告。令牌落单不清：
+//     连接器会拒绝启动、核心报 nodomain，是诚实的误配信
+//     号；在这里清掉反而静默降级成临时隧道，操作员以为
+//     固定隧道在跑。面板变量本身不动，操作员在控制台补齐
+//     成对保存即可恢复；直连节点不受影响。显式关隧道
+//     （TUNNEL_MODE=off / TUNNEL_ENABLE=0 / 离线）时落单值
+//     是惰性的，不清也不补请求。
 func applyBootSettingsReplay(saved map[string]string) {
 	setOrClear := func(key, value string) {
 		if strings.TrimSpace(value) == "" {
@@ -260,23 +269,65 @@ func applyBootSettingsReplay(saved map[string]string) {
 	if mode == "off" || mode == "none" || mode == "disabled" {
 		return
 	}
-	token := bootEnvRaw("TUNNEL_SECRET") != "" ||
-		bootEnvRaw("ARGO_AUTH") != "" || bootEnvRaw("TUNNEL_TOKEN") != ""
-	domain := bootEnvRaw("PUBLIC_HOST") != "" ||
-		bootEnvRaw("ARGO_DOMAIN") != ""
-	if token == domain {
+	if envTruthy(bootEnvRaw("OFFLINE_MODE")) ||
+		envTruthy(bootEnvRaw("DISABLE_ARGO")) {
 		return
 	}
-	operatorWarnf("tunnel token and fixed hostname must be set together; " +
-		"the unpaired value is ignored for this start " +
-		"(set both for a fixed tunnel, or clear both for a temporary one)")
+	// An explicit off at any layer (environ, console settings,
+	// compiled default) parks the lone hostname: it is inert
+	// configuration for a later start, not a fallback to run now,
+	// and the request preservation below must never override it.
+	if v := bootEnvRaw("TUNNEL_ENABLE"); v != "" && !envTruthy(v) {
+		return
+	}
+	if v, ok := saved["TUNNEL_ENABLE"]; ok &&
+		strings.TrimSpace(v) != "" && !envTruthy(v) {
+		return
+	}
+	if envTruthy(saved["OFFLINE_MODE"]) || envTruthy(saved["DISABLE_ARGO"]) {
+		return
+	}
+	if def, ok := buildDefaultValue("TUNNEL_ENABLE"); ok &&
+		strings.TrimSpace(def) != "" && !envTruthy(def) {
+		return
+	}
+	for _, key := range []string{"OFFLINE_MODE", "DISABLE_ARGO"} {
+		if def, ok := buildDefaultValue(key); ok && envTruthy(def) {
+			return
+		}
+	}
+	token := bootEnvRaw("TUNNEL_SECRET") != "" ||
+		bootEnvRaw("ARGO_AUTH") != "" || bootEnvRaw("TUNNEL_TOKEN") != ""
 	if token {
-		_ = envUnset("TUNNEL_SECRET")
-		_ = envUnset("ARGO_AUTH")
-		_ = envUnset("TUNNEL_TOKEN")
-	} else {
-		_ = envUnset("PUBLIC_HOST")
-		_ = envUnset("ARGO_DOMAIN")
+		// Paired, or a lone token the connector refuses with a
+		// nodomain diagnosis: either way nothing to rewrite here.
+		return
+	}
+	var fixed []string
+	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
+		host := normalizeRelayHost(bootEnvRaw(key))
+		if host != "" && !isTempRelayHost(host) {
+			fixed = append(fixed, key)
+		}
+	}
+	if len(fixed) == 0 {
+		// No hostname, or only the temporary one a registered
+		// quick tunnel published: that is the quick shape itself.
+		return
+	}
+	operatorWarnf("tunnel fixed hostname without a token is ignored " +
+		"for this start; falling back to a temporary tunnel " +
+		"(set both token and hostname for a fixed tunnel)")
+	for _, key := range fixed {
+		_ = envUnset(key)
+	}
+	// The hostname may have been the only tunnel-request signal
+	// (tunnelRequested); clearing it must not cancel the request
+	// it carried, or the fallback never starts. Explicit-off
+	// layers already returned above, so an unset switch here is
+	// safe to raise.
+	if bootEnvRaw("TUNNEL_ENABLE") == "" {
+		_ = envSet("TUNNEL_ENABLE", "1")
 	}
 }
 
