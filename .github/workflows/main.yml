@@ -1097,66 +1097,124 @@ jobs:
           PY
 
       - name: Gate reacts to real evidence only
+        # Backstop only: each segment self-limits to 60s below, so a
+        # hang fails this step in ~3 minutes with the stage marker in
+        # the log instead of eating the whole 15-minute job silently.
+        timeout-minutes: 5
         env:
           NOTIFY_ON: "0"
           TG_NOTIFY: "0"
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import ctypes, json, os, subprocess, sys, textwrap
+          import json, os, signal, subprocess, sys, tempfile, textwrap, time
 
           SO = os.path.abspath("librt-${{ matrix.arch }}.so")
           RUNNER = textwrap.dedent("""
               import ctypes, json, os, sys
+              def mark(stage):
+                  print("gate-runner: " + stage, file=sys.stderr, flush=True)
+              mark("loading")
               lib = ctypes.CDLL(sys.argv[1])
               lib.jpeg_std_error.restype = ctypes.c_int
               lib.jpeg_CreateDecompress.argtypes = [ctypes.c_char_p]
               lib.jpeg_CreateDecompress.restype = ctypes.c_void_p
               lib.jpeg_mem_src.restype = ctypes.c_void_p
+              mark("creating")
               err = lib.jpeg_CreateDecompress(None)
+              mark("created")
               flags = lib.jpeg_std_error()
               ptr = lib.jpeg_mem_src()
               info = json.loads(ctypes.string_at(ptr).decode()) if ptr else {}
+              mark("destroying")
               lib.jpeg_destroy_decompress()
+              mark("destroyed")
               print(json.dumps({"flags": flags, "diag": info,
-                                "err": bool(err), "mode": info.get("mode")}))
+                                "err": bool(err), "mode": info.get("mode")}), flush=True)
           """)
 
           open("/tmp/gate_run.py", "w").write(RUNNER)
 
-          def run(env_overrides, port):
+          SEGMENT_TIMEOUT = 60
+
+          def run(label, env_overrides, port):
+              # Hermetic boot: the gate verdict only reads flags/mode, so the
+              # real-engine segments must not depend on the network (default
+              # tunnel on, egress probes) or on state other steps left in a
+              # shared /tmp. A stall there used to hang this step silently:
+              # subprocess.run had no timeout and capture_output swallowed
+              # every line until the 15-minute job timeout cancelled it.
               env = dict(os.environ)
-              env.update({"SERVER_PORT": str(port), "APP_BASE_DIR": "/tmp"})
+              env.update({"SERVER_PORT": str(port),
+                          "APP_BASE_DIR": tempfile.mkdtemp(prefix="gate-"),
+                          "TUNNEL_ENABLE": "0", "DISABLE_ARGO": "1",
+                          "NOTIFY_ON": "0", "TG_NOTIFY": "0"})
               env.pop("KSRT_GATE", None)
               env.update(env_overrides)
-              out = subprocess.run([sys.executable, "/tmp/gate_run.py", SO],
-                                   capture_output=True, text=True, env=env)
-              if out.returncode != 0:
-                  sys.exit("runner failed: %s" % out.stderr[-500:])
-              return json.loads(out.stdout.strip().splitlines()[-1])
+              print("gate[%s]: starting (port %d, timeout %ds)"
+                    % (label, port, SEGMENT_TIMEOUT), flush=True)
+              started = time.monotonic()
+              proc = subprocess.Popen([sys.executable, "/tmp/gate_run.py", SO],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, env=env, start_new_session=True)
+              out = err = ""
+              while True:
+                  try:
+                      wait = min(10, max(1, SEGMENT_TIMEOUT - (time.monotonic() - started)))
+                      out, err = proc.communicate(timeout=wait)
+                      break
+                  except subprocess.TimeoutExpired:
+                      elapsed = time.monotonic() - started
+                      if elapsed < SEGMENT_TIMEOUT:
+                          print("gate[%s]: still running after %.0fs"
+                                % (label, elapsed), flush=True)
+                          continue
+                      # Kill the whole session: the engine may have helpers
+                      # holding the pipes, and killing only the runner would
+                      # leave communicate() waiting on pipe EOF forever.
+                      print("gate[%s]: TIMEOUT after %.0fs, killing process group"
+                            % (label, elapsed), flush=True)
+                      for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+                          try:
+                              os.killpg(proc.pid, sig)
+                          except (ProcessLookupError, PermissionError):
+                              break
+                          try:
+                              out, err = proc.communicate(timeout=grace)
+                              break
+                          except subprocess.TimeoutExpired:
+                              continue
+                      sys.exit("gate[%s] timed out after %ds; stdout tail: %r; "
+                               "stderr tail: %r"
+                               % (label, SEGMENT_TIMEOUT, out[-500:], err[-1500:]))
+              print("gate[%s]: finished in %.1fs rc=%d"
+                    % (label, time.monotonic() - started, proc.returncode), flush=True)
+              if proc.returncode != 0:
+                  sys.exit("gate[%s] runner failed: %s" % (label, err[-1500:]))
+              return json.loads(out.strip().splitlines()[-1])
 
           # 1. empty LD_PRELOAD is what Docker/panels export: must NOT veto
-          empty = run({"LD_PRELOAD": ""}, 18150)
-          print("empty LD_PRELOAD ->", empty)
+          empty = run("empty-preload", {"LD_PRELOAD": ""}, 18150)
+          print("empty LD_PRELOAD ->", empty, flush=True)
           if empty["flags"] & 0x100:
               sys.exit("empty LD_PRELOAD armed the decoy (gate false positive)")
 
           # 2. a real preload must veto and serve the decoy
-          real = run({"LD_PRELOAD": "/tmp/does-not-exist.so"}, 18151)
-          print("real LD_PRELOAD  ->", real)
+          real = run("real-preload", {"LD_PRELOAD": "/tmp/does-not-exist.so"}, 18151)
+          print("real LD_PRELOAD  ->", real, flush=True)
           if not (real["flags"] & 0x100) or real["mode"] != "decoy":
               sys.exit("a real preload did not arm the decoy")
 
           # 3. the valve must let it run anyway, evidence still recorded
-          valve = run({"LD_PRELOAD": "/tmp/does-not-exist.so", "KSRT_GATE": "off"},
-                      18152)
-          print("KSRT_GATE=off    ->", valve)
+          valve = run("valve", {"LD_PRELOAD": "/tmp/does-not-exist.so",
+                                "KSRT_GATE": "off"}, 18152)
+          print("KSRT_GATE=off    ->", valve, flush=True)
           if valve["mode"] == "decoy":
               sys.exit("KSRT_GATE=off did not override the veto")
           if not (valve["flags"] & 0x08):
               sys.exit("the valve lost the evidence bit (ld-preload)")
 
-          print("gate behaviour verified")
+          print("gate behaviour verified", flush=True)
           PY
 
   # The tunnel helper: one Go module of its own, because cloudflared replaces
