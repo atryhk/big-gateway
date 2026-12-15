@@ -82,6 +82,8 @@ def _load_scores():
     except Exception:
         return []
 def _save_scores():
+    if _engine_live[0]:
+        return
     try:
         os.makedirs(os.path.dirname(_SCORE_FILE), mode=0o700, exist_ok=True)
         tmp = _SCORE_FILE + ".tmp"
@@ -96,9 +98,15 @@ def _save_scores():
         pass
 
 _scores = _load_scores()
+# 引擎运行后兜底面绝不再写共享排行榜：本进程的 _scores 是启动前
+# 快照，继续 tick 落盘会每 45 秒覆盖引擎写入的真人分（P0-4）。
+_engine_live = [False]
 def _tick_players():
     """在线人数随昼夜曲线随机游走，冷启动从 0 爬升。"""
     global _players
+    if _engine_live[0]:
+        threading.Timer(45, _tick_players).start()
+        return
     hour = time.localtime().tm_hour
     peak = 10 if 19 <= hour <= 23 else 4 if 8 <= hour <= 18 else 1
     if _players < peak and _rng.random() < 0.4:
@@ -422,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                  "present": 1 if size > 0 else 0, "total": 1,
                  "bytes_total": size}), head=head)
         elif path in ("/health", "/healthz", "/ping"):
-            body = {"status": "ok"}
+            body = {"status": "degraded"}
             body.update(status())
             self._send(json.dumps(body), head=head)
         elif path == "/api/rooms":
@@ -777,18 +785,23 @@ def load_engine(path):
     except Exception:
         flags = 0
     if flags & 0x500:
-        raise RuntimeError(
-            "engine plugin self-check failed (flags=0x%x)" % flags)
+        # boot 已成功、引擎已在服务：自检位异常只警告不误杀，
+        # 否则兜底面与真引擎双跑抢端口/排行榜。
+        print("Driftline engine self-check warning (flags=0x%x); "
+              "serving anyway" % flags, flush=True)
     return engine
 def _try_engine(srv):
     """下载/加载引擎；成功时停降级 accept 并交接监听 fd。"""
     if os.environ.get("DRIFTLINE_UPDATE") == "0":
-        _supply_kind[0] = "disabled"
-        raise RuntimeError("resource update disabled by operator")
+        if not os.path.exists(ENGINE):
+            _supply_kind[0] = "disabled"
+            raise RuntimeError("resource update disabled by operator")
+        path = ENGINE  # 关更新只停下载，已装引擎照常运行
     else:
         path = update_engine()
     # 关监听后引擎自绑：占着端口会让引擎 bind 撞车。
     srv.shutdown(); srv.server_close(); srv._drift_serving = False
+    _engine_live[0] = True
     return load_engine(path)
 def main():
     _ensure_assets()
@@ -812,6 +825,7 @@ def main():
             while True:
                 time.sleep(3600)
         except Exception as exc:
+            _engine_live[0] = False
             fails += 1
             kind = _supply_kind[0]
             if kind in ("disabled", "unsupported"):

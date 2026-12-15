@@ -37,6 +37,7 @@ type netPlugin interface {
 	start(origin string) int
 	stop() int
 	host() string
+	state() string
 }
 
 type netManager struct {
@@ -293,39 +294,52 @@ func (m *netManager) watchSnapshot(runID int) (netPlugin, bool) {
 	return m.plugin, m.running && m.runID == runID
 }
 
-// watchHost polls cf_host until the relay registers, then publishes it
-// the same way the classic launcher does.
+// watchHost polls cf_host until the relay registers, publishes
+// it the same way the classic launcher does, then keeps watching:
+// a connector that dies later must unpublish the node (LINK_FAIL)
+// instead of leaving a dead VMess entry forever, and a slow
+// registration (>2min) must still publish when it lands. The
+// watch ends only when this run is superseded (off/restart) or
+// the connector stops.
 func (m *netManager) watchHost(runID int) {
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
+	published := false
+	for {
 		plugin, current := m.watchSnapshot(runID)
 		if !current || plugin == nil {
 			return
 		}
-		if host := strings.TrimSpace(plugin.host()); host != "" {
-			// Re-check under applyMu before publishing: an
-			// off/restart that landed while host() ran owns
-			// LINK_FAIL/PUBLIC_HOST now, and this stale run
-			// must not clear its "off" or publish its host.
-			// apply already calls setLinkFail/refreshSubscription
-			// under applyMu, so this adds no new lock ordering.
+		if plugin.state() == "stopped" {
 			m.applyMu.Lock()
 			if m.running && m.runID == runID {
-				_ = envSet("PUBLIC_HOST", host)
-				m.setLinkFail("")
+				m.running = false
+				m.runID++
+				m.setLinkFail("stopped")
 				m.s.refreshSubscription()
 			}
 			m.applyMu.Unlock()
 			return
 		}
-		time.Sleep(2 * time.Second)
+		if !published {
+			if host := strings.TrimSpace(plugin.host()); host != "" {
+				m.applyMu.Lock()
+				if m.running && m.runID == runID {
+					_ = envSet("PUBLIC_HOST", host)
+					m.setLinkFail("")
+					m.s.refreshSubscription()
+					published = true
+				}
+				m.applyMu.Unlock()
+				if !published {
+					return
+				}
+			}
+		}
+		if published {
+			time.Sleep(10 * time.Second)
+		} else {
+			time.Sleep(2 * time.Second)
+		}
 	}
-	m.applyMu.Lock()
-	if m.running && m.runID == runID {
-		m.setLinkFail("warming")
-		m.s.refreshSubscription()
-	}
-	m.applyMu.Unlock()
 }
 
 // pluginMode reports the thin form: the launcher loaded the engine

@@ -67,20 +67,20 @@ type mediaState struct {
 }
 
 type mediaRuntime struct {
-	mu     sync.Mutex
-	loaded bool
-	st     *mediaState
-	sem    chan struct{}
-	imgSem chan struct{}
-	imgRL  map[string][]time.Time
+	mu      sync.Mutex
+	loaded  bool
+	st      *mediaState
+	streams int
+	imgSem  chan struct{}
+	imgRL   map[string][]time.Time
 }
 
 var mediaRTs sync.Map // *runtimeState -> *mediaRuntime
 
 func (s *runtimeState) mediaRT() *mediaRuntime {
 	rt, _ := mediaRTs.LoadOrStore(s, &mediaRuntime{
-		sem: make(chan struct{}, 4), imgSem: make(chan struct{}, 2),
-		imgRL: map[string][]time.Time{},
+		imgSem: make(chan struct{}, 2),
+		imgRL:  map[string][]time.Time{},
 	})
 	return rt.(*mediaRuntime)
 }
@@ -395,8 +395,12 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 // mediaStreamUpstream writes the upstream response to the client,
 // streaming in 32KiB chunks with per-chunk flush. Range answers are
 // passed through honestly (206 only when upstream said 206).
+// mediaStreamUpstream returns (in, out, complete). complete=false
+// means the body was cut short (write error or byte cap): the
+// caller must close the connection, never keep-alive on a frame
+// whose Content-Length/chunked body did not finish.
 func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
-	resp *http.Response, maxBytes int64) (in, out int64) {
+	resp *http.Response, maxBytes int64) (in, out int64, complete bool) {
 	status := resp.StatusCode
 	req.respStatus = status
 	ctype := resp.Header.Get("Content-Type")
@@ -420,24 +424,40 @@ func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
 	hdr.WriteString("Cache-Control: private, no-store\r\n")
 	hdr.WriteString("Referrer-Policy: no-referrer\r\n")
 	hdr.WriteString("X-Content-Type-Options: nosniff\r\n")
+	// Upstream bytes are untrusted same-origin content (an SVG or
+	// error page can carry script): sandbox it so it can never run
+	// in this origin and reach the console/session.
+	hdr.WriteString("Content-Security-Policy: sandbox\r\n")
 	if req.keepAlive {
 		hdr.WriteString("Connection: keep-alive\r\n")
 	} else {
 		hdr.WriteString("Connection: close\r\n")
 	}
 	hdr.WriteString("\r\n")
-	_, _ = bw.WriteString(hdr.String())
-	_ = bw.Flush()
+	if req.extendWrite != nil {
+		req.extendWrite()
+	}
+	if _, err := bw.WriteString(hdr.String()); err != nil {
+		return 0, 0, false
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, 0, false
+	}
 	if req.method == "HEAD" {
-		return 0, 0
+		return 0, 0, true
 	}
 	buf := make([]byte, 32<<10)
+	cut := false
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			in += int64(n)
 			if maxBytes > 0 && in > maxBytes {
+				cut = true
 				break // over cap: cut the stream, counted honestly
+			}
+			if req.extendWrite != nil {
+				req.extendWrite()
 			}
 			if chunked {
 				fmt.Fprintf(bw, "%x\r\n", n)
@@ -448,18 +468,28 @@ func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
 			}
 			out += int64(n)
 			if ferr := bw.Flush(); ferr != nil {
+				cut = true
 				break
 			}
 		}
 		if err != nil {
+			if err != io.EOF {
+				cut = true
+			}
 			break
 		}
 	}
-	if chunked {
-		_, _ = bw.WriteString("0\r\n\r\n")
-		_ = bw.Flush()
+	if chunked && !cut {
+		if req.extendWrite != nil {
+			req.extendWrite()
+		}
+		if _, err := bw.WriteString("0\r\n\r\n"); err != nil {
+			cut = true
+		} else if err := bw.Flush(); err != nil {
+			cut = true
+		}
 	}
-	return in, out
+	return in, out, !cut
 }
 
 func mediaContentAllowed(ctype string) bool {
@@ -754,26 +784,25 @@ func (s *runtimeState) mediaItemPage(item *mediaItem) string {
 
 func (s *runtimeState) mediaAcquire() bool {
 	rt := s.mediaRT()
-	// Capacity is dynamic (console 1-4): count via a token bucket
-	// on the fixed 4-slot channel, refusing beyond the setting.
-	select {
-	case rt.sem <- struct{}{}:
-		if len(rt.sem) > s.mediaMaxStreams() {
-			<-rt.sem
-			return false
-		}
-		return true
-	default:
+	// Mutex counter, not a channel len() check: two acquirers could
+	// both send into the 4-slot channel and both read len<=max
+	// before either counted the other (cap bypass race).
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.streams >= s.mediaMaxStreams() {
 		return false
 	}
+	rt.streams++
+	return true
 }
 
 func (s *runtimeState) mediaRelease() {
 	rt := s.mediaRT()
-	select {
-	case <-rt.sem:
-	default:
+	rt.mu.Lock()
+	if rt.streams > 0 {
+		rt.streams--
 	}
+	rt.mu.Unlock()
 }
 
 func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool, id string) bool {
@@ -815,11 +844,11 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 			[]byte("源站返回的不是媒体内容（可能是错误页/登录页）"), nil, keep)
 		return keep
 	}
-	in, out := s.mediaStreamUpstream(bw, req, resp, 0)
+	in, out, complete := s.mediaStreamUpstream(bw, req, resp, 0)
 	s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
-	return keep && req.keepAlive
+	return keep && req.keepAlive && complete
 }
 
 func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) bool {
@@ -872,11 +901,11 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 		return keep
 	}
 	start := time.Now()
-	in, out := s.mediaStreamUpstream(bw, req, resp, 8<<20)
+	in, out, complete := s.mediaStreamUpstream(bw, req, resp, 8<<20)
 	s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
-	return keep && req.keepAlive
+	return keep && req.keepAlive && complete
 }
 
 func (s *runtimeState) mediaStatsJSON() []byte {

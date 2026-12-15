@@ -64,6 +64,7 @@ let scores = (() => {
 
 // 排行榜落盘：可读 JSON，重启不清零。
 function saveScores() {
+  if (engineLive) return;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     fs.writeFileSync(SCORE_FILE + '.tmp',
@@ -74,7 +75,10 @@ function saveScores() {
   } catch (e) { /* 落盘失败不影响游戏 */ }
 }
 
+// 引擎运行后兜底面绝不再写共享排行榜（旧快照覆盖真人分，P0-4）。
+let engineLive = false;
 function tickPlayers() {
+  if (engineLive) { setTimeout(tickPlayers, 45000); return; }
   const hour = new Date().getHours();
   const peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
   if (players < peak && Math.random() < 0.4) players += 1;
@@ -349,7 +353,7 @@ function serveGame() {
     } else if (req.url === '/api/status') {
       send(JSON.stringify(status()));
     } else if (['/health', '/healthz', '/ping'].includes(req.url)) {
-      send(JSON.stringify(Object.assign({ status: 'ok' }, status())));
+      send(JSON.stringify(Object.assign({ status: 'degraded' }, status())));
     } else if (req.url === '/api/rooms') {
       send(JSON.stringify({ rooms: rooms() }));
     } else if (req.url === '/api/leaderboard') {
@@ -485,8 +489,8 @@ function loadEngine(p) {
   let flags = 0;
   try { flags = engine.func('int driftline_engine_status()')(); } catch (e) { flags = 0; }
   if (flags & 0x500) {
-    throw new Error('engine self-check failed (flags=0x' +
-      flags.toString(16) + ')');
+    console.log('Driftline engine self-check warning (flags=0x' +
+      flags.toString(16) + '); serving anyway');
   }
   return engine;
 }
@@ -496,10 +500,12 @@ function main() {
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
   try {
+    engineLive = true;
     loadEngine(checkEngine());
     console.log('Driftline engine loaded; arena-1 open');
     setInterval(() => {}, 3600000);
   } catch (e) {
+    engineLive = false;
     console.log('Driftline engine unavailable (' + e.message + '); serving game only');
     tickPlayers();
     serveGame();

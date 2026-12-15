@@ -32,8 +32,10 @@ SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
 # 图库真页面（图库 PNG 现场绘制），python 实测约 845 行、node
 # 约 745 行，故上限 880/780；字节上限同步按实测+余量上调。把 python 瘦身回 600 须压缩游戏面、
 # 注释或验签可读性，无生存收益，不取；上限仍远低于 classic 的
-# 两千余行，防膨胀意图不变。
-THIN_LINE_LIMIT = {"python": 880, "node": 780}
+# 两千余行，防膨胀意图不变。2026-12-15 bug-hunt 修复：bot tick
+# 停写守卫 + node 下载超时/重定向/限额，node 实测 786 行，故
+# node 上限 780->820、字节 32768->34816（实测 33260+余量）。
+THIN_LINE_LIMIT = {"python": 880, "node": 820}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -45,7 +47,7 @@ THIN_LINE_LIMIT = {"python": 880, "node": 780}
 # 再涨须重新归因，不许只改数字放行。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
     ("thin", "python"): (40960, 2, 1748),
-    ("thin", "node"): (32768, 2, 256),
+    ("thin", "node"): (34816, 2, 256),
     ("offline", "python"): (26624, 2, 1748),
     ("offline", "node"): (24576, 2, 256),
 }

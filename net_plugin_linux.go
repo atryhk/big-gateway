@@ -38,6 +38,19 @@ static int net_cf_stop(void *h) {
 	return fn();
 }
 
+static int net_cf_state(void *h, char *buf, int cap) {
+	cf_host_fn fn = (cf_host_fn)dlsym(h, "cf_state");
+	if (!fn) return -1;
+	char *v = fn();
+	if (!v) return 0;
+	size_t n = strlen(v);
+	if (n >= (size_t)cap) n = (size_t)cap - 1;
+	memcpy(buf, v, n);
+	buf[n] = 0;
+	free(v);
+	return (int)n;
+}
+
 static int net_cf_host(void *h, char *buf, int cap) {
 	cf_host_fn fn = (cf_host_fn)dlsym(h, "cf_host");
 	if (!fn) return -1;
@@ -99,6 +112,15 @@ func (p *dlNetPlugin) start(origin string) int {
 }
 
 func (p *dlNetPlugin) stop() int { return int(C.net_cf_stop(p.handle)) }
+
+func (p *dlNetPlugin) state() string {
+	var buf [64]byte
+	n := C.net_cf_state(p.handle, (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf)))
+	if n <= 0 {
+		return ""
+	}
+	return string(buf[:n])
+}
 
 func (p *dlNetPlugin) host() string {
 	var buf [512]byte

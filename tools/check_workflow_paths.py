@@ -155,6 +155,7 @@ CASES = [
     ("tools/check_node_stdio.js", {"launcher.yml"}),
     ("tools/check_tunnel_node.js", {"launcher.yml"}),
     ("tools/check_workflow_paths.py", {"launcher.yml", "main.yml"}),
+    ("tools/check_workflow_secrets.py", {"launcher.yml", "main.yml"}),
     ("tools/check_comments_zh.py", {"launcher.yml"}),
     # 新写的检查脚本默认不构建——main.yml 的通配排除会接住它。
     ("tools/check_something_new.py", {"launcher.yml"}),

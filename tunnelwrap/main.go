@@ -77,11 +77,76 @@ func init() {
 // the live environ before mapping this module, and the libc view is the one
 // that is guaranteed to see it.
 func lowMemRequested() bool {
-	switch strings.ToLower(strings.TrimSpace(getenvLive("LOW_MEM"))) {
-	case "1", "true", "on", "yes":
+	return lowMemDecision(getenvLive("LOW_MEM"), cgroupMemoryLimit())
+}
+
+// lowMemDecision mirrors the core's rule: explicit LOW_MEM wins,
+// otherwise a cgroup ceiling at or under 160 MiB is the 128 MB
+// profile. Thin launchers never set LOW_MEM (only classic does),
+// so env-only detection left this second runtime unbounded with
+// host-sized GOMAXPROCS on exactly the panels that need the cap
+// (bug-hunt P0-7).
+func lowMemDecision(raw string, limit int64) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes", "y":
+		return true
+	case "0", "false", "off", "no", "n":
+		return false
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
 		return true
 	}
-	return false
+	return limit > 0 && limit <= 160<<20
+}
+
+// cgroupMemoryLimit returns the smallest finite memory ceiling on
+// this process's cgroup chain (v2 memory.max, v1
+// memory.limit_in_bytes), or 0 when unlimited/unreadable.
+func cgroupMemoryLimit() int64 {
+	var best int64
+	consider := func(path string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		text := strings.TrimSpace(string(raw))
+		if text == "" || text == "max" {
+			return
+		}
+		if n, err := strconv.ParseInt(text, 10, 64); err == nil &&
+			n > 0 && n < 1<<62 && (best == 0 || n < best) {
+			best = n
+		}
+	}
+	consider("/sys/fs/cgroup/memory.max")
+	consider("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			parts := strings.SplitN(line, ":", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			rel := strings.Trim(parts[2], "/")
+			if rel == "" {
+				continue
+			}
+			dirs := []string{rel}
+			for strings.Contains(dirs[len(dirs)-1], "/") {
+				dirs = append(dirs,
+					dirs[len(dirs)-1][:strings.LastIndex(dirs[len(dirs)-1], "/")])
+			}
+			for _, d := range dirs {
+				if parts[1] == "" {
+					consider("/sys/fs/cgroup/" + d + "/memory.max")
+				}
+				if strings.Contains(parts[1], "memory") {
+					consider("/sys/fs/cgroup/memory/" + d +
+						"/memory.limit_in_bytes")
+				}
+			}
+		}
+	}
+	return best
 }
 
 // tuneLowMemRuntime sizes this runtime for a 128 MB panel.
@@ -122,12 +187,29 @@ var (
 	// apart from "asked and it went away".
 	started bool
 	quit    chan struct{}
+	// gen identifies the current start. A stopped connector exits
+	// asynchronously; its exit path (running=false, lastErr,
+	// hostname capture) must never clobber a newer start that
+	// already replaced it (bug-hunt P0-8). done is closed when the
+	// current generation's app.Run returns, so a restart can wait
+	// for the old connector to actually leave instead of running
+	// two connectors at once.
+	gen  int
+	done chan struct{}
 	// buildInfoOnce guards the build_info gauge registration: see
 	// registerBuildInfoOnce.
 	buildInfoOnce sync.Once
 
 	hostMu   sync.Mutex
 	hostname string
+	// connected is set when the connector logs a registered
+	// connection for the current generation. A preset fixed
+	// hostname alone is not "up": publishing it before any
+	// connection registers advertises a dead node. hostSince
+	// bounds the wait if the upstream log line ever changes
+	// shape (45s of running with a hostname still counts).
+	connected bool
+	hostSince time.Time
 	// errMu/lastErr hold the last connector error, so the host can learn why
 	// the tunnel died without parsing logs. See app.ExitErrHandler in start().
 	errMu   sync.Mutex
@@ -294,6 +376,30 @@ func start(localURL string) int {
 	proto := tunnelProtocol()
 	domain := tunnelDomain()
 
+	// Restart while the previous connector is still exiting:
+	// wait (bounded) for it to leave rather than double-running.
+	for {
+		mu.Lock()
+		if running {
+			mu.Unlock()
+			return 1
+		}
+		prevDone := done
+		mu.Unlock()
+		if prevDone == nil {
+			break
+		}
+		select {
+		case <-prevDone:
+			mu.Lock()
+			if done == prevDone {
+				done = nil
+			}
+			mu.Unlock()
+		case <-time.After(15 * time.Second):
+			return 1
+		}
+	}
 	mu.Lock()
 	if running {
 		mu.Unlock()
@@ -301,15 +407,25 @@ func start(localURL string) int {
 	}
 	running = true
 	started = true
+	gen++
+	myGen := gen
 	quit = make(chan struct{})
 	quitCh := quit
+	done = make(chan struct{})
+	myDone := done
 	mu.Unlock()
+	errMu.Lock()
+	lastErr = ""
+	errMu.Unlock()
 
 	hostMu.Lock()
 	hostname = ""
+	connected = false
+	hostSince = time.Time{}
 	if token != "" {
 		// A named tunnel has no printed address; the operator configured one.
 		hostname = domain
+		hostSince = time.Now()
 	}
 	hostMu.Unlock()
 
@@ -330,10 +446,12 @@ func start(localURL string) int {
 	// unix.Dup2 changes the descriptor itself, which is the only thing that
 	// reaches a writer holding a raw fd number. The old descriptors are kept so
 	// a failed start can put them back.
-	restore := redirectStdioToPipe()
+	stdioMu.Lock()
+	restore := redirectStdioToPipe(myGen)
 	if restore != nil {
 		g_restoreStdio = restore
 	}
+	stdioMu.Unlock()
 
 	app := &cli.App{Name: "cf", HideHelp: true}
 	app.Commands = tunnel.Commands()
@@ -345,6 +463,12 @@ func start(localURL string) int {
 	// cf_state() already reports "stopped" and the host polls it, and
 	// cf_lasterr() carries the reason.
 	app.ExitErrHandler = func(_ *cli.Context, err error) {
+		mu.Lock()
+		current := gen == myGen
+		mu.Unlock()
+		if !current {
+			return
+		}
 		errMu.Lock()
 		lastErr = err.Error()
 		errMu.Unlock()
@@ -373,13 +497,16 @@ func start(localURL string) int {
 	}()
 
 	go func() {
+		defer close(myDone)
 		_ = app.Run(args)
 		// The client is gone: an edge that dropped the last channel, a bad
 		// argument, or a host that killed it. Report that honestly instead of
 		// leaving "running" set, which would make cf_state claim a live tunnel
 		// that no longer exists.
 		mu.Lock()
-		running = false
+		if gen == myGen {
+			running = false
+		}
 		mu.Unlock()
 	}()
 
@@ -389,6 +516,10 @@ func start(localURL string) int {
 var (
 	g_pipeR        *os.File
 	g_restoreStdio func()
+	// stdioMu serialises redirect/restore so a stop racing a
+	// restart cannot restore over the new pipe or leak the saved
+	// descriptors.
+	stdioMu sync.Mutex
 )
 
 // redirectStdioToPipe points fd 1 and fd 2 at a pipe we read from, and returns
@@ -401,7 +532,7 @@ var (
 // A nil return means the redirect did not happen and the caller must assume
 // output still goes wherever the host put it. That is a degraded state, not an
 // error: losing the client would be worse than a noisy one.
-func redirectStdioToPipe() func() {
+func redirectStdioToPipe(myGen int) func() {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil
@@ -447,7 +578,7 @@ func redirectStdioToPipe() func() {
 	consoleMu.Unlock()
 
 	g_pipeR = r
-	go drain(r)
+	go drain(r, myGen)
 
 	// Both descriptors now hold their own copy of the write end, so our handle
 	// is redundant. Closing it is what lets drain() see EOF if the client
@@ -603,7 +734,7 @@ func forwardDriftlineLine(line string) {
 // client freezes). Over-cap lines are discarded up to their newline;
 // the hostname search runs on every chunk with a tail overlap, so it
 // works however the connector's output is split across reads.
-func drain(pipeR *os.File) {
+func drain(pipeR *os.File, myGen int) {
 	const lineCap = 4096
 	chunk := make([]byte, 32<<10)
 	var line []byte
@@ -621,15 +752,25 @@ func drain(pipeR *os.File) {
 			// life of the process) bought nothing: the match
 			// was discarded by the hostname == "" check below.
 			hostMu.Lock()
-			known := hostname != ""
+			known := hostname != "" && connected
 			hostMu.Unlock()
 			if !known {
 				probe = append(probe[:0], tail...)
 				probe = append(probe, data...)
-				if match := hostPattern.Find(probe); match != nil {
+				mu.Lock()
+				current := gen == myGen
+				mu.Unlock()
+				if current && bytes.Contains(probe,
+					[]byte("Registered tunnel connection")) {
+					hostMu.Lock()
+					connected = true
+					hostMu.Unlock()
+				}
+				if match := hostPattern.Find(probe); match != nil && current {
 					hostMu.Lock()
 					if hostname == "" {
 						hostname = strings.TrimPrefix(string(match), "https://")
+						hostSince = time.Now()
 					}
 					hostMu.Unlock()
 				}
@@ -670,6 +811,8 @@ func drain(pipeR *os.File) {
 
 // restoreStdio puts the host's descriptors back, once.
 func restoreStdio() {
+	stdioMu.Lock()
+	defer stdioMu.Unlock()
 	if g_restoreStdio != nil {
 		g_restoreStdio()
 		g_restoreStdio = nil
@@ -678,6 +821,12 @@ func restoreStdio() {
 		_ = g_pipeR.Close()
 		g_pipeR = nil
 	}
+}
+
+func currentGen() int {
+	mu.Lock()
+	defer mu.Unlock()
+	return gen
 }
 
 //export cf_start
@@ -708,6 +857,7 @@ func cf_stop() C.int {
 	wasRunning := running
 	running = false
 	started = false
+	gen++
 	mu.Unlock()
 
 	restoreStdio()
@@ -721,11 +871,24 @@ func cf_stop() C.int {
 	return 0
 }
 
+// hostReady is the publishable hostname: known AND (registered
+// connection seen, or 45s running fallback for log drift).
+func hostReady() string {
+	hostMu.Lock()
+	defer hostMu.Unlock()
+	if hostname == "" {
+		return ""
+	}
+	if connected || (!hostSince.IsZero() &&
+		time.Since(hostSince) > 45*time.Second) {
+		return hostname
+	}
+	return ""
+}
+
 //export cf_host
 func cf_host() *C.char {
-	hostMu.Lock()
-	h := hostname
-	hostMu.Unlock()
+	h := hostReady()
 	if h == "" {
 		return nil
 	}
@@ -823,13 +986,16 @@ func state() string {
 	wasStarted := started
 	mu.Unlock()
 
+	h := hostReady()
 	hostMu.Lock()
-	h := hostname
+	known := hostname != ""
 	hostMu.Unlock()
 
 	switch {
 	case runningNow && h != "":
 		return "up"
+	case runningNow && known:
+		return "connecting"
 	case runningNow:
 		return "noanswer"
 	case wasStarted:

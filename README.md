@@ -43,41 +43,26 @@
 | 输入 | 留空 / 默认 | 作用 |
 |---|---|---|
 | `enable_argo` | 默认关闭（表单默认值 `false`） | Argo 总开关。开启后订阅里会出现 `vmess://`；关闭后只保留 VLESS-REALITY / Hysteria2 直连节点 |
-| `argo_auth` | 留空 | 留空 = **临时 Argo**（quick tunnel，域名每次可能变化）；填 Cloudflare Tunnel token = 固定隧道 |
 | `argo_domain` | 留空 | 临时 Argo 留空即可；固定隧道填 Cloudflare 上配置的公开域名（不要带 `https://`） |
 | `argo_protocol` | `http2` | 一般保持 `http2`；网络特殊时再试 `quic` / `auto` |
 | `sub_path` | `/zhkarc` | 订阅路径；留空就是 `/zhkarc` |
-| `sub_token` | 空 | 留空 = 订阅不需要 token；填了以后访问订阅必须带 `?token=` |
-| `tg_chat_id` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
-| `tg_bot_token` | 空 | 留空 = 使用内置默认值；要换直接输入，不需要先删除 |
-| `advanced_json` | 空 | 高级覆盖，不懂就留空；见下方示例 |
 
 > **隧道默认值分三层，别只看一处。**（1）启动器文件顶部的常量全留空就是关（`app.py` / `index.js` 开头注释：“全部留空就是不启用隧道”）；（2）一次手动构建（`workflow_dispatch`）的 `enable_argo` 只影响那一批产物：勾选写 `TUNNEL_ENABLE=1`，取消勾选写 `OFFLINE_MODE=true`，同一值同时写进两处——编译进核心的构建默认值（`BUILD_DEFAULTS_B64`）与密封的 `default.c7`，启动器与核心各读自己那一份才达成一致（`.github/workflows/main.yml:276-293、980-997`）；`push` 构建没有表单输入，两处都不写隧道默认值，所以也是关。（3）运行时进程环境变量优先于上面两层：`OFFLINE_MODE=true` 永远压过开启，`TUNNEL_SECRET` / `PUBLIC_HOST` 非空即开（启动器 `tunnel_requested()`、核心 `tunnelRequested()`，`launcher/python/classic/app.py` 的 `tunnel_requested()`、`core.go:592-609`）。所以“默认开启 / 默认会拉 / 默认关闭”三种说法都是断章取义：三层默认都是关，只有手动构建勾选了那一批、或运行环境显式开了，隧道才会拉。
 
 **最常见的用法**：只勾选 `enable_argo`，其他全部留空，点运行。这样会得到临时 Argo、默认 `/zhkarc` 订阅路径和默认 Telegram 通知。
 
-**固定 Argo**：填写 `argo_auth` 和 `argo_domain`。长期使用建议固定隧道，因为临时隧道重启后域名可能变化。
+**固定 Argo**：在控制台「隧道令牌 + 隧道固定域名」成对填写保存（或面板环境变量 `TUNNEL_SECRET` + `PUBLIC_HOST`）。秘密绝不走构建输入：构建产物会公开发布。长期使用建议固定隧道，因为临时隧道重启后域名可能变化。
 
 **关闭 Argo**：取消勾选 `enable_argo`。构建会写入 `OFFLINE_MODE=true`，只下发直连节点。不要写 `DISABLE_ARGO=true`：构建实际写入的是 `OFFLINE_MODE=true`；`DISABLE_ARGO` 只是核心侧的旧别名（`core.go:293`），启动器（`tunnel_requested()`）根本不读它，所以它关不掉启动器那边的隧道下载判断——两边不一致时（例如文件里还留着 `TUNNEL_ENABLE=1`），启动器可能照常下载 17 MB 的隧道模块，核心却不用。
 
 **Telegram**：
 
-* `tg_chat_id` / `tg_bot_token` 留空时使用内置默认值，直接输入新值即可覆盖。
-* 关闭通知：在 `advanced_json` 填 `{"TG_NOTIFY":false}`。
+* 通知令牌/频道在控制台或面板环境变量（`NOTIFY_TOKEN` / `NOTIFY_CHAT`）里填；留空使用内置默认值。
+* 关闭通知：控制台关「启动通知」，或环境变量 `NOTIFY_ON=0`。
 * 通知只在 Argo 隧道真正上线且订阅里出现 `vmess://` 后发送一次；进程重启后才会再次发送。
 * 通知内容包含直连订阅地址和完整 Base64 节点列表；复制整段 Base64 即可直接导入，节点标题使用地区前缀，例如 `US-VMESS`、`US-REALITY`、`US-HY2`。
 
-**高级覆盖示例**：
-
-```json
-{"EDGE_HOST":"1.2.3.4","AS_TAG":"US","NOTIFY_ON":false}
-```
-
-`cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`。`advanced_json` 后写，
-同名键覆盖前面的常用输入和 `enable_argo`。所有构建参数都会写进 `.so`；运行时进程环境变量和
-`.c7` 仍然优先于构建默认值。
-
-> 每次手动构建都会更新 `latest`。如果只是测试关闭 Argo，注意不要覆盖生产在用的 `latest`。
+> 手动构建只产 artifact、**不发布** `latest`/公开 pack（发布只认 push 构建）；秘密输入已从表单删除，隧道/TG/订阅凭据只在控制台或面板环境变量里设置。
 
 ### 3. 部署和启动
 
@@ -183,7 +168,7 @@ http://<服务器 IP>:<主端口>/<订阅路径>
 http://1.2.3.4:8080/zhkarc
 ```
 
-如果构建时填了 `sub_token`，地址后面还要加：
+如果在控制台设置了订阅访问令牌，地址后面还要加：
 
 ```text
 http://1.2.3.4:8080/zhkarc?token=<你的 token>
@@ -206,15 +191,14 @@ http://1.2.3.4:8080/zhkarc?token=<你的 token>
 订阅走主端口，不要用 Argo 域名；确认 `http://服务器 IP:主端口/订阅路径` 能在公网访问，面板端口已放行。
 
 **为什么 Argo 域名每次都不一样？**
-`argo_auth` 留空时就是临时 Argo。需要固定域名就填 `argo_auth` 和 `argo_domain`。
+没填隧道令牌时就是临时 Argo。需要固定域名就在控制台成对填令牌与固定域名。
 
 **节点标题里的地区怎么来的？**
 默认自动查询服务器 IP 的国家代码，标题写成 `US-VMESS` 这种格式；也可以用 `AS_TAG=US`
 或 `AS_TAG=example.com-US` 固定地区，`AS_TAG=0` 只保留协议名。
 
 **Telegram 没收到通知？**
-先等隧道上线；默认通知只发送一次。检查 `tg_chat_id` / `tg_bot_token`，或在 `advanced_json`
-里确认没有设置 `NOTIFY_ON:false`。改完参数需要重新构建并重新部署。
+先等隧道上线；默认通知只发送一次。检查控制台的通知令牌/频道与「启动通知」开关。
 
 **Actions 页面没有输入框？**
 刷新页面，确认选的是 `main` 分支和最新的 workflow 文件；旧标签页可能还是缓存版本。
@@ -705,21 +689,15 @@ GARBLE_LITERALS=1 ./build.sh
 
 ### GitHub Actions 手动构建参数
 
-`workflow_dispatch` 提供 10 个输入：`enable_argo`（默认关闭）、`argo_auth`、`argo_domain`、
-`argo_protocol`、`sub_path`、`sub_token`、`tg_chat_id`、`tg_bot_token`、`hard_literals`、`advanced_json`。
-
-* `enable_argo` 是 Argo 总开关，默认关闭（表单默认值 `false`，`main.yml:45-49`）；关闭后写入 `OFFLINE_MODE=true`，只保留直连节点；但 `advanced_json` 里同名键后写，会覆盖它。
-* `argo_auth` / `argo_domain` 留空时使用临时 Argo（quick tunnel）；填固定 token 后使用固定隧道。
-* `hard_literals`（默认关闭）：构建时加密 Go 字面量（体积约 3 倍，小内存机器慎开）。
-* `tg_chat_id` / `tg_bot_token` 留空时使用 workflow 内置默认值，不需要先删除再填。
-* `cfip`、`as_tag` 不再单独显示，需要时放进 `advanced_json`，例如
-  `{"EDGE_HOST":"1.2.3.4","AS_TAG":"US"}`。
-* 其余变量也放进 `advanced_json`（JSON 对象，值会转成字符串），同名时 `advanced_json` 里的值优先（后写覆盖）。
-* 关闭 Telegram 通知：`advanced_json` 填 `{"TG_NOTIFY":false}`。
+`workflow_dispatch` 只提供非秘密输入：`enable_argo`、`argo_domain`、
+`argo_protocol`、`sub_path`、`hard_literals`。秘密（隧道令牌、TG 令牌、
+订阅令牌）绝不做构建输入——产物会随公开 pack 发布；凭据只在控制台或
+面板环境变量里设置。手动构建只产 artifact，不发布 `latest`/pack；
+发布只认 push 构建。
 
 构建步骤把这些值编码成 `BUILD_DEFAULTS_B64`，`build.sh` 生成 `build_defaults_generated.go`
 并编译进 core；最终 `.so` 再经过 zstd + AES-GCM 封装。默认 TG chat ID 和 bot token 已内置，
-push 构建和手动构建留空时都会使用同一默认值；要关闭通知用 `advanced_json` 的 `NOTIFY_ON`。
+push 构建和手动构建都会使用同一默认值；要关闭通知用控制台开关或 `NOTIFY_ON=0`。
 私密仓库不要公开 workflow 文件。运行时进程环境变量和 `.c7` 仍优先于构建默认值。本地需要
 同样效果时：
 

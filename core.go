@@ -175,6 +175,8 @@ type runtimeState struct {
 	portAllocated      bool
 	reachSt            *reachState
 	lastHoneypotRotate time.Time
+	lastHoneypotAlert  time.Time
+	honeypotSuppressed int
 	tunnelErr          string
 }
 
@@ -712,7 +714,7 @@ func looksLikePlaintextSettings(raw []byte) bool {
 // rewritten forever. Migration is copy-then-remove with the sealed
 // bytes unchanged; on any failure the old path is returned and the
 // boot proceeds exactly as before.
-func (s *runtimeState) envFilePath() string {
+func (s *runtimeState) envFilePath(warnf func(string, ...interface{})) string {
 	named := filepath.Join(s.baseDir, "driftline-settings.dat")
 	if _, err := os.Stat(named); err == nil {
 		return named
@@ -737,7 +739,7 @@ func (s *runtimeState) envFilePath() string {
 				// Damaged sealed settings: quarantine, never
 				// seal the garbage over and call it migrated.
 				aside := quarantineDamaged(previous)
-				operatorWarnf("settings file %s was damaged or empty; %s and defaults will be used", old, quarantineClause(aside))
+				warnf("settings file %s was damaged or empty; %s and defaults will be used", old, quarantineClause(aside))
 				continue
 			}
 			if sealed, err2 := sealEnv(raw); err2 == nil {
@@ -745,7 +747,7 @@ func (s *runtimeState) envFilePath() string {
 			}
 		}
 		if err2 := atomicWrite0600(named, raw); err2 == nil {
-			backupStateFile(named)
+			backupStateFileWarn(named, warnf)
 			_ = os.Remove(previous)
 			return named
 		}
@@ -755,10 +757,25 @@ func (s *runtimeState) envFilePath() string {
 }
 
 func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
+	// 警告先收集、解锁后再打：operatorWarnf 会经 consoleLogScrub 回读
+	// getEnv/app.mu 抢读锁，持写锁打日志是自死锁（.bak 恢复场景必现，
+	// bug-hunt P0-2）。收集器只格式化，不碰任何锁。
+	var warnings []string
+	warnf := func(format string, args ...interface{}) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}
+	s.loadProfileLocked(profileStr, warnf)
+	for _, w := range warnings {
+		warnf("%s", w)
+	}
+}
+
+func (s *runtimeState) loadProfileLocked(profileStr string,
+	warnf func(string, ...interface{})) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	envFile := s.envFilePath()
+	envFile := s.envFilePath(warnf)
 	raw, readErr := os.ReadFile(envFile)
 	restoredPlain := false
 	if readErr != nil {
@@ -767,15 +784,15 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 		if bak, err2 := os.ReadFile(envFile + ".bak"); err2 == nil {
 			if plain, ok := unsealEnv(bak); ok {
 				if werr := atomicWrite0600(envFile, bak); werr != nil {
-					operatorWarnf("settings file %s was missing; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
+					warnf("settings file %s was missing; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
 				} else {
-					operatorWarnf("settings file %s was missing; restored from backup", filepath.Base(envFile))
+					warnf("settings file %s was missing; restored from backup", filepath.Base(envFile))
 				}
 				raw = plain
 				readErr = nil
 				restoredPlain = true
 			} else {
-				operatorWarnf("settings file %s was missing and its backup is damaged; defaults will be used", filepath.Base(envFile))
+				warnf("settings file %s was missing and its backup is damaged; defaults will be used", filepath.Base(envFile))
 			}
 		}
 	}
@@ -791,7 +808,7 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 			// are not sitting in plaintext on the writable layer afterwards.
 			if sealed, err := sealEnv(raw); err == nil {
 				if atomicWrite0600(envFile, sealed) == nil {
-					backupStateFile(envFile)
+					backupStateFileWarn(envFile, warnf)
 				}
 			}
 		} else if bak, err2 := os.ReadFile(envFile + ".bak"); err2 == nil {
@@ -800,19 +817,19 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 			// setting in silence.
 			if plain, ok := unsealEnv(bak); ok {
 				if werr := atomicWrite0600(envFile, bak); werr != nil {
-					operatorWarnf("settings file %s was damaged or empty; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
+					warnf("settings file %s was damaged or empty; backup loaded but the main file could not be rewritten (%v)", filepath.Base(envFile), werr)
 				} else {
-					operatorWarnf("settings file %s was damaged or empty; restored from backup", filepath.Base(envFile))
+					warnf("settings file %s was damaged or empty; restored from backup", filepath.Base(envFile))
 				}
 				raw = plain
 			} else {
 				aside := quarantineDamaged(envFile)
-				operatorWarnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
+				warnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
 				raw = nil
 			}
 		} else {
 			aside := quarantineDamaged(envFile)
-			operatorWarnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
+			warnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
 			raw = nil
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
@@ -828,7 +845,7 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 			// file means "not set here", not "clear the setting". (G1:
 			// a `.c7` line like `API_PATH=` used to poison the snapshot
 			// with "" and the core fell back to the derived path.)
-			if k != "" && (v != "" || k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "RELAY_CONSOLE") {
+			if k != "" && (v != "" || k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "TUNNEL_MODE" || k == "RELAY_CONSOLE") {
 				s.envOverrides[k] = v
 			}
 		}
@@ -2105,12 +2122,22 @@ func (s *runtimeState) startTelegramNotify() {
 	})
 }
 
+// subHasVMess reports whether the base64 subscription carries a
+// vmess:// entry yet.
+func subHasVMess(sub string) bool {
+	if strings.Contains(sub, "vmess://") {
+		return true
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sub))
+	return err == nil && strings.Contains(string(raw), "vmess://")
+}
+
 func (s *runtimeState) notifyTelegramWhenReady() {
 	// A link that takes longer than a few minutes (upstream throttling, DNS warm
 	// up) used to end this loop for good, and the notification never came back
 	// after any single failure. Keep watching for half an hour instead, and
 	// only give up once the credentials are missing and the link is down.
-	deadline := time.Now().Add(30 * time.Minute)
+	deadline := time.Now().Add(6 * time.Hour)
 	failures := 0
 
 	for time.Now().Before(deadline) {
@@ -2147,11 +2174,13 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 			case disabled:
 				ready = true
 			case up && host != "":
-				// Ready when subscription is non-empty OR the panel
-				// entrance is registered (panel-only never waits
-				// for a VMess node it must not publish).
+				// Ready when the subscription actually carries
+				// the VMess entry (or panel-only, which must not
+				// publish one). Sending on a direct-only sub and
+				// marking sent meant the VMess entry was never
+				// notified when it landed seconds later.
 				sub = s.refreshSubscription()
-				if sub != "" && sub != base64.StdEncoding.EncodeToString(nil) {
+				if subHasVMess(sub) {
 					ready = true
 				}
 				if f := s.currentForm(); f.role == rolePanelOnly || f.role == rolePanelHook {
@@ -2171,10 +2200,10 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 						return
 					}
 					failures++
-					if failures >= 5 {
-						logf("INFO", "notify gave up after %d attempts", failures)
-						return
-					}
+					// No give-up count: a hard failure (bad
+					// token, network) retries with backoff
+					// until the deadline, so fixing the cause
+					// inside the window still notifies.
 				}
 			}
 		}
@@ -2182,6 +2211,9 @@ func (s *runtimeState) notifyTelegramWhenReady() {
 		delay := 2 * time.Second
 		if failures > 0 {
 			delay = 15 * time.Second
+			for i := 1; i < failures && delay < 5*time.Minute; i++ {
+				delay *= 2
+			}
 		}
 		select {
 		case <-s.stopChan():
@@ -3082,7 +3114,11 @@ func (s *runtimeState) publishSubscriptionFile(sub string) {
 	// working subscription. Sealed, it prints a base64 blob.
 	sealedSub, sealErr := sealState([]byte(sub))
 	if sealErr != nil {
-		sealedSub = []byte(sub)
+		// Fail closed: never drop a plaintext node list on disk
+		// because sealing hiccuped.
+		_ = f.Close()
+		debugf("subscription file seal failed; not publishing")
+		return
 	}
 	if _, err := f.Write(sealedSub); err != nil {
 		_ = f.Close()
@@ -4027,6 +4063,13 @@ type requestHead struct {
 	// for the access log serveFrontend prints after respond returns.
 	// Zero means no cover response was written.
 	respStatus int
+
+	// extendWrite pushes the socket write deadline out by one
+	// writeTimeout. Long media streams call it per chunk: the
+	// deadline serveFrontend sets before routing is sized for a
+	// cover page, and a stream that outlives it was cut at 30s
+	// mid-body (then keep-alive desynced on the truncated frame).
+	extendWrite func()
 
 	// authority/absolute record an absolute-form target
 	// (GET http://host/path HTTP/1.1): authority is its validated
@@ -5219,10 +5262,17 @@ type coverBody struct {
 // malformed/conflicting length is a framing error and a 400.
 func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverBody, error) {
 	adminRoute := req.method == "POST" && app.adminScope(req.path) != ""
-	scoreRoute := req.method == "POST" && (req.path == "/api/score" || adminRoute)
+	// /media/add 的表单体也要存：只存 score/admin 时媒体添加永远
+	// 拿到空体、CSRF 必失败 403（bug-hunt P0-3）。
+	mediaRoute := req.method == "POST" && req.path == "/media/add"
+	scoreRoute := req.method == "POST" &&
+		(req.path == "/api/score" || adminRoute || mediaRoute)
 	bodyCap := int64(maxScoreBody)
 	if adminRoute {
 		bodyCap = adminMaxBody
+	}
+	if mediaRoute {
+		bodyCap = 16 << 10
 	}
 	te := req.headers["transfer-encoding"]
 	clRaw, hasCL := req.headers["content-length"]
@@ -5875,6 +5925,9 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// The peer address rides on the request: lobby sessions and the
 		// score rate limit are keyed on it.
 		req.remote = remote
+		req.extendWrite = func() {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		}
 		// Tunnel-role gate before relay/presence/respond: panel-only
 		// fails closed on loopback for everything but console+health.
 		if !s.tunnelGateAllowed(req) {

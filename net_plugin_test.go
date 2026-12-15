@@ -12,11 +12,21 @@ type fakeNetPlugin struct {
 	started int
 	stopped int
 	hostVal string
+	stateVal string
 }
 
 func (f *fakeNetPlugin) start(origin string) int { f.started++; return 0 }
 func (f *fakeNetPlugin) stop() int               { f.stopped++; return 0 }
 func (f *fakeNetPlugin) host() string            { return f.hostVal }
+func (f *fakeNetPlugin) state() string {
+	if f.stateVal != "" {
+		return f.stateVal
+	}
+	if f.hostVal != "" {
+		return "up"
+	}
+	return "noanswer"
+}
 
 func TestParseRelayWant(t *testing.T) {
 	action, gen := parseRelayWant("on abc123\n")

@@ -339,7 +339,7 @@ func (s *runtimeState) envManagedViaAlias(key string) bool {
 // a restart; before that the environment still wins as before.
 func relayConsoleKey(key string) bool {
 	switch key {
-	case "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST":
+	case "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE":
 		return true
 	}
 	return false
@@ -378,7 +378,7 @@ func (s *runtimeState) configuredRelayValue(key string) string {
 // environ the connector module reads at cf_start, clearing stale
 // alias spellings so an old ARGO_* value cannot shadow the new one.
 func publishRelayEnv(values map[string]string) {
-	for _, key := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST"} {
+	for _, key := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE"} {
 		v, ok := values[key]
 		if !ok {
 			continue
@@ -447,7 +447,7 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 		delete(next, k)
 	}
 	for k, v := range updates {
-		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" {
+		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
 			delete(next, k)
 		} else {
 			// Relay token/host keep an explicit empty tombstone:
@@ -709,10 +709,19 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 	}
 
 	switch {
-	case rest == "/password" && req.method == "POST":
+	case rest == "/password" && req.method == "POST" && scope == "secret":
+		// Password change is operator-door only: the ordinary
+		// /admin door shares the default password, so letting it
+		// change the password hands full takeover (both doors)
+		// to anyone who knows the default.
 		form, _ := url.ParseQuery(string(body.data))
 		if !s.adminCSRFOK(sess, form) {
 			return s.adminWrite(bw, req, 403, adminPage("已拒绝", "<p class=\"err\">表单已过期，请刷新重试。</p>"), nil, keep)
+		}
+		if !s.checkAdminPassword(form.Get("current_password")) {
+			return s.adminWrite(bw, req, 403, adminPage("修改管理员口令",
+				"<p class=\"err\">当前口令不正确。</p>"+
+					adminPasswordForm(base, sess.csrf)), nil, keep)
 		}
 		pw := form.Get("new_password")
 		if len(pw) < 8 || pw == adminDefaultPassword {
@@ -795,6 +804,7 @@ func adminLoginForm(base string) string {
 func adminPasswordForm(base, csrf string) string {
 	return "<form method=\"post\" action=\"" + base + "/password\">" +
 		"<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">" +
+		"<label>当前口令</label><input type=\"password\" name=\"current_password\" autocomplete=\"current-password\">" +
 		"<label>新口令（至少 8 位）</label><input type=\"password\" name=\"new_password\" autocomplete=\"new-password\">" +
 		"<button type=\"submit\">修改口令</button></form>"
 }
@@ -1125,6 +1135,10 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 				html.EscapeString(val) + `" autocomplete="off"` + dis + `>` +
 				`<button type="button" class="revealbtn ghost">点开显示</button>` +
 				`<button type="button" class="copybtn ghost">复制</button></div>`)
+			if val != "" && !managed {
+				b.WriteString(`<label class="hint"><input type="checkbox" name="` +
+					f.key + `__clear" value="1"> 清除此秘密（保存后生效）</label>`)
+			}
 		default:
 			ph := ""
 			if placeholder != "" {
@@ -1170,9 +1184,11 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 	if secret {
 		b.WriteString(`<div class="card">`)
 	}
-	if state, _ := s.adminPasswordState(); state != "env" {
-		b.WriteString("<p class=\"note\">管理员口令可自愿修改，不改也能正常使用后台。</p>")
-		b.WriteString(adminPasswordForm(base, csrf))
+	if secret {
+		if state, _ := s.adminPasswordState(); state != "env" {
+			b.WriteString("<p class=\"note\">管理员口令可自愿修改，不改也能正常使用后台。</p>")
+			b.WriteString(adminPasswordForm(base, csrf))
+		}
 	}
 	b.WriteString("<form method=\"post\" action=\"" + base + "/logout\">" +
 		"<button type=\"submit\">退出登录</button></form>")
@@ -1196,8 +1212,12 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	// Snapshot node keys before the save: only a real change
 	// re-applies the manual form.
+	// 隧道开关/凭据/域名也在内：热开隧道后 form（wantConnector/
+	// runWS/角色分流）必须重算，否则节点与面板分流失效到重启
+	// （bug-hunt P0-6）。applyRelayToggle 只驱动连接器，不重算 form。
 	reachKeys := []string{"NODE_TCP", "NODE_UDP",
-		"NODE_WS", "NODE_HOST", "NODE_PORT", "DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE"}
+		"NODE_WS", "NODE_HOST", "NODE_PORT", "DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE",
+		"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST"}
 	reachBefore := make(map[string]string, len(reachKeys))
 	for _, k := range reachKeys {
 		v := s.getEnv(k, "")
@@ -1219,6 +1239,19 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			continue
 		}
 		v := strings.TrimSpace(raw[0])
+		if f.kind == "secret" && len(form[f.key+"__clear"]) > 0 &&
+			form[f.key+"__clear"][0] == "1" {
+			// Explicit clear: empty alone means keep, so clearing
+			// a secret needs its own unambiguous signal.
+			updates[f.key] = ""
+			if f.restart {
+				restart = true
+			}
+			if f.key == "TUNNEL_SECRET" {
+				relayOn = false
+			}
+			continue
+		}
 		if f.kind == "secret" && v == "" && f.key != "TUNNEL_SECRET" {
 			continue // empty means keep the current value
 		}
@@ -1307,9 +1340,44 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	_, secretChanged := updates["TUNNEL_SECRET"]
 	_, hostChanged := updates["PUBLIC_HOST"]
 	relayRestart := secretChanged || hostChanged
+	if relayToggled && relayOn && reachTunnelModeOff(s) {
+		// TUNNEL_MODE=off from the panel environment has no
+		// console field on this variant: an explicit console
+		// toggle-on is the escape hatch, recorded as a
+		// console-owned empty tombstone that wins over env.
+		updates["TUNNEL_MODE"] = ""
+	}
 	relaySaved := relayToggled || relayRestart
+	if secretChanged || hostChanged {
+		// Token and fixed domain are a pair: exactly one set is a
+		// dead tunnel that looks configured (token alone never
+		// publishes a host, domain alone is ignored by the quick
+		// tunnel). Reject the save with the way out spelled.
+		effSecret := s.configuredRelayValue("TUNNEL_SECRET")
+		if v, ok := updates["TUNNEL_SECRET"]; ok {
+			effSecret = v
+		}
+		effHost := s.configuredRelayValue("PUBLIC_HOST")
+		if v, ok := updates["PUBLIC_HOST"]; ok {
+			effHost = v
+		}
+		if (effSecret == "") != (effHost == "") {
+			return restart, fmt.Errorf("隧道令牌与固定域名须成对填写（固定隧道两个都填；临时隧道两个都清空）")
+		}
+	}
 	if relaySaved {
 		updates["RELAY_CONSOLE"] = "1"
+	}
+	{
+		eff := func(key string) string {
+			if v, ok := updates[key]; ok {
+				return v
+			}
+			return s.getEnv(key, "")
+		}
+		if hp, at := eff("HONEYPOT_TOKEN"), eff("ACCESS_TOKEN"); hp != "" && hp == at {
+			return restart, fmt.Errorf("诱饵凭据不能与订阅令牌相同（相同则诱饵永远不触发）")
+		}
 	}
 	if len(updates) > 0 {
 		if err := s.persistAdminSettings(updates); err != nil {

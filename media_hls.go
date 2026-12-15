@@ -46,11 +46,14 @@ func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, r
 			return keep
 		}
 		target := string(raw)
-		if !s.mediaVerify("seg", id+"|"+target, queryValue(req.query, "sig"), exp) {
+		depth, _ := strconv.Atoi(queryValue(req.query, "d"))
+		// Depth is signed (below): resetting d=0 by hand must not
+		// reopen the nesting budget.
+		if !s.mediaVerify("segd", id+"|"+target+"|"+strconv.Itoa(depth),
+			queryValue(req.query, "sig"), exp) {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		depth, _ := strconv.Atoi(queryValue(req.query, "d"))
 		return s.mediaHLSSegment(bw, req, keep, item, target, depth)
 	}
 	s.writeError(bw, req, 404, keep)
@@ -66,7 +69,8 @@ func (s *runtimeState) mediaHLSRewrite(playlist, base, id string, depth int) str
 			return uri
 		}
 		target := abs.String()
-		sig := s.mediaSign("seg", id+"|"+target, exp)
+		sig := s.mediaSign("segd",
+			id+"|"+target+"|"+strconv.Itoa(depth+1), exp)
 		return "/media/hls/" + id + "/r?u=" +
 			base64.RawURLEncoding.EncodeToString([]byte(target)) +
 			"&sig=" + sig + "&exp=" + strconv.FormatInt(exp, 10) +
@@ -172,11 +176,11 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	if resp.ContentLength > 0 && resp.ContentLength <= 1<<20 {
 		maxBytes = 1 << 20 // key-sized
 	}
-	in, out := s.mediaStreamUpstream(bw, req, resp, maxBytes)
+	in, out, complete := s.mediaStreamUpstream(bw, req, resp, maxBytes)
 	s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID, Kind: "hls-seg",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
-	return keep && req.keepAlive
+	return keep && req.keepAlive && complete
 }
 
 var _ = http.StatusOK

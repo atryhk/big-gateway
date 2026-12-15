@@ -56,7 +56,7 @@ func TestBatch4DrainForwardsGameLinesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { drain(r); close(done) }()
+	go func() { drain(r, currentGen()); close(done) }()
 	_, _ = w.WriteString("INF some connector line with https://example.trycloudflare.com in it\n")
 	_, _ = w.WriteString("2026-12-11 20:00:00 driftline listening on http://0.0.0.0:10385 (tcp+udp), capacity 32\n")
 	_, _ = w.WriteString("2026-12-11 20:00:01 driftline GET /secret 200\n")

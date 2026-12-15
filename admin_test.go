@@ -60,13 +60,20 @@ func loginAndChange(t *testing.T, s *runtimeState, base string) string {
 	if strings.Contains(resp, "首次登录请先修改默认口令") {
 		t.Fatalf("forced-change gate still present: %q", respBody(resp))
 	}
+	if base == "/admin" {
+		if strings.Contains(resp, "/password") {
+			t.Fatalf("ordinary door offers password change: %q", respBody(resp))
+		}
+		return cookie
+	}
 	if !strings.Contains(resp, "可自愿修改") || !strings.Contains(resp, "/password") {
 		t.Fatalf("voluntary change form missing: %q", respBody(resp))
 	}
 	csrf := adminCSRF(t, resp)
 	resp = driftRespond(t, s, "POST", base+"/password", "192.0.2.40:1",
 		map[string]string{"Cookie": cookie},
-		"csrf="+csrf+"&new_password="+url.QueryEscape("correct horse battery"))
+		"csrf="+csrf+"&current_password="+url.QueryEscape(adminDefaultPassword)+
+			"&new_password="+url.QueryEscape("correct horse battery"))
 	if !strings.Contains(statusLine(resp), " 303 ") {
 		t.Fatalf("password change = %q %q", statusLine(resp), respBody(resp))
 	}
@@ -143,7 +150,7 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 		t.Fatalf("secret login page = %q", respBody(resp))
 	}
 	resp = driftRespond(t, s, "POST", secret+"/login", "192.0.2.40:1", nil,
-		"password="+url.QueryEscape("correct horse battery"))
+		"password="+url.QueryEscape(adminDefaultPassword))
 	cookie = adminCookieFrom(t, resp)
 	resp = driftRespond(t, s, "GET", secret, "192.0.2.40:1",
 		map[string]string{"Cookie": cookie}, "")
@@ -162,7 +169,7 @@ func TestAdminDualDoorsAndSave(t *testing.T) {
 	csrf = adminCSRF(t, resp)
 	resp = driftRespond(t, s, "POST", secret+"/save", "192.0.2.40:1",
 		map[string]string{"Cookie": cookie},
-		"csrf="+csrf+"&TUNNEL_ENABLE=1&TUNNEL_SECRET="+url.QueryEscape("tok-secret-value"))
+		"csrf="+csrf+"&TUNNEL_ENABLE=1&TUNNEL_SECRET="+url.QueryEscape("tok-secret-value")+"&PUBLIC_HOST=tunnel.example.com")
 	if !strings.Contains(statusLine(resp), " 303 ") {
 		t.Fatalf("relay save = %q %q", statusLine(resp), respBody(resp))
 	}

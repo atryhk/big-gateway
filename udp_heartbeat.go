@@ -61,8 +61,23 @@ func (s *runtimeState) udpHeartbeatWanted() bool {
 	}
 	// HY2 desired but degraded (no certificate / bind ladder
 	// exhausted): the port is free and the heartbeat should answer.
-	built, _, liveUDP, _, _ := s.engineActual()
-	return built && !liveUDP
+	// Only once the engine build for THIS form has settled, though:
+	// while a rebuild is pending/running (desired form ahead of the
+	// built form) binding here steals the port from the incoming
+	// HY2, its bind then fails, and the watcher kept the heartbeat
+	// forever -- HY2 never self-healed (bug-hunt P0-5).
+	r := s.reach()
+	r.mu.Lock()
+	built, liveUDP := r.engineBuilt, r.liveUDP
+	settled := built && r.engineForm.runUDP && !r.rebuildPending
+	r.mu.Unlock()
+	if !settled || liveUDP {
+		return false
+	}
+	s.mu.RLock()
+	busy := s.argoRebuildBusy
+	s.mu.RUnlock()
+	return !busy
 }
 
 // syncUDPHeartbeat converges the listener to the wanted state. It is

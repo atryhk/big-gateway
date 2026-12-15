@@ -397,13 +397,21 @@ func atomicWrite0600(path string, body []byte) error {
 // it is never silent either -- a stale backup quietly stops being
 // the last generation, and the operator log must say so.
 func backupStateFile(path string) {
+	backupStateFileWarn(path, operatorWarnf)
+}
+
+// backupStateFileWarn is backupStateFile with a caller-supplied
+// warning sink: callers holding s.mu must collect warnings and emit
+// them after unlocking (operatorWarnf re-reads env under a read
+// lock and would self-deadlock against the held write lock).
+func backupStateFileWarn(path string, warnf func(string, ...interface{})) {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) == 0 {
-		operatorWarnf("could not read %s to refresh its backup; backup may be stale", filepath.Base(path))
+		warnf("could not read %s to refresh its backup; backup may be stale", filepath.Base(path))
 		return
 	}
 	if err := atomicWrite0600(path+".bak", raw); err != nil {
-		operatorWarnf("could not write backup %s (%v); backup may be stale", filepath.Base(path)+".bak", err)
+		warnf("could not write backup %s (%v); backup may be stale", filepath.Base(path)+".bak", err)
 	}
 }
 

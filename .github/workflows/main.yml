@@ -41,6 +41,7 @@ on:
       - 'tools/check_recovery.py'
       - 'tools/check_thin_launcher.py'
       - 'tools/check_workflow_paths.py'
+      - 'tools/check_workflow_secrets.py'
       - 'tools/check_tls_not_rate_limited.py'
       - 'tools/check_woff2.py'
       - 'tools/check_woff2_boot.py'
@@ -81,15 +82,15 @@ on:
       - 'tools/zeroize.c'
       - 'tools/zstd_trace_stub.c'
   workflow_dispatch:
+    # 秘密绝不走 dispatch 输入：输入会编译进产物并随公开 pack 发布，
+    # 且在 run 页面可见。隧道/TG/订阅凭据只在面板环境变量或控制台里填。
+    # 手动构建只产 artifact、不发布（release job 只认 push 事件）。
     inputs:
       enable_argo:
         description: "Enable the relay tunnel; on by default. Uncheck to keep every outbound connection pointed at this deployment."
         required: false
         type: boolean
         default: true
-      argo_auth:
-        description: "固定 Argo 隧道 token；留空 = 临时 Argo（quick tunnel）"
-        required: false
       argo_domain:
         description: "固定 Argo 隧道域名；留空 = 临时 Argo 自动分配"
         required: false
@@ -105,26 +106,14 @@ on:
       sub_path:
         description: "订阅路径；留空 = 内置默认"
         required: false
-      sub_token:
-        description: "订阅访问 token；留空 = 不启用"
-        required: false
-      tg_chat_id:
-        description: "Telegram chat ID；留空 = 使用内置默认"
-        required: false
-      tg_bot_token:
-        description: "Telegram bot token；留空 = 使用内置默认"
-        required: false
       hard_literals:
         description: "加密 Go 字面量（体积约 3 倍，小内存机器慎开）"
         required: false
         type: boolean
         default: false
-      advanced_json:
-        description: "高级覆盖 JSON；不懂请留空（可填 CFIP、AS_TAG、TG_NOTIFY）"
-        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -209,6 +198,7 @@ jobs:
           python3 tools/check_no_backdate.py
           python3 tools/check_comments_zh.py
           python3 tools/check_workflow_paths.py
+          python3 tools/check_workflow_secrets.py
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -414,14 +404,9 @@ jobs:
       - name: Prepare build defaults
         env:
           IN_ENABLE_ARGO: ${{ inputs.enable_argo }}
-          IN_ARGO_AUTH: ${{ inputs.argo_auth }}
           IN_ARGO_DOMAIN: ${{ inputs.argo_domain }}
           IN_ARGO_PROTOCOL: ${{ inputs.argo_protocol }}
           IN_SUB_PATH: ${{ inputs.sub_path }}
-          IN_SUB_TOKEN: ${{ inputs.sub_token }}
-          IN_TG_CHAT_ID: ${{ inputs.tg_chat_id }}
-          IN_TG_BOT_TOKEN: ${{ inputs.tg_bot_token }}
-          IN_ADVANCED_JSON: ${{ inputs.advanced_json }}
         run: |
           set -euo pipefail
           python3 - >> "$GITHUB_ENV" <<'PY'
@@ -430,25 +415,12 @@ jobs:
           def s(k):
               return (str(g(k) or "")).strip()
 
-          # The keys below are the names the runtime reads, not the names shown
-          # in the workflow form.
-          #
-          # The form keeps argo_auth / sub_path / tg_chat_id because those are
-          # what an operator types into; the runtime reads TUNNEL_SECRET /
-          # API_PATH / NOTIFY_CHAT. Renaming the runtime's variables without
-          # this mapping silently discarded every build option -- the value went
-          # into buildDefaults under a key nothing ever looked up, and the
-          # compiled defaults took over.
-          #
-          # Form label -> runtime key:
+          # 表单只剩非秘密项；秘密（隧道凭据/TG/订阅 token）不进构建，
+          # 只在运行时环境变量或控制台里设置，绝不编译进公开产物。
           #   enable_argo   -> OFFLINE_MODE   (only when unchecked)
-          #   argo_auth     -> TUNNEL_SECRET
           #   argo_domain   -> PUBLIC_HOST
           #   argo_protocol -> CDN_PROTOCOL
           #   sub_path      -> API_PATH
-          #   sub_token     -> ACCESS_TOKEN
-          #   tg_chat_id    -> NOTIFY_CHAT
-          #   tg_bot_token  -> NOTIFY_TOKEN
           vals = {}
           argo = s("IN_ENABLE_ARGO").lower()
           if argo == "false":
@@ -461,30 +433,14 @@ jobs:
               vals["TUNNEL_ENABLE"] = "1"
 
           pairs = {
-              "IN_ARGO_AUTH": "TUNNEL_SECRET",
               "IN_ARGO_DOMAIN": "PUBLIC_HOST",
               "IN_ARGO_PROTOCOL": "CDN_PROTOCOL",
               "IN_SUB_PATH": "API_PATH",
-              "IN_SUB_TOKEN": "ACCESS_TOKEN",
-              "IN_TG_CHAT_ID": "NOTIFY_CHAT",
-              "IN_TG_BOT_TOKEN": "NOTIFY_TOKEN",
           }
           for src, dst in pairs.items():
               if s(src):
                   vals[dst] = s(src)
 
-          # advanced_json is passed through as-is so an operator can set
-          # anything the runtime reads, including keys with no form field. The
-          # old key names still work: getEnv falls back to them.
-          adv = s("IN_ADVANCED_JSON")
-          if adv:
-              try:
-                  extra = json.loads(adv)
-                  if isinstance(extra, dict):
-                      for k, v in extra.items():
-                          vals[str(k)] = str(v)
-              except Exception:
-                  pass
           if vals:
               blob = base64.b64encode(json.dumps(vals).encode()).decode()
               print("BUILD_DEFAULTS_B64=" + blob)
@@ -1399,8 +1355,13 @@ jobs:
     # `enable_argo` only sets the compiled default for TUNNEL_ENABLE. A
     # no-tunnel build is the normal case now -- the tunnel is opt-in -- so
     # gating the release on it would mean nothing ever shipped.
+    # 只发布 push 构建：手动 dispatch 是定制构建，产物只留 artifact，
+    # 绝不覆盖公开 latest/pack（秘密输入已删，这里再加一道事件门）。
     if: >-
-      github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:

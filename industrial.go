@@ -43,6 +43,13 @@ func zeroizeBytes(b []byte) {
 // current token, or previous token inside its grace window.
 // A honeypot hit is reported and never accepted.
 func (s *runtimeState) subTokenAccepted(tok string) bool {
+	// Honeypot first, even with no ACCESS_TOKEN set and even if
+	// the operator mistakenly set both to the same value: a
+	// presented decoy is the signal, and accepting it as the real
+	// token (or as an open subscription) silences the alarm.
+	if s.checkHoneypot(tok) {
+		return false
+	}
 	want := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", ""))
 	if want == "" {
 		return true
@@ -56,22 +63,37 @@ func (s *runtimeState) subTokenAccepted(tok string) bool {
 			return true
 		}
 	}
-	s.checkHoneypot(tok)
 	return false
 }
 
-func (s *runtimeState) checkHoneypot(tok string) {
+// checkHoneypot reports whether tok is the decoy. Alerts are
+// debounced on the same 10-minute window as rotation: a flood of
+// hits must not flood Telegram (or stamp a timing fingerprint of
+// one outbound alert per 404).
+func (s *runtimeState) checkHoneypot(tok string) bool {
 	hp := strings.TrimSpace(s.getEnv("HONEYPOT_TOKEN", ""))
-	if hp == "" || tok == "" {
-		return
+	if hp == "" || tok == "" || !s.tokenOK(tok, hp) {
+		return false
 	}
-	if s.tokenOK(tok, hp) {
-		consoleLogPush("[warn] 安全告警：诱饵凭据被使用，疑似未授权读取，已自动轮换")
-		rotated := s.rotateOnHoneypot(time.Now())
-		if s.tgNotifyEnabled() {
+	now := time.Now()
+	consoleLogPush("[warn] 安全告警：诱饵凭据被使用，疑似未授权读取，已自动轮换")
+	rotated := s.rotateOnHoneypot(now)
+	if s.tgNotifyEnabled() {
+		s.honeypotMu.Lock()
+		alert := s.lastHoneypotAlert.IsZero() ||
+			now.Sub(s.lastHoneypotAlert) >= honeypotDebounce
+		if alert {
+			s.lastHoneypotAlert = now
+			s.honeypotSuppressed = 0
+		} else {
+			s.honeypotSuppressed++
+		}
+		s.honeypotMu.Unlock()
+		if alert {
 			go s.notifyHoneypot(rotated)
 		}
 	}
+	return true
 }
 
 // --- Auto-rotation on a honeypot hit -----------------------------------

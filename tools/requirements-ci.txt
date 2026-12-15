@@ -18,9 +18,10 @@
 #   pyyaml       check_workflow_paths.py (workflow path-filter replay)
 #
 # Install: python3 -m pip install --quiet -r tools/requirements-ci.txt
-zstandard
-pillow
-brotli
-fonttools
-cryptography
-pyyaml
+# 钉死版本：浮动依赖会让 CI 在无人改代码时自己变红/变行为。
+zstandard==0.23.0
+pillow==10.4.0
+brotli==1.1.0
+fonttools==4.53.1
+cryptography==43.0.3
+pyyaml==6.0.2

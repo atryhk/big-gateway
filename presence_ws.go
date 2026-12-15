@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -107,6 +108,32 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	st := s.driftState()
 	st.socketJoined()
 	defer st.socketLeft()
+	// Server ping every 30s: browsers do not ping on their own,
+	// so a silent join used to hit the 90s read deadline and drop
+	// (and the client never reconnected). Pong/any frame extends.
+	done := make(chan struct{})
+	defer close(done)
+	var writeMu sync.Mutex
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+				err := writeWSFrame(conn, 9, nil)
+				_ = conn.SetWriteDeadline(time.Time{})
+				writeMu.Unlock()
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 	if conn.RemoteAddr() != nil {
 		s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", 101)
 	}
@@ -119,15 +146,20 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		}
 		switch opcode {
 		case 8: // close: echo once, then end
+			writeMu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_ = writeWSFrame(conn, 8, payload)
+			writeMu.Unlock()
 			return
 		case 9: // ping -> pong, same payload
+			writeMu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if err := writeWSFrame(conn, 10, payload); err != nil {
+			err := writeWSFrame(conn, 10, payload)
+			_ = conn.SetWriteDeadline(time.Time{})
+			writeMu.Unlock()
+			if err != nil {
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Time{})
 		default:
 			// Join/telemetry and pong: silent, as the about page says.
 		}
