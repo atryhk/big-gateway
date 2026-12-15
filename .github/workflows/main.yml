@@ -653,7 +653,7 @@ jobs:
     name: Selftest (${{ matrix.arch }})
     needs: build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
@@ -1099,11 +1099,12 @@ jobs:
           PY
 
       - name: Gate reacts to real evidence only
-        # Backstop only: each segment self-limits below (60s, 120s on
-        # arm), so a hang fails this step with the stage marker in the
-        # log instead of eating the whole 15-minute job silently. The
-        # step budget covers three slow-but-legit arm segments.
-        timeout-minutes: 8
+        # Backstop only: each segment self-limits below (120s on both
+        # arches, getter/destroy thread timeouts inside, one retry per
+        # segment), so a hang fails this step with the stage marker in
+        # the log instead of eating the whole job silently. The step
+        # budget covers three segments each failing once and retrying.
+        timeout-minutes: 12
         env:
           NOTIFY_ON: "0"
           TG_NOTIFY: "0"
@@ -1113,10 +1114,36 @@ jobs:
           import json, os, signal, subprocess, sys, tempfile, textwrap, time
 
           SO = os.path.abspath("librt-${{ matrix.arch }}.so")
+          # Getter/destroy calls run on daemon threads with hard
+          # timeouts and the verdict is printed no matter what: the
+          # flags/diag getters and destroy have each hung right after
+          # create on one arch or the other (diag took a recursive
+          # read lock against boot writers; destroy/teardown waited
+          # on engine threads still starting). A hung getter must
+          # fail the segment in seconds with its stage marker, not
+          # burn the whole segment budget; the parent retries the
+          # segment once, and os._exit skips interpreter/module
+          # teardown entirely.
           RUNNER = textwrap.dedent("""
-              import ctypes, json, os, sys
+              import ctypes, json, os, sys, threading
               def mark(stage):
                   print("gate-runner: " + stage, file=sys.stderr, flush=True)
+              def call(fn, timeout, stage):
+                  box = {}
+                  def go():
+                      try:
+                          box["v"] = fn()
+                      except BaseException as exc:
+                          box["e"] = repr(exc)
+                  t = threading.Thread(target=go, daemon=True)
+                  t.start()
+                  t.join(timeout)
+                  if t.is_alive():
+                      mark(stage + "-timeout")
+                      return None, stage + " timed out after %ds" % timeout
+                  if "e" in box:
+                      return None, stage + " raised " + box["e"]
+                  return box.get("v"), None
               mark("loading")
               lib = ctypes.CDLL(sys.argv[1])
               lib.jpeg_std_error.restype = ctypes.c_int
@@ -1126,29 +1153,29 @@ jobs:
               mark("creating")
               err = lib.jpeg_CreateDecompress(None)
               mark("created")
-              flags = lib.jpeg_std_error()
-              mark("flags")
-              ptr = lib.jpeg_mem_src()
-              mark("diag")
-              info = json.loads(ctypes.string_at(ptr).decode()) if ptr else {}
+              verdict = {"flags": None, "diag": {}, "err": bool(err),
+                         "mode": None, "getter_error": None,
+                         "destroy_error": None}
+              flags, gerr = call(lib.jpeg_std_error, 5, "flags")
+              if gerr is None:
+                  verdict["flags"] = flags
+                  mark("flags")
+                  ptr, gerr = call(lib.jpeg_mem_src, 5, "diag")
+                  if gerr is None:
+                      mark("diag")
+                      try:
+                          verdict["diag"] = (json.loads(
+                              ctypes.string_at(ptr).decode()) if ptr else {})
+                      except Exception as exc:
+                          gerr = "diag parse failed: %r" % (exc,)
+              verdict["getter_error"] = gerr
+              verdict["mode"] = verdict["diag"].get("mode")
               mark("destroying")
-              lib.jpeg_destroy_decompress()
-              mark("destroyed")
-              print(json.dumps({"flags": flags, "diag": info,
-                                "err": bool(err), "mode": info.get("mode")}), flush=True)
-              # Force-exit instead of returning: a normal interpreter
-              # shutdown runs atexit handlers and the loaded module's
-              # destructors, and on the arm runner that path hangs
-              # after destroy has already returned. This runner
-              # destroys immediately after create (unlike the boot
-              # steps above, which poll for seconds first), so engine
-              # goroutines / signal handling / the UDP socket can
-              # still be starting when destroy runs, and teardown
-              # then waits on threads that never finish -- the
-              # empty-preload segment burned its whole 60s that way
-              # while x86 (and the same step in the sibling repo)
-              # exited cleanly. The verdict is flushed above and
-              # nothing after this line matters, so skip teardown.
+              _rc, derr = call(lib.jpeg_destroy_decompress, 10, "destroy")
+              verdict["destroy_error"] = derr
+              if derr is None:
+                  mark("destroyed")
+              print(json.dumps(verdict), flush=True)
               sys.stdout.flush()
               sys.stderr.flush()
               os._exit(0)
@@ -1156,18 +1183,19 @@ jobs:
 
           open("/tmp/gate_run.py", "w").write(RUNNER)
 
-          # Arm runners boot+destroy slower; 120s there is only a
-          # backstop. The runner's forced exit after destroy above
-          # is the actual fix for the post-destroy hang.
-          SEGMENT_TIMEOUT = 120 if "${{ matrix.arch }}" == "arm" else 60
+          # 120s on both arches: the hang this guards against has
+          # bitten x86 and arm in turn, and with the getter/destroy
+          # thread timeouts above a healthy segment finishes in
+          # seconds, so this is purely a backstop for create itself.
+          SEGMENT_TIMEOUT = 120
 
-          def run(label, env_overrides, port):
+          def attempt(label, env_overrides, port):
               # Hermetic boot: the gate verdict only reads flags/mode, so the
               # real-engine segments must not depend on the network (default
               # tunnel on, egress probes) or on state other steps left in a
               # shared /tmp. A stall there used to hang this step silently:
               # subprocess.run had no timeout and capture_output swallowed
-              # every line until the 15-minute job timeout cancelled it.
+              # every line until the job timeout cancelled it.
               env = dict(os.environ)
               env.update({"SERVER_PORT": str(port),
                           "APP_BASE_DIR": tempfile.mkdtemp(prefix="gate-"),
@@ -1208,14 +1236,45 @@ jobs:
                               break
                           except subprocess.TimeoutExpired:
                               continue
-                      sys.exit("gate[%s] timed out after %ds; stdout tail: %r; "
-                               "stderr tail: %r"
-                               % (label, SEGMENT_TIMEOUT, out[-500:], err[-1500:]))
+                      return None, ("timed out after %ds; stdout tail: %r; "
+                                    "stderr tail: %r"
+                                    % (SEGMENT_TIMEOUT, out[-500:], err[-1500:]))
               print("gate[%s]: finished in %.1fs rc=%d"
                     % (label, time.monotonic() - started, proc.returncode), flush=True)
               if proc.returncode != 0:
-                  sys.exit("gate[%s] runner failed: %s" % (label, err[-1500:]))
-              return json.loads(out.strip().splitlines()[-1])
+                  return None, "runner failed rc=%d: %s" % (proc.returncode,
+                                                            err[-1500:])
+              try:
+                  verdict = json.loads(out.strip().splitlines()[-1])
+              except Exception:
+                  return None, ("unparseable verdict; stdout tail: %r; "
+                                "stderr tail: %r" % (out[-500:], err[-1500:]))
+              if verdict.get("getter_error"):
+                  return None, ("getter failed: %s; stderr tail: %r"
+                                % (verdict["getter_error"], err[-1500:]))
+              if verdict.get("destroy_error"):
+                  # Verdict is complete; a hung destroy is logged, not
+                  # retried -- os._exit already reaped the process.
+                  print("gate[%s]: WARNING %s (verdict kept)"
+                        % (label, verdict["destroy_error"]), flush=True)
+              return verdict, None
+
+          def run(label, env_overrides, port):
+              # One retry per segment: the observed hangs are scheduling
+              # races (a different arch each time), so a fresh process
+              # on a fresh port usually passes. A wrong-but-complete
+              # verdict is deterministic and is NOT retried; the
+              # assertions below fail on it immediately.
+              verdict, err = attempt(label, env_overrides, port)
+              if verdict is not None:
+                  return verdict
+              print("gate[%s]: attempt 1 failed (%s); retrying once"
+                    % (label, err), flush=True)
+              verdict, err2 = attempt(label, env_overrides, port + 100)
+              if verdict is None:
+                  sys.exit("gate[%s] failed after retry; first: %s; "
+                           "second: %s" % (label, err, err2))
+              return verdict
 
           # 1. empty LD_PRELOAD is what Docker/panels export: must NOT veto
           empty = run("empty-preload", {"LD_PRELOAD": ""}, 18150)

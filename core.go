@@ -4507,6 +4507,14 @@ func (s *runtimeState) diagMap() map[string]interface{} {
 	// takes it as well, and a nested read lock can stall behind a writer.
 	subTokenSet := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", "")) != ""
 	tgReady := s.tgNotifyEnabled()
+	// reachDiag re-enters s.mu.RLock (currentForm / ingressCandidate /
+	// getEnv), so it must run before the read lock below, not inside
+	// the map literal: a recursive RLock blocks forever once a writer
+	// is queued, and boot goroutines queue s.mu.Lock constantly
+	// (refreshSubscription, serverIP, connector loop). That wedged
+	// diag -- and every writer behind it -- right after create, on
+	// whichever arch lost the race (CI gate runner hang).
+	reach := s.reachDiag()
 	// Runtime figures for the tuning fields below. ReadMemStats is a
 	// stop-the-world snapshot, which is fine here: diag is an operator
 	// probe, never on the connection path. Done before the state lock
@@ -4560,7 +4568,7 @@ func (s *runtimeState) diagMap() map[string]interface{} {
 	// must redact these two fields first.
 	return map[string]interface{}{
 		"running":  s.running,
-		"reach":    s.reachDiag(),
+		"reach":    reach,
 		"port":     s.port,
 		"api_path": s.subPath,
 		"uuid":     s.uuid,
