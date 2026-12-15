@@ -259,8 +259,8 @@ def _spectate():
     return body
 
 
-# Gallery: arena scenes and wallpapers drawn in code as real PNGs
-# (same library as the engine face; bytes counted honestly).
+# 图库：竞技场场景与壁纸，代码现场绘制为真 PNG
+# （与引擎面同一图库，字节如实计数）。
 GALLERY_ITEMS = [
     ("arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11),
     ("falcon-run", "Falcon run", "scene", 480, 640, 23),
