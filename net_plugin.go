@@ -301,8 +301,14 @@ func (m *netManager) watchSnapshot(runID int) (netPlugin, bool) {
 // registration (>2min) must still publish when it lands. The
 // watch ends only when this run is superseded (off/restart) or
 // the connector stops.
+// Poll cadence for watchHost; vars so tests can shrink them.
+var (
+	watchPollFast = 2 * time.Second
+	watchPollSlow = 10 * time.Second
+)
+
 func (m *netManager) watchHost(runID int) {
-	published := false
+	publishedHost := ""
 	for {
 		plugin, current := m.watchSnapshot(runID)
 		if !current || plugin == nil {
@@ -319,25 +325,26 @@ func (m *netManager) watchHost(runID int) {
 			m.applyMu.Unlock()
 			return
 		}
-		if !published {
-			if host := strings.TrimSpace(plugin.host()); host != "" {
-				m.applyMu.Lock()
-				if m.running && m.runID == runID {
-					_ = envSet("PUBLIC_HOST", host)
-					m.setLinkFail("")
-					m.s.refreshSubscription()
-					published = true
-				}
-				m.applyMu.Unlock()
-				if !published {
-					return
-				}
+		// A quick tunnel that reconnects registers a NEW hostname
+		// under the same run: republish whenever the host changes,
+		// or the subscription keeps pointing at the dead domain.
+		if host := strings.TrimSpace(plugin.host()); host != "" && host != publishedHost {
+			m.applyMu.Lock()
+			if m.running && m.runID == runID {
+				_ = envSet("PUBLIC_HOST", host)
+				m.setLinkFail("")
+				m.s.refreshSubscription()
+				publishedHost = host
+			}
+			m.applyMu.Unlock()
+			if publishedHost != host {
+				return
 			}
 		}
-		if published {
-			time.Sleep(10 * time.Second)
+		if publishedHost != "" {
+			time.Sleep(watchPollSlow)
 		} else {
-			time.Sleep(2 * time.Second)
+			time.Sleep(watchPollFast)
 		}
 	}
 }

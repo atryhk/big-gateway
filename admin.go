@@ -1340,11 +1340,13 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	_, secretChanged := updates["TUNNEL_SECRET"]
 	_, hostChanged := updates["PUBLIC_HOST"]
 	relayRestart := secretChanged || hostChanged
-	if relayToggled && relayOn && reachTunnelModeOff(s) {
+	if _, modeChosen := updates["TUNNEL_MODE"]; relayToggled && relayOn && !modeChosen && reachTunnelModeOff(s) {
 		// TUNNEL_MODE=off from the panel environment has no
 		// console field on this variant: an explicit console
 		// toggle-on is the escape hatch, recorded as a
-		// console-owned empty tombstone that wins over env.
+		// console-owned empty tombstone that wins over env. An
+		// explicit TUNNEL_MODE in this same save (e.g. fixed)
+		// must never be overwritten by the tombstone.
 		updates["TUNNEL_MODE"] = ""
 	}
 	relaySaved := relayToggled || relayRestart

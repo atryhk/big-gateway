@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -9,16 +10,28 @@ import (
 )
 
 type fakeNetPlugin struct {
-	started int
-	stopped int
-	hostVal string
+	mu       sync.Mutex
+	started  int
+	stopped  int
+	hostVal  string
 	stateVal string
 }
 
 func (f *fakeNetPlugin) start(origin string) int { f.started++; return 0 }
 func (f *fakeNetPlugin) stop() int               { f.stopped++; return 0 }
-func (f *fakeNetPlugin) host() string            { return f.hostVal }
+func (f *fakeNetPlugin) setHost(h string) {
+	f.mu.Lock()
+	f.hostVal = h
+	f.mu.Unlock()
+}
+func (f *fakeNetPlugin) host() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostVal
+}
 func (f *fakeNetPlugin) state() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.stateVal != "" {
 		return f.stateVal
 	}
