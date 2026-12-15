@@ -8,6 +8,28 @@ import (
 	"testing"
 )
 
+// tempDirRetry 与 t.TempDir 等价，但清理时容忍偶发的
+// "unlinkat ... bad file descriptor"（CI 上全量套件里偶发，
+// 目录本身已删或 fd 被并发回收时 RemoveAll 报错会把用例判失败）。
+func tempDirRetry(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "driftline-lowmem-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for i := 0; i < 5; i++ {
+			if err := os.RemoveAll(dir); err == nil {
+				return
+			}
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				return
+			}
+		}
+	})
+	return dir
+}
+
 // --- 128 MB 专用档的开关与数值 ------------------------------------------
 
 func TestLowMemWantedByCgroup(t *testing.T) {
@@ -100,7 +122,7 @@ func TestLowMemBuffers(t *testing.T) {
 func TestTuneRuntimeAppliesLowMem(t *testing.T) {
 	defer func(prev bool) { lowMemMode = prev }(lowMemMode)
 	// 让 cgroup 读到一个固定值：测试用的假目录。
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	if err := os.WriteFile(dir+"/memory.max", []byte("134217728\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +174,7 @@ func TestTuneRuntimeLowMemWithoutCgroupLimit(t *testing.T) {
 
 	// 空的假 cgroup 树 + 不存在的 proc 文件：limit 必然读成 0，
 	// 不受跑测试这台机器的真实 cgroup 影响。
-	dir := t.TempDir()
+	dir := tempDirRetry(t)
 	prevRoot, prevProc := cgroupRoot, procSelfCgroup
 	cgroupRoot, procSelfCgroup = dir, filepath.Join(dir, "no-such-proc-file")
 	defer func() { cgroupRoot, procSelfCgroup = prevRoot, prevProc }()
@@ -249,7 +271,7 @@ func TestCgroupAncestorDirs(t *testing.T) {
 // 嵌套 cgroup：根上是 max、切片层有限额时，限额必须被读到。
 // 这是旧实现漏掉的形状，也是"有的服务器起不来"的主因之一。
 func TestCgroupLimitsNested(t *testing.T) {
-	root := t.TempDir()
+	root := tempDirRetry(t)
 	leaf := filepath.Join(root, "slice", "container")
 	if err := os.MkdirAll(leaf, 0o755); err != nil {
 		t.Fatal(err)
@@ -283,7 +305,7 @@ func TestCgroupLimitsNested(t *testing.T) {
 
 // v1 形状：memory/cpu 控制器各自的嵌套路径。
 func TestCgroupLimitsV1Nested(t *testing.T) {
-	root := t.TempDir()
+	root := tempDirRetry(t)
 	memLeaf := filepath.Join(root, "memory", "docker", "abc")
 	cpuLeaf := filepath.Join(root, "cpu", "docker", "abc")
 	for _, d := range []string{memLeaf, cpuLeaf} {
