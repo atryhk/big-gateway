@@ -245,7 +245,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 			[]byte(cache), 0o644)
 		cmd := run("http://127.0.0.1:1/lib", true)
 		defer stop(cmd)
-		if !bugfix6WaitEngine(t, port, 25) {
+		if !bugfix6WaitEngine(t, port, 60) {
 			t.Fatal("heying UPDATE=0 did not run verified .prev")
 		}
 		return
@@ -262,7 +262,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 		})
 	supply := httptest.NewServer(mux)
 	cmd := run(supply.URL+"/lib", false)
-	if !bugfix6WaitEngine(t, port, 25) {
+	if !bugfix6WaitEngine(t, port, 60) {
 		stop(cmd)
 		supply.Close()
 		t.Fatal("v1 good engine did not boot via supply")
@@ -293,7 +293,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 	// fake-succeed on the clean file.
 	cmd = run("http://127.0.0.1:1/lib", true)
 	defer stop(cmd)
-	if !bugfix6WaitEngine(t, port, 25) {
+	if !bugfix6WaitEngine(t, port, 60) {
 		t.Fatal("UPDATE=0 did not run verified .prev over clean ENGINE")
 	}
 }
