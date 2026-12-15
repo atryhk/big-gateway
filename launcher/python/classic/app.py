@@ -1,6 +1,6 @@
 # 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
 
-UUID = ""  # 节点 UUID；留空按服务器 IP 自动生成，三个节点都用它认身份；想固定就自己填一个
+UUID = ""  # 连接 UUID；留空按服务器 IP 自动生成，三个入口都用它认身份；想固定就自己填一个
 UDP_MASK = "0"  # HY2 UDP 包变换开关，1=开（给 UDP 包做变换），0=关；开变换会关掉 UDP 游戏回包，默认关
 UDP_GAME = ""  # UDP 游戏回包，1=开（游戏端口的 UDP 包有真实回包），0=关；留空默认开
 SIM_PLAYERS = ""  # bot 陪练，1=开（竞技场由 bot 飞行员陪练，真人优先），0=关；留空默认开
@@ -21,7 +21,7 @@ API_PATH_SEED = ""  # 订阅路径的随机种子；留空用默认（zhkarc）
 ACCESS_TOKEN = ""  # 订阅口令；留空=知道地址就能拉订阅（现在就是留空）；填了就只有带对口令才能拉
 TLS_SNI = ""  # REALITY 目标网站域名；留空用默认
 UDP_SNI = ""  # HY2 用的 SNI（同上）；留空用默认
-NODE_PREFIX = ""  # 订阅里三个节点名字前面的前缀；留空用默认
+NODE_PREFIX = ""  # 订阅里三个入口名字前面的前缀；留空用默认
 UDP_LAX = "1"  # HY2 链接宽松模式，1=链接里加 insecure=1（兼容老客户端，但不校验证书指纹）；0=只用指纹校验，更严；默认 1
 UDP_PORT = ""  # HY2 端口；留空=跟主端口用同一个
 TLS_PORT = ""  # REALITY 端口；留空=跟主端口用同一个
@@ -46,7 +46,7 @@ NOTIFY_CHAT = "1461525118"  # 收通知的 Telegram chat ID；跟 token 一起�
 NOTIFY_ON = ""  # 通知总开关，1=开，0=关；留空用默认
 NOTIFY_API = ""  # Telegram API 地址；留空用官方地址
 IP_LOOKUP_ENDPOINTS = ""  # 查本机公网 IP 用的网址；留空用默认
-AS_TAG = ""  # 节点备注里显示的运营商/归属标签；留空自动识别
+AS_TAG = ""  # 入口备注里显示的运营商/归属标签；留空自动识别
 
 # 上面这些名字，按顺序生效。环境里已经有的值不动。
 _SETTINGS_DEFAULTS = (
@@ -361,9 +361,11 @@ def port():
                  "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT",
                  "PORT0", "ALLOCATION_PORT"):
         value = env(name)
-        if value.isdigit() and 1 <= int(value) <= 65535:
+        if value.isascii() and value.isdigit() and len(value) <= 5 \
+                and 1 <= int(value) <= 65535:
             return int(value)
-    if configured.isdigit() and 1 <= int(configured) <= 65535:
+    if configured.isascii() and configured.isdigit() \
+            and len(configured) <= 5 and 1 <= int(configured) <= 65535:
         return int(configured)
     return 3000
 
@@ -437,28 +439,50 @@ def _cgroup_memory_limit():
     return min(limits) if limits else 0
 
 
-def low_mem_active():
-    """这次启动是否走 低内存专用档。
+def _parse_low_mem(raw):
+    """(值, 是否显式)：与核心 parseLowMemRaw 同口径。"""
+    text = (raw or "").strip().lower()
+    if text in ("1", "true", "on", "yes", "y"):
+        return True, True
+    if text in ("0", "false", "off", "no", "n"):
+        return False, True
+    if text.isascii() and text.isdigit() and len(text) <= 9 \
+            and int(text) > 0:
+        return True, True
+    return False, False
 
-    优先级：环境变量 LOW_MEM > 密封配置里的 LOW_MEM > cgroup 限额。
-    写进 .c7 的那个值是为“面板不暴露 cgroup、也不方便改启动命令”的部署准备的：
-    上传的文件里已经带上了开关，不需要再动面板的启动命令。
-    """
-    raw = env("LOW_MEM").lower()
-    if not raw:
-        # RESOURCE_TIER 与核心同口径：strict=128 档、roomy=关；
-        # 控制台保存的档位重启后也要决定拉不拉隧道模块。
-        tier = (env("RESOURCE_TIER")
-                or settings().get("RESOURCE_TIER") or "").lower()
-        if tier in {"strict", "128"}:
-            return True
-        if tier in {"roomy", "full"}:
-            return False
-        raw = (settings().get("LOW_MEM") or "").lower()
-    if raw in {"1", "true", "yes", "on", "y"}:
-        return True
-    if raw in {"0", "false", "no", "off", "n"}:
-        return False
+
+def _parse_tier(raw):
+    text = (raw or "").strip().lower()
+    if text in ("strict", "128"):
+        return True, True
+    if text in ("roomy", "full"):
+        return False, True
+    return False, False
+
+
+def _low_mem_decision():
+    """(开, 是否显式)：环境 LOW_MEM > 环境 RESOURCE_TIER >
+    控制台 LOW_MEM > 控制台 RESOURCE_TIER，与核心同序。
+    环境 LOW_MEM 写了看不懂的值时退回自动，不让控制台值顶替。"""
+    raw = env("LOW_MEM")
+    if raw:
+        return _parse_low_mem(raw)
+    value, explicit = _parse_tier(env("RESOURCE_TIER"))
+    if explicit:
+        return value, True
+    saved = settings()
+    value, explicit = _parse_low_mem(saved.get("LOW_MEM", ""))
+    if explicit:
+        return value, True
+    return _parse_tier(saved.get("RESOURCE_TIER", ""))
+
+
+def low_mem_active():
+    """这次启动是否走低内存专用档（显式决定优先，否则 cgroup）。"""
+    value, explicit = _low_mem_decision()
+    if explicit:
+        return value
     limit = _cgroup_memory_limit()
     return 0 < limit <= LOW_MEM_CEILING
 
@@ -503,6 +527,12 @@ def apply_low_mem():
     隧道模块，那是 小内存机器上最大的一笔一次性开销（下载缓冲 + 解压后的镜像，
     解压后常驻的部分在 GOMEMLIMIT 之外）。
     """
+    value, explicit = _low_mem_decision()
+    if explicit:
+        # 显式决定写回 environ（含关档写 0）：核心与隧道模块
+        # 只认 environ，不写回就会按 cgroup 自己定档、与启动器
+        # 拉不拉隧道模块的决定打架。
+        os.environ["LOW_MEM"] = "1" if value else "0"
     if not low_mem_active():
         return False
     if not os.environ.get("LOW_MEM"):
@@ -513,7 +543,7 @@ def apply_low_mem():
 
 
 def note_low_mem_tunnel_skip():
-    """lowmem 跳过隧道时说清后果，免得 vmess 节点消失得无声无息。"""
+    """lowmem 跳过隧道时说清后果，免得 vmess 入口消失得无声无息。"""
     if low_mem_active() and no_egress() and tunnel_requested():
         print("low-memory profile: tunnel module skipped to fit the small-memory budget; "
               "the vmess node will not appear. Set TUNNEL_ENABLE=1 in "
@@ -621,30 +651,54 @@ def parse_settings(raw):
     return out
 
 
+def _app_base():
+    """核心状态目录：APP_BASE_DIR（环境或文件头）优先，否则脚本目录。
+
+    核心的 settings/relay.want 都在 APP_BASE_DIR 下，启动器只认
+    脚本目录时两边读的不是同一份配置、watcher 也看不见开关文件。
+    """
+    configured = env("APP_BASE_DIR", default=APP_BASE_DIR)
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    return _BASE
+
+
+_SETTINGS_NAMES = ("driftline-settings.dat", "driftline-settings.dat.bak",
+                   ".c7", "config.env", "default.c7")
+
+
+def _settings_candidates():
+    dirs = []
+    for directory in (_app_base(), _BASE):
+        if directory not in dirs:
+            dirs.append(directory)
+    return [os.path.join(d, name) for d in dirs
+            for name in _SETTINGS_NAMES]
+
+
 def settings_path():
     """配置文件应该在的位置，不管它存不存在。"""
-    # 新名优先，写侧已翻转到新名（见 fetch_settings 与核心
-    # envFilePath）；旧名 .c7 只作双读兜底，发布资源存成
-    # default.c7，也认。
-    named = os.path.join(_BASE, "driftline-settings.dat")
-    if os.path.isfile(named):
-        return named
-    path = os.path.join(_BASE, ".c7")
-    if not os.path.isfile(path):
-        alt = os.path.join(_BASE, "default.c7")
-        if os.path.isfile(alt):
-            return alt
-    return path
+    # 候选顺序与核心 bootSettings/envFilePath 对齐：主文件、
+    # .bak、旧名 .c7/config.env、发布包 default.c7；目录先
+    # APP_BASE_DIR 后脚本目录。
+    for candidate in _settings_candidates():
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(_app_base(), "driftline-settings.dat")
 
 
 def settings():
-    """这个脚本旁边的键值配置文件，如果有的话。"""
-    try:
-        with open(settings_path(), "rb") as handle:
-            raw = handle.read()
-    except OSError:
-        return {}
-    return parse_settings(raw)
+    """键值配置文件，如果有的话。第一个能解出非空表的文件说了算。"""
+    for candidate in _settings_candidates():
+        try:
+            with open(candidate, "rb") as handle:
+                raw = handle.read(1 << 20)
+        except OSError:
+            continue
+        parsed = parse_settings(raw)
+        if parsed:
+            return parsed
+    return {}
 
 
 def apply_console_relay_settings():
@@ -673,6 +727,59 @@ def apply_console_relay_settings():
         os.environ.pop("ARGO_DOMAIN", None)
 
 
+_MAX_SETTINGS_BYTES = 1 << 20
+_MAX_MANIFEST_BYTES = 4 << 20
+_MAX_PACK_BYTES = 64 << 20
+
+
+def _open_url(request, timeout):
+    """urlopen，但重定向到不同主机时不转发 Authorization。
+
+    私有包源的 MODULE_TOKEN 只该发给包源自己；CDN 跳转到
+    另一台主机时 urllib 默认把请求头原样带过去，等于把
+    令牌交给跳转目标。
+    """
+    import urllib.parse
+    import urllib.request
+
+    class _StripAuth(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            new = super().redirect_request(req, fp, code, msg,
+                                           headers, newurl)
+            if new is not None and urllib.parse.urlsplit(
+                    newurl).netloc != urllib.parse.urlsplit(
+                    req.full_url).netloc:
+                new.remove_header("Authorization")
+            return new
+
+    opener = urllib.request.build_opener(_StripAuth)
+    return opener.open(request, timeout=timeout)
+
+
+def _read_capped(response, cap, label):
+    """最多读 cap+1 字节，超限抛错；Content-Length 对不上也抛错
+    （截断的下载不能当完整包落盘）。"""
+    declared = response.headers.get("Content-Length")
+    chunks, total = [], 0
+    while True:
+        chunk = response.read(min(256 << 10, cap + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > cap:
+            raise OSError("%s too large" % label)
+    if declared is not None:
+        try:
+            want = int(declared)
+        except ValueError:
+            want = -1
+        if want >= 0 and total != want:
+            raise OSError("%s truncated (%d of %d bytes)"
+                          % (label, total, want))
+    return b"".join(chunks)
+
+
 def fetch_settings():
     """本地什么都没有时，下载一次配置文件。
 
@@ -680,6 +787,8 @@ def fetch_settings():
     副本写在启动器旁边，下次启动就不用再下，而且写下去的是密封后的内容，
     不是密钥本身。
     """
+    if _no_egress_hard():
+        return {}  # 离线模式不出网：本地没有就按没有处理
     try:
         url = pack_url(SETTINGS_ASSET)
     except Exception:
@@ -687,9 +796,14 @@ def fetch_settings():
     try:
         import urllib.request
 
-        request = urllib.request.Request(url, headers={"User-Agent": "curl/8.4.0"})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            blob = response.read()
+        headers = {"User-Agent": "curl/8.4.0"}
+        token = env(_m("MODULE_TOKEN"))
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        request = urllib.request.Request(url, headers=headers)
+        with _open_url(request, timeout=20) as response:
+            blob = _read_capped(response, _MAX_SETTINGS_BYTES,
+                                "settings")
     except Exception:
         return {}
     # 密封配置也对一下哈希：对不上就当没拿到（和解析失败同一处理），
@@ -699,6 +813,18 @@ def fetch_settings():
     out = parse_settings(blob)
     if not out:
         return {}
+    # 已有本地设置（thin 控制台存的）且本地无 CODEC_KEY 时，
+    # 拉取的分发配置只在内存里供本次取钥，绝不覆盖本地文件：
+    # 覆盖会把控制台设置整表换成分发默认值。拉取件本身无钥
+    # 时覆盖更是纯损失，同样不写。只有本地为空、或本地与
+    # 拉取都带钥（轮换恢复路径）才落盘。代价声明：无钥本地
+    # 设置的部署每次启动都要重新拉取取钥，离线时起不来——
+    # 这正是它此前靠覆盖本地设置换来的，取舍选保设置。
+    existing = settings()
+    if existing and not (
+            (existing.get("CODEC_KEY") or existing.get("MODULE_KEY"))
+            and (out.get("CODEC_KEY") or out.get("MODULE_KEY"))):
+        return out
     # 写侧翻转：只写新名 driftline-settings.dat，写成功后删旧名
     # .c7/default.c7。密钥轮换时旧副本留一份下次还会错配，且
     # 编号碎片形状本就不该长期留在部署目录。双读已发过一个
@@ -707,7 +833,8 @@ def fetch_settings():
     try:
         # 创建时就定 0600：含密钥材料的配置与状态文件同级，
         # 不靠 umask 落成全员可读。
-        fd = os.open(os.path.join(_BASE, "driftline-settings.dat"),
+        fd = os.open(os.path.join(_app_base(),
+                                  "driftline-settings.dat"),
                      os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.fchmod(fd, 0o600)
@@ -719,11 +846,12 @@ def fetch_settings():
     except OSError:
         pass
     if wrote:
-        for name in (".c7", "default.c7"):
-            try:
-                os.remove(os.path.join(_BASE, name))
-            except OSError:
-                pass
+        for name in (".c7", "config.env", "default.c7"):
+            for directory in {_app_base(), _BASE}:
+                try:
+                    os.remove(os.path.join(directory, name))
+                except OSError:
+                    pass
     return out
 
 
@@ -770,17 +898,22 @@ def _unseal(raw, label, prefix):
     return _unseal_blob(blob, label)
 
 
+def _valid_key(raw):
+    return len(raw or "") == 64 and all(
+        c in "0123456789abcdefABCDEF" for c in raw)
+
+
 def module_key():
     raw = env(_m("MODULE_KEY"), _r("TU9EVUxFX0tFWV9IRVg="), default=MODULE_KEY)
-    if len(raw) != 64:
+    if not _valid_key(raw):
         local = settings()
         raw = local.get("CODEC_KEY", "") or local.get("MODULE_KEY", "")
-    if len(raw) != 64:
+    if not _valid_key(raw):
         # 本地没有：下载分发包跟模块一起发布的密封配置文件。只上传启动器的
         # 部署只在第一次启动时走这条路。
         fetched = fetch_settings()
         raw = fetched.get("CODEC_KEY", "") or fetched.get("MODULE_KEY", "")
-    if len(raw) != 64:
+    if not _valid_key(raw):
         return b""
     try:
         return bytes.fromhex(raw)
@@ -1422,7 +1555,7 @@ def map_module(staged):
         # 再 dlopen("/proc/self/fd/N")；glibc 的 dlopen 按路径字符串缓存
         # 已加载对象——外层 fd 一关，内层 memfd 就重用同一个 fd 号，
         # dlopen 直接返回外层 loader 的句柄，dlsym(rt0~rt3) 得 NULL →
-        # 解码失败 → 退化成 decoy（订阅 404），且没有任何报错。
+        # 解码失败 → 退化成只剩封面页（订阅 404），且没有任何报错。
         # fd 留着不关：建的时候带了 MFD_CLOEXEC，不会漏进子进程；
         # 进程退出时内核自动回收。两个 fd 占着对常驻进程毫无影响。
     path = staged.get("path", "")
@@ -1678,9 +1811,12 @@ class Refused(Exception):
 
 def _pack_base():
     """分发包的根地址（lib 目录），不带末尾斜杠。"""
-    base = env(_m("MODULE_URL"), _r("RkVUQ0hfTU9EX1VSTA=="), default=DEFAULT_PACK_URL)
+    base = env(_m("MODULE_URL"), _r("RkVUQ0hfTU9EX1VSTA=="))
     if not base:
+        # 密封配置里的镜像地址要排在内置默认之前，否则永远轮不到它。
         base = settings().get("CODEC_URL", "") or settings().get("MODULE_URL", "")
+    if not base:
+        base = DEFAULT_PACK_URL
     return base.rstrip("/") if base else ""
 
 
@@ -1725,6 +1861,8 @@ def _fetch_manifest(refresh=False):
         return _manifest_cache
     _manifest_loaded = True
     _manifest_cache = None
+    if _no_egress_hard():
+        return None  # 离线模式不出网，本地包按旧行为信任
     url = pack_manifest_url()
     if not url:
         return None
@@ -1736,8 +1874,10 @@ def _fetch_manifest(refresh=False):
         if token:
             headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=15) as response:
-            data = json.loads(response.read().decode("utf-8"))
+        with _open_url(request, timeout=15) as response:
+            data = json.loads(_read_capped(
+                response, _MAX_MANIFEST_BYTES,
+                "assets manifest").decode("utf-8"))
         out = {}
         for item in data.get("assets", []):
             if isinstance(item, dict) and item.get("name") and item.get("sha256"):
@@ -1910,6 +2050,14 @@ def adopt(name):
     """
     work = data_dir()
     current = os.path.join(work, disk_name(name))
+    if os.path.isdir(current):
+        # dest 被目录占位：空目录直接清掉让下载落盘；非空目录
+        # 不是我们的文件，明说不删，免得 replace 失败重试到死。
+        try:
+            os.rmdir(current)
+        except OSError:
+            raise OSError("%s is a directory; remove it and restart"
+                          % current)
     stale_names = []
     for candidate in _LEGACY_DISK_NAMES.get(name, ()) + (name,):
         if candidate and candidate != disk_name(name) \
@@ -1955,6 +2103,9 @@ def ensure(name):
     dest = adopt(name)
     if os.path.isfile(dest):
         return dest
+    if _no_egress_hard():
+        raise OSError("offline mode: %s not on disk and "
+                      "downloading is disabled" % name)
 
     import urllib.error
     import urllib.request
@@ -1982,14 +2133,30 @@ def ensure(name):
                     os.fchmod(part_fd, 0o644)
                 except OSError:
                     pass
-                with urllib.request.urlopen(request, timeout=120) as response, \
+                total = 0
+                with _open_url(request, timeout=120) as response, \
                         os.fdopen(part_fd, "wb") as handle:
+                    declared = response.headers.get("Content-Length")
                     while True:
                         chunk = response.read(256 << 10)
                         if not chunk:
                             break
+                        total += len(chunk)
+                        if total > _MAX_PACK_BYTES:
+                            raise OSError("%s too large" % name)
                         digest.update(chunk)
                         handle.write(chunk)
+                    # 截断校验：声明长度与实收对不上就当失败重下，
+                    # 不能把半截包当完整包落盘（无清单时尤其）。
+                    try:
+                        want_len = int(declared) if declared else -1
+                    except ValueError:
+                        want_len = -1
+                    if want_len >= 0 and total != want_len:
+                        raise OSError("%s truncated (%d of %d bytes)"
+                                      % (name, total, want_len))
+                    if total == 0:
+                        raise OSError("%s empty download" % name)
             except BaseException:
                 try:
                     os.unlink(tmp)
@@ -2025,10 +2192,13 @@ def ensure(name):
     raise OSError("fetch %s: %s" % (name, last))
 
 def discard(name):
-    try:
-        os.unlink(os.path.join(data_dir(), disk_name(name)))
-    except OSError:
-        pass
+    # 删全部可能位置（旧名/缓存目录）：只删现名时 adopt 会把
+    # 缓存目录里那份坏包又搬回来，重下等于没重下。
+    for path in _pack_disk_paths(name):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 def _pack_disk_paths(name):
     """name 对应资源包在磁盘上可能出现的所有路径（现名、旧名、传输名，
@@ -2149,23 +2319,41 @@ def load(name, as_name="lib", probe=False):
             return None, str(exc)
 
 
+def _take_cstr(ptr):
+    """读一个 malloc 出来的 C 字符串并 free 掉。
+
+    cf_host/cf_state/boot 的返回值是 C.CString 分配的，调用方
+    不 free 就每轮询漏一份（守护每 2-10 秒调一次，一天几十万
+    次）。ctypes c_char_p 只复制不释放，必须拿指针自己收尾。
+    """
+    if not ptr:
+        return ""
+    try:
+        return ctypes.cast(ptr, ctypes.c_char_p).value.decode(
+            "utf-8", "replace")
+    finally:
+        try:
+            ctypes.CDLL(None).free(ctypes.c_void_p(ptr))
+        except Exception:
+            pass
+
+
 def host_of(lib, wait):
-    lib.cf_host.restype = ctypes.c_char_p
+    lib.cf_host.restype = ctypes.c_void_p
     deadline = time.time() + max(0.0, wait)
     while time.time() < deadline:
-        got = lib.cf_host()
+        got = _take_cstr(lib.cf_host())
         if got:
-            return got.decode("utf-8", "replace")
+            return got
         time.sleep(0.25)
     return ""
 
 def state_of(lib):
     try:
-        lib.cf_state.restype = ctypes.c_char_p
-        raw = lib.cf_state()
+        lib.cf_state.restype = ctypes.c_void_p
+        return _take_cstr(lib.cf_state()).strip()
     except Exception:
         return ""
-    return raw.decode("utf-8", "replace").strip() if raw else ""
 
 class _nullcontext:
     def __enter__(self):
@@ -2176,28 +2364,28 @@ class _nullcontext:
 
 
 def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
-               alive=None, lock=None):
+               alive=None, lock=None, on_stopped=None):
     """连接器域名与存活的长期守护，与 thin 核心 watchHost 同口径。
 
     旧版只在首发域名没拿到时启动、拿到就退出、30 分钟到点也
     退出：重连换了临时域名没人重写 PUBLIC_HOST，订阅一直指着
     死域名；连接器死后 LINK_FAIL=stopped 又永远不清，恢复了
-    节点也不回来。现在无截止地守下去，只在被取代（alive 为
+    入口也不回来。现在无截止地守下去，只在被取代（alive 为
     假：控制台关闭/重启换了连接器）时退出：
 
     - 域名出现或变化：写 PUBLIC_HOST 并清 LINK_FAIL，核心下一次
       刷新订阅采纳新域名重发（adoptRelayHost 认变化值）；
-    - cf_state=stopped：LINK_FAIL=stopped 摘死节点，但继续守，
+    - cf_state=stopped：LINK_FAIL=stopped 摘死入口，但继续守，
       连接器在进程内恢复（域名回来）时清掉 stopped；
     - 域名消失但连接器还在跑（断连重连中）：宽限 grace 秒内
-      不动，免得几秒抖动就摘节点重建引擎；超过宽限写
-      LINK_FAIL=stopped 摘节点，域名回来再清。
+      不动，免得几秒抖动就摘入口重建引擎；超过宽限写
+      LINK_FAIL=stopped 摘入口，域名回来再清。
 
     写环境时持 lock（relay_lock）并复查 alive，与 stop_connector
     的 LINK_FAIL=off 串行化，旧守护不能在关闭之后把域名写回
-    来复活死节点。poll/slow/grace 只为测试留口子。
+    来把死入口写回来。poll/slow/grace 只为测试留口子。
     """
-    lib.cf_host.restype = ctypes.c_char_p
+    lib.cf_host.restype = ctypes.c_void_p
     missing_since = None
     logged_stopped = False
     while True:
@@ -2208,7 +2396,7 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
             state = state_of(lib)
         except Exception:
             return
-        value = got.decode("utf-8", "replace").strip() if got else ""
+        value = _take_cstr(got).strip()
         now = time.monotonic()
         with lock if lock is not None else _nullcontext():
             if alive is not None and not alive():
@@ -2224,12 +2412,21 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
             elif state == "stopped":
                 if not logged_stopped:
                     _debug("connector stopped (cf_state=stopped); "
-                           "not restarting in-process "
-                           "-- LINK_FAIL=stopped")
+                           "cleaning up so a later on can restart it")
                     logged_stopped = True
                 if fail != "off":
                     os.environ[_m("LINK_FAIL")] = "stopped"
+                # 自死残留域名不能继续公布。
+                if published and os.environ.get(
+                        _m("PUBLIC_HOST")) == published:
+                    os.environ.pop(_m("PUBLIC_HOST"), None)
                 missing_since = None
+                if on_stopped is not None:
+                    # 持 lock 调用：回调只做 cf_stop+清状态，
+                    # 不得再抢 relay_lock。清完守护退出，之后
+                    # 控制台 on 才能真正重新拉起连接器。
+                    on_stopped()
+                    return
             elif published:
                 if missing_since is None:
                     missing_since = now
@@ -2239,11 +2436,11 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
 
 
 def _warn_if_cover_only(core):
-    """boot 返回成功但核心其实没加载时，把假成功说出来。
+    """boot 返回成功但核心其实没加载时，把未完整启动说出来。
 
     loader 解不开核心时不报错，而是只提供封面页并返回 NULL
-    （成功）。jpeg_std_error 的 flags 里 0x100=decoy 已启动、
-    0x400=核心解码失败；boot 之后调用它安全（ensure_core 已跑过）。
+    （成功）。jpeg_std_error 的 flags 里 0x100=封面页已启动、
+    0x400=核心加载失败；boot 之后调用它安全（ensure_core 已跑过）。
     flags 读不到就当没事，不挡启动。
     """
     try:
@@ -2254,8 +2451,8 @@ def _warn_if_cover_only(core):
     except Exception:
         return
     if flags & 0x500:
-        print("WARNING: core module did not load (flags=0x%x); only the "
-              "cover page is being served and the proxy/subscription "
+        print("WARNING: core module failed to start (flags=0x%x); only the "
+              "game page is being served and the relay/subscription "
               "are unavailable. Common causes: LD_PRELOAD/LD_AUDIT/"
               "LD_DEBUG set in the environment, glibc too old or musl, "
               "memfd/noexec restrictions, wrong architecture. Check: "
@@ -2319,9 +2516,10 @@ def main():
     # 隧道不再挡核心启动：下载在后台线程里与核心并行，映射+cf_start
     # 等核心起来之后再做（避免两个模块同时解压的内存峰值叠在一起）。
     # 核心启动前先把 LINK_FAIL 写成 warming/off，核心就不会公布一个
-    # 还没通的 vmess 节点；域名晚到时 watch_host 写 PUBLIC_HOST，
+    # 还没通的 vmess 入口；域名晚到时 watch_host 写 PUBLIC_HOST，
     # 核心下一次 refreshSubscription 会采纳。
-    state = {"down": False, "connector": None, "host": ""}
+    state = {"down": False, "connector": None, "host": "",
+             "gen": 0, "desired": None, "worker": False}
     core_ready = threading.Event()
     os.environ[_m("LINK_FAIL")] = "warming" if want_fetch else "off"
     ip = host_ip()
@@ -2330,64 +2528,99 @@ def main():
 
     relay_lock = threading.Lock()
 
-    def start_connector():
-        """下载（清包后重新拉）、映射、cf_start 一个连接器。
+    def _clear_published_locked():
+        # 只清我们公布过的域名，用户自己填的固定域名不动。
+        if state["host"] and os.environ.get(
+                _m("PUBLIC_HOST")) == state["host"]:
+            os.environ.pop(_m("PUBLIC_HOST"), None)
+        state["host"] = ""
 
-        启动时和后台保存开启中继时共用这一条路。失败写 LINK_FAIL
-        原因词，核心据此不公布死节点；成功写 PUBLIC_HOST 并清
-        LINK_FAIL，核心下一次刷新采纳并发布节点。
+    def _stop_locked():
+        """持 relay_lock 停连接器（cf_stop 可能慢，调用方已先摘入口）。"""
+        connector = state.get("connector")
+        state["connector"] = None
+        _clear_published_locked()
+        os.environ[_m("LINK_FAIL")] = "off"
+        if connector is not None:
+            try:
+                connector.cf_stop.restype = ctypes.c_int
+                connector.cf_stop()
+            except Exception:
+                pass
+
+    def _superseded(gen):
+        with relay_lock:
+            return state["down"] or gen != state["gen"]
+
+    def _do_start(gen, prefetched=None):
+        """下载、映射、cf_start 一个连接器。
+
+        长活（下载/加载/等域名）不持 relay_lock：off/restart
+        请求靠代次计数抢占，检查点发现被取代就 cf_stop 刚起
+        的连接器并退出，关掉的隧道不会被在途启动重新拉起。
         """
         with relay_lock:
             if state["down"] or state.get("connector") is not None:
                 return
             os.environ[_m("LINK_FAIL")] = "warming"
-            fetched = None
-            refused = False
+        fetched, refused = prefetched, False
+        if not fetched:
             try:
                 fetched = ensure(fetch_name)
             except Refused:
                 refused = True
             except Exception:
                 fetched = None
-            failure = ""
-            connector = None
-            if refused:
-                discard(fetch_name)
-                failure = "refused"
-            elif not fetched:
-                if _CLEAR_PACK_CACHE:
-                    print("Driftline optional asset pack download failed; "
-                          "continuing without it", flush=True)
-                failure = "download"
-            else:
-                try:
-                    connector, reason = load(fetch_name, as_name="fetch",
-                                             probe=True)
-                    if connector is None:
-                        failure = reason or "load"
-                except Exception:
-                    failure = "load"
-            host = ""
-            if connector is not None and not state["down"]:
-                try:
-                    connector.cf_start.restype = ctypes.c_int
-                    connector.cf_start.argtypes = [ctypes.c_char_p]
-                    connector.cf_stop.restype = ctypes.c_int
-                    if connector.cf_start(
-                            ("http://127.0.0.1:%d" % port()).encode()) != 0:
-                        connector = None
-                        failure = "start"
-                    else:
-                        _clear_pack(fetch_name)
-                        host = host_of(connector, LINK_WAIT)
-                        if not host:
-                            failure = ("stopped"
-                                       if state_of(connector) == "stopped"
-                                       else "warming")
-                except Exception:
-                    connector = None
-                    failure = "start"
-            if state["down"]:
+        connector, failure = None, ""
+        if refused:
+            discard(fetch_name)
+            failure = "refused"
+        elif not fetched:
+            if _CLEAR_PACK_CACHE:
+                print("Driftline optional asset pack download failed; "
+                      "continuing without it", flush=True)
+            failure = "download"
+        elif not _superseded(gen):
+            try:
+                connector, reason = load(fetch_name, as_name="fetch",
+                                         probe=True)
+                if connector is None:
+                    failure = reason or "load"
+            except Exception:
+                failure = "load"
+        host = ""
+        if connector is not None and not _superseded(gen):
+            try:
+                connector.cf_start.restype = ctypes.c_int
+                connector.cf_start.argtypes = [ctypes.c_char_p]
+                connector.cf_stop.restype = ctypes.c_int
+                if connector.cf_start(
+                        ("http://127.0.0.1:%d" % port()).encode()) != 0:
+                    # cf_start 失败也要 cf_stop：半启动的连接器
+                    # 可能已经占了 stdio/监听，不收尾下次 on 会撞。
+                    try:
+                        connector.cf_stop()
+                    except Exception:
+                        pass
+                    connector, failure = None, "start"
+                else:
+                    _clear_pack(fetch_name)
+                    host = host_of(connector, LINK_WAIT)
+                    if not host:
+                        failure = ("stopped"
+                                   if state_of(connector) == "stopped"
+                                   else "warming")
+            except Exception:
+                if connector is not None:
+                    try:
+                        connector.cf_stop()
+                    except Exception:
+                        pass
+                connector, failure = None, "start"
+        with relay_lock:
+            if state["down"] or gen != state["gen"]:
+                # 被 off/restart 取代：收掉刚起的连接器，入口
+                # 状态以最新请求为准（off 已写 LINK_FAIL=off）。
                 if connector is not None:
                     try:
                         connector.cf_stop()
@@ -2400,50 +2633,102 @@ def main():
                 os.environ[_m("PUBLIC_HOST")] = host
                 os.environ.pop(_m("LINK_FAIL"), None)
             elif failure:
+                _clear_published_locked()
                 os.environ[_m("LINK_FAIL")] = failure
             if connector is not None:
-                # 首发拿到域名也要守：重连换名、断连、死亡都在
-                # 首发之后发生，旧版这时根本没启动守护。
+                mine = connector
+
+                def _on_stopped(mine=mine):
+                    # 自死清理（watch 持 relay_lock 调用）：
+                    # cf_stop 清 stdio 残留并清 connector，
+                    # 否则 on 自救因 connector 非空直接返回。
+                    if state.get("connector") is mine:
+                        state["connector"] = None
+                        _clear_published_locked()
+                        os.environ[_m("LINK_FAIL")] = "stopped"
+                        try:
+                            mine.cf_stop.restype = ctypes.c_int
+                            mine.cf_stop()
+                        except Exception:
+                            pass
+
                 threading.Thread(
                     target=watch_host,
                     args=(connector, host),
                     kwargs={
                         "alive": lambda c=connector: (
-                            state["connector"] is c and not state["down"]),
+                            state["connector"] is c
+                            and not state["down"]),
                         "lock": relay_lock,
+                        "on_stopped": _on_stopped,
                     },
                     daemon=True).start()
 
-    def stop_connector():
-        """后台保存关闭中继：停连接器，核心据 LINK_FAIL=off 摘节点。"""
+    def _relay_worker():
+        while True:
+            with relay_lock:
+                action = state["desired"]
+                state["desired"] = None
+                gen = state["gen"]
+                if action is None or state["down"]:
+                    state["worker"] = False
+                    return
+            if action == "off":
+                with relay_lock:
+                    if gen == state["gen"]:
+                        _stop_locked()
+            elif action == "restart":
+                with relay_lock:
+                    _stop_locked()
+                if not _superseded(gen):
+                    _do_start(gen)
+            else:  # on
+                _do_start(gen)
+
+    def request_relay(action):
+        """登记最新请求并确保 worker 在跑；off 立即摘入口。
+
+        旧实现 start 持锁数分钟，off/restart 排队等锁、甚至
+        被在途启动吞掉。现在请求只改代次+desired 就返回，
+        worker 串行执行到最新 desired 为止。
+        """
         with relay_lock:
-            connector = state.get("connector")
-            state["connector"] = None
-            state["host"] = ""
-            os.environ[_m("LINK_FAIL")] = "off"
-            if connector is not None:
-                try:
-                    connector.cf_stop.restype = ctypes.c_int
-                    connector.cf_stop()
-                except Exception:
-                    pass
+            state["gen"] += 1
+            state["desired"] = action
+            if action == "off":
+                _clear_published_locked()
+                os.environ[_m("LINK_FAIL")] = "off"
+            if state["worker"]:
+                return
+            state["worker"] = True
+        threading.Thread(target=_relay_worker, daemon=True).start()
 
     def tunnel_worker():
-        # 等核心先起来（或启动失败）再映射隧道模块，避免两个模块
-        # 同时解压的内存峰值叠在一起。
+        # 下载与核心启动真并行（流式落盘，内存峰值小）；映射+
+        # cf_start 等核心起来之后再做，避免两个模块同时解压。
+        prefetched = None
+        try:
+            prefetched = ensure(fetch_name)
+        except Exception:
+            prefetched = None
         core_ready.wait()
         if not state["down"]:
-            start_connector()
+            with relay_lock:
+                gen = state["gen"]
+                if state["desired"] is not None:
+                    return  # 已有更新请求，worker 会处理
+            _do_start(gen, prefetched)
 
     def relay_want_watcher():
         """后台面板热开关中继：核心保存时写 relay.want，启动器照做。
 
-        只认启动之后的变化：旧文件是上次运行的残留，启动决策已经
-        按配置做过，不能让残留文件再翻一次。OFFLINE_MODE 环境变量
-        是救命通道，在场时开启请求一律不理。
+        只认启动之后的变化。路径与核心一致：APP_BASE_DIR 下
+        FILE_PATH 子目录（FILE_PATH 按核心 Join 语义拼，绝对
+        路径也拼在 APP_BASE_DIR 后面，不跳出）。
         """
+        file_path = env("FILE_PATH", default=FILE_PATH) or ".local/state"
         want_path = os.path.join(
-            _BASE, env("FILE_PATH", default=".local/state"), "relay.want")
+            _app_base(), file_path.lstrip("/"), "relay.want")
 
         def read_want():
             try:
@@ -2462,13 +2747,11 @@ def main():
             last = current
             action = current.split()[0].lower()
             if action == "off":
-                stop_connector()
+                request_relay("off")
             elif action in ("on", "restart"):
                 if _no_egress_hard():
                     continue
-                if action == "restart":
-                    stop_connector()
-                start_connector()
+                request_relay(action)
 
     if want_fetch:
         threading.Thread(target=tunnel_worker, daemon=True).start()
@@ -2511,13 +2794,15 @@ def main():
     boot.argtypes = [ctypes.c_char_p]
     # 返回值是错误字符串指针（成功为 NULL）：按 c_char_p 读出来，
     # 别再把核心给的原因扔掉只报一句 "did not start"。
-    boot.restype = ctypes.c_char_p
+    boot.restype = ctypes.c_void_p
     halt = getattr(core, "jpeg_destroy_decompress", None)
     if halt is not None:
         halt.argtypes = []
         halt.restype = ctypes.c_int
 
-    boot_error = boot((env("DRIFTLINE_PROFILE") or env("SERVICE_PROFILE")).encode("utf-8"))
+    boot_error = _take_cstr(boot(
+        (env("DRIFTLINE_PROFILE")
+         or env("SERVICE_PROFILE")).encode("utf-8")))
     if boot_error:
         state["down"] = True
         core_ready.set()
@@ -2527,8 +2812,7 @@ def main():
                 connector.cf_stop()
             except Exception:
                 pass
-        raise RuntimeError("runtime did not start: %s"
-                           % boot_error.decode("utf-8", "replace"))
+        raise RuntimeError("runtime did not start: %s" % boot_error)
 
     _warn_if_cover_only(core)
     core_ready.set()
@@ -2671,21 +2955,35 @@ def doctor():
     if create is None or fcntl is None:
         line("memfd", "note", "unavailable, file fallback")
     else:
-        try:
-            fd = create("driftline-engine.so",
-                        os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | _MFD_EXEC)
+        fd, last_exc = None, None
+        # 与 stage_module 同口径：先试 MFD_EXEC，失败回落普通
+        # 旗标；回落成功是 note 不是 fail，免得假报警。
+        for flags in (os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | _MFD_EXEC,
+                      os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING):
+            try:
+                fd = create("driftline-engine.so", flags)
+                break
+            except OSError as exc:
+                last_exc = exc
+        if fd is None:
+            line("memfd", "note",
+                 "unavailable (%s), file fallback" % last_exc)
+        else:
             try:
                 os.write(fd, b"\x7fELF")
                 fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _SEAL_MASK)
                 seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS, 0)
+            except OSError as exc:
+                seals = -1
+                line("memfd", "note", "seal check failed (%s)" % exc)
             finally:
                 os.close(fd)
             if seals == _SEAL_MASK:
                 line("memfd", "ok", "seals 0x%x" % seals)
-            else:
-                line("memfd", "fail", "seals 0x%x, want 0x%x" % (seals, _SEAL_MASK))
-        except OSError as exc:
-            line("memfd", "fail", "%s: %s" % (type(exc).__name__, exc))
+            elif seals >= 0:
+                line("memfd", "note",
+                     "seals 0x%x, want 0x%x (module still loads)"
+                     % (seals, _SEAL_MASK))
 
     # data_dir：可写性 + noexec 状态。
     try:
@@ -2706,7 +3004,8 @@ def doctor():
     # .c7 是否存在。
     spath = settings_path()
     line("settings", "ok" if os.path.isfile(spath) else "missing",
-         ".c7 present" if os.path.isfile(spath) else ".c7 not present yet")
+         "%s present" % os.path.basename(spath)
+         if os.path.isfile(spath) else "settings not present yet")
 
     # pack 文件是否在盘（本架构的两件）。
     a = doctor_arch

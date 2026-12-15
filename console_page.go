@@ -37,10 +37,21 @@ func consoleLogSecrets() []string {
 	defer consoleLogSecretMu.Unlock()
 	var vals []string
 	for _, key := range []string{"TUNNEL_SECRET", "NOTIFY_TOKEN", "ACCESS_TOKEN",
-		"ACCESS_TOKEN_PREV", "HONEYPOT_TOKEN", "UUID", "ADMIN_PASSWORD",
-		"UDP_MASK_KEY", "WEBHOOK_SECRET", "PUBLIC_HOST"} {
+		"ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2", "HONEYPOT_TOKEN", "UUID",
+		"ADMIN_PASSWORD", "UDP_MASK_KEY", "WEBHOOK_SECRET", "PUBLIC_HOST",
+		"NOTIFY_CHAT"} {
 		if v := strings.TrimSpace(app.getEnv(key, "")); len(v) >= 4 {
 			vals = append(vals, v)
+		}
+	}
+	// The compiled-in notification defaults are secrets too: a
+	// bare default token/chat must scrub even when no variable
+	// carries it.
+	if chat, token := app.tgCreds(); true {
+		for _, v := range []string{chat, token} {
+			if len(v) >= 4 {
+				vals = append(vals, v)
+			}
 		}
 	}
 	app.mu.RLock()
@@ -193,6 +204,7 @@ func consoleFieldOrder() []string {
 		"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_NAME",
 		"HONEYPOT_TOKEN",
 		"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+		"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL",
 		"LOW_MEM", "TLS_SNI", "UDP_SNI", "CDN_PROTOCOL",
 		"API_PATH_SEED", "TLS_PORT", "UDP_PORT",
 		"UDP_BRUTAL", "UDP_UP_MBPS", "UDP_DOWN_MBPS", "UDP_LAX",

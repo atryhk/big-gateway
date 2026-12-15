@@ -19,6 +19,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"io"
@@ -33,6 +34,11 @@ const (
 	mediaHLSMaxURIs    = 4096
 	mediaHLSMaxRewrite = 2 << 20
 	mediaHLSMaxDepth   = 3
+	// mediaHLSMaxTarget bounds a signed segment target: the
+	// base64 target rides in the request line, which the head
+	// parser caps at 8 KiB. Longer targets get a dead local
+	// link instead of a signed URL no client can ever send.
+	mediaHLSMaxTarget = 5200
 )
 
 func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, rest string) bool {
@@ -49,7 +55,7 @@ func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, r
 		return keep
 	}
 	exp, _ := strconv.ParseInt(queryValue(req.query, "exp"), 10, 64)
-	if tail == "index.m3u8" && req.method == "GET" {
+	if tail == "index.m3u8" && (req.method == "GET" || req.method == "HEAD") {
 		if !s.mediaVerify("hls", id, queryValue(req.query, "sig"), exp) {
 			s.writeError(bw, req, 404, keep)
 			return keep
@@ -62,13 +68,18 @@ func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, r
 	}
 	if tail == "r" && (req.method == "GET" || req.method == "HEAD") {
 		raw, err := base64.RawURLEncoding.DecodeString(queryValue(req.query, "u"))
-		if err != nil || len(raw) > 4096 {
+		if err != nil || len(raw) > mediaHLSMaxTarget {
 			s.writeError(bw, req, 400, keep)
 			return keep
 		}
 		target := string(raw)
 		depth, derr := strconv.Atoi(queryValue(req.query, "d"))
-		if derr != nil || depth < 0 || depth > mediaHLSMaxDepth {
+		// Children of a depth-mediaHLSMaxDepth playlist carry
+		// d=max+1 and are segments, not playlists: rejecting
+		// them was an off-by-one that dead-linked the deepest
+		// legal nesting. Playlist handoff below still caps
+		// playlist depth at mediaHLSMaxDepth.
+		if derr != nil || depth < 0 || depth > mediaHLSMaxDepth+1 {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
@@ -116,6 +127,9 @@ func (s *runtimeState) mediaHLSRewrite(playlist, base, id string, depth int) str
 
 func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 	depth int, parentExp int64) (string, bool) {
+	if depth > mediaHLSMaxDepth {
+		return "", false
+	}
 	baseURL, err := url.Parse(base)
 	if err != nil {
 		return "", false
@@ -133,10 +147,11 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 			return uri, true
 		}
 		abs, err := baseURL.Parse(trimmed)
-		if err != nil || (abs.Scheme != "http" && abs.Scheme != "https") {
-			// Never sign a non-http(s) target, and never leak the
-			// original URI either: point the player at a dead
-			// local path instead.
+		if err != nil || (abs.Scheme != "http" && abs.Scheme != "https") ||
+			len(abs.String()) > mediaHLSMaxTarget {
+			// Never sign a non-http(s) or unsendably long target,
+			// and never leak the original URI either: point the
+			// player at a dead local path instead.
 			return "/media/hls/" + id + "/r?u=&sig=&exp=0&d=0", true
 		}
 		uris++
@@ -151,51 +166,134 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 			"&sig=" + sig + "&exp=" + strconv.FormatInt(exp, 10) +
 			"&d=" + strconv.Itoa(depth+1), true
 	}
-	lines := strings.Split(playlist, "\n")
-	outLen := 0
-	for i, line := range lines {
+	// Builder throughout: rebuilding the line string per URI
+	// attribute was O(n^2) on a long tag line (104 KiB single
+	// line took seconds of CPU -- a playlist-shaped DoS).
+	var out strings.Builder
+	out.Grow(len(playlist) + 1024)
+	for _, line := range strings.Split(playlist, "\n") {
 		trim := strings.TrimSpace(line)
-		if trim == "" {
-			outLen += len(line) + 1
-			continue
-		}
-		if strings.HasPrefix(trim, "#") {
-			// Rewrite every URI="..." attribute on the line
-			// (keys, maps, media); stopping at the first leaked
-			// the rest upstream-direct.
-			search := 0
-			for {
-				idx := strings.Index(line[search:], `URI="`)
-				if idx < 0 {
-					break
-				}
-				idx += search
-				rest := line[idx+5:]
-				end := strings.Index(rest, `"`)
-				if end < 0 {
-					break
-				}
-				rw, ok := rewrite(rest[:end])
-				if !ok {
-					return "", false
-				}
-				line = line[:idx+5] + rw + rest[end:]
-				search = idx + 5 + len(rw) + 1
+		switch {
+		case trim == "":
+			out.WriteString(line)
+		case strings.HasPrefix(trim, "#"):
+			if !mediaHLSRewriteTag(&out, line, rewrite) {
+				return "", false
 			}
-			lines[i] = line
-		} else {
+		default:
 			rw, ok := rewrite(trim)
 			if !ok {
 				return "", false
 			}
-			lines[i] = rw
+			out.WriteString(rw)
 		}
-		outLen += len(lines[i]) + 1
-		if outLen > mediaHLSMaxRewrite {
+		out.WriteByte('\n')
+		if out.Len() > mediaHLSMaxRewrite {
 			return "", false
 		}
 	}
-	return strings.Join(lines, "\n"), true
+	return strings.TrimSuffix(out.String(), "\n"), true
+}
+
+// mediaHLSRewriteTag rewrites every URI attribute on one tag
+// line, including the non-canonical spellings real playlists
+// carry -- URI='...', uri="...", URI = "...", URI=unquoted --
+// each of which used to pass through untouched and leak the
+// upstream URL to the player. Quoted values of other attributes
+// are skipped so a URI= inside e.g. a NAME never rewrites.
+func mediaHLSRewriteTag(out *strings.Builder, line string,
+	rewrite func(string) (string, bool)) bool {
+	i := 0
+	for i < len(line) {
+		c := line[i]
+		if c == '"' || c == '\'' {
+			// Skip a quoted span that is not a URI value.
+			j := strings.IndexByte(line[i+1:], c)
+			if j < 0 {
+				out.WriteString(line[i:])
+				return true
+			}
+			out.WriteString(line[i : i+j+2])
+			i += j + 2
+			continue
+		}
+		if (c == 'U' || c == 'u') && i+3 <= len(line) &&
+			strings.EqualFold(line[i:i+3], "URI") &&
+			(i == 0 || line[i-1] == ':' || line[i-1] == ',' ||
+				line[i-1] == ' ' || line[i-1] == '\t') {
+			j := i + 3
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			if j < len(line) && line[j] == '=' {
+				j++
+				for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+					j++
+				}
+				var value string
+				var end int
+				if j < len(line) && (line[j] == '"' || line[j] == '\'') {
+					q := line[j]
+					k := strings.IndexByte(line[j+1:], q)
+					if k < 0 {
+						// Unterminated: dead-link the rest of
+						// the line rather than leaking it.
+						rw, ok := rewrite(line[j+1:])
+						if !ok {
+							return false
+						}
+						out.WriteString(`URI="` + rw + `"`)
+						return true
+					}
+					value, end = line[j+1:j+1+k], j+1+k+1
+				} else {
+					k := j
+					for k < len(line) && line[k] != ',' && line[k] != ' ' &&
+						line[k] != '\t' && line[k] != '\r' {
+						k++
+					}
+					value, end = line[j:k], k
+				}
+				rw, ok := rewrite(value)
+				if !ok {
+					return false
+				}
+				out.WriteString(`URI="` + rw + `"`)
+				i = end
+				continue
+			}
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return true
+}
+
+// mediaHLSIsPlaylist recognises a nested playlist by content
+// type, final URL path (query-proof) or body sniff.
+func mediaHLSIsPlaylist(ct, final string, prefix []byte) bool {
+	if strings.Contains(strings.ToLower(ct), "mpegurl") {
+		return true
+	}
+	finalPath := final
+	if fu, ferr := url.Parse(final); ferr == nil {
+		finalPath = fu.Path
+	}
+	if strings.HasSuffix(strings.ToLower(finalPath), ".m3u8") {
+		return true
+	}
+	sniff := strings.TrimSpace(strings.TrimPrefix(string(prefix), "\ufeff"))
+	return strings.HasPrefix(sniff, "#EXTM3U")
+}
+
+// mediaHLSDowngrade reports an https item aiming at an http
+// target: following it would send the operator Referer and the
+// segment request in cleartext.
+func mediaHLSDowngrade(item *mediaItem, target string) bool {
+	iu, ierr := url.Parse(item.URL)
+	tu, terr := url.Parse(target)
+	return ierr == nil && terr == nil &&
+		iu.Scheme == "https" && tu.Scheme == "http"
 }
 
 // mediaHLSPlaylist fetches and rewrites one playlist. The caller
@@ -203,6 +301,10 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 func (s *runtimeState) mediaHLSPlaylist(bw *bufio.Writer, req *requestHead,
 	keep bool, item *mediaItem, target string, depth int, parentExp int64) bool {
 	if depth > mediaHLSMaxDepth {
+		s.writeError(bw, req, 502, keep)
+		return keep
+	}
+	if mediaHLSDowngrade(item, target) {
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
@@ -240,6 +342,9 @@ func (s *runtimeState) mediaHLSPlaylistResp(bw *bufio.Writer, req *requestHead,
 	resp *http.Response, start time.Time) bool {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	// A UTF-8 BOM before #EXTM3U is common from Windows-side
+	// encoders; it used to 502 the whole playlist.
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 	if err != nil || len(raw) > 1<<20 ||
 		!strings.HasPrefix(strings.TrimSpace(string(raw)), "#EXTM3U") {
 		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
@@ -262,8 +367,8 @@ func (s *runtimeState) mediaHLSPlaylistResp(bw *bufio.Writer, req *requestHead,
 		[]byte(out), []headerPair{{"Cache-Control", "private, no-store"},
 			{"Referrer-Policy", "no-referrer"}}, keep)
 	outBytes := int64(len(out))
-	if werr != nil {
-		outBytes = 0
+	if werr != nil || req.method == "HEAD" {
+		outBytes = 0 // HEAD sends headers only; claim no body bytes
 	}
 	// Playlist bytes are real traffic: they belong in the same
 	// ledger as segment bytes, not in a blind spot.
@@ -284,10 +389,19 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		return mediaWrite429(bw, req, keep)
 	}
 	defer s.mediaRelease()
+	if mediaHLSDowngrade(item, target) {
+		s.writeError(bw, req, 502, keep)
+		return keep
+	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// 30 min, not 2: a long segment on a slow link was cut
+	// mid-body. The 90 s idle watchdog in the streamer still
+	// bounds a silent upstream.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	hdr := map[string]string{"Range": req.headers["range"]}
+	hdr := map[string]string{"Range": req.headers["range"],
+		"If-None-Match":     req.headers["if-none-match"],
+		"If-Modified-Since": req.headers["if-modified-since"]}
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
@@ -304,8 +418,18 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		return keep
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	isPlaylist := strings.Contains(ct, "mpegurl") ||
-		strings.HasSuffix(strings.ToLower(final), ".m3u8")
+	// Nested-playlist recognition: content type, the final URL
+	// *path* (a query string used to defeat the suffix check and
+	// the raw playlist -- upstream URLs included -- was streamed
+	// to the player), or a body sniff for generic types.
+	isPlaylist := mediaHLSIsPlaylist(ct, final, nil)
+	var prefix []byte
+	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 {
+		prefix, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body = io.NopCloser(io.MultiReader(
+			bytes.NewReader(prefix), resp.Body))
+		isPlaylist = mediaHLSIsPlaylist(ct, final, prefix)
+	}
 	if isPlaylist && req.method == "GET" && resp.StatusCode < 400 {
 		if depth > mediaHLSMaxDepth {
 			_ = resp.Body.Close()
@@ -321,6 +445,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		// Key files are small binary; allow octet-stream above.
 		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
+			In: int64(len(prefix)),
 			Ms: time.Since(start).Milliseconds(), Status: 502})
 		s.writeError(bw, req, 502, keep)
 		return keep

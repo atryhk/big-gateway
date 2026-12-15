@@ -171,6 +171,13 @@ CASES = [
     ("tools/check_thin_launcher.py", {"launcher.yml", "main.yml"}),
     ("tools/selftest.py", {"main.yml"}),
     ("launcher/python/classic/requirements.txt", {"launcher.yml"}),
+    # 签名策略/依赖哈希锁/门禁自测（bug-hunt4 第14队）：
+    # 策略与哈希锁进 main 发布链，launcher 秒级门禁也查。
+    ("tools/signing_policy.json", {"main.yml", "launcher.yml"}),
+    ("tools/requirements-classic-ci.txt", {"main.yml", "launcher.yml"}),
+    ("tools/check_dependency_pins.py", {"launcher.yml"}),
+    ("tools/test_publish_pack.py", {"launcher.yml"}),
+    ("tools/validate_dispatch_inputs.py", {"main.yml"}),
     ("launcher/python/thin/requirements.txt", {"launcher.yml"}),
     ("launcher/node/classic/package.json", {"launcher.yml"}),
     ("launcher/node/thin/package.json", {"launcher.yml"}),

@@ -9,6 +9,12 @@ import (
 // 与热/重启，节点三行三档控件齐，订阅/节点不显示明文只复制，
 // 输出卡只有隧道域名+最近日志+说明。
 func TestConsoleReskinCoverage(t *testing.T) {
+	// Log ring is process-global: earlier tests' lines
+	// (ADMIN_PASSWORD, DIRECT_MODE warnings) must not read
+	// as this console's own fake/judgement UI.
+	consoleLogMu.Lock()
+	consoleLogLines = nil
+	consoleLogMu.Unlock()
 	s := adminTestState(t)
 	form := s.adminSettingsForm("secret", "/x", "csrf")
 	for _, f := range adminFields("secret") {
@@ -85,6 +91,12 @@ func TestConsoleReskinCoverage(t *testing.T) {
 // 默认三节点：只有出口地址也公布直连（候选），手动关尊重选择，
 // TG 文案提示型不说未公布，判定 UI 不存在。
 func TestDefaultThreeNodes(t *testing.T) {
+	// Log ring is process-global: earlier tests' lines
+	// (ADMIN_PASSWORD, DIRECT_MODE warnings) must not read
+	// as this console's own fake/judgement UI.
+	consoleLogMu.Lock()
+	consoleLogLines = nil
+	consoleLogMu.Unlock()
 	s := adminTestState(t)
 	r := s.reach()
 	r.mu.Lock()

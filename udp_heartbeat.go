@@ -95,7 +95,7 @@ func (s *runtimeState) syncUDPHeartbeat() {
 	// makes the last sync to hold the lock obey the current
 	// form. Lock order h.mu -> r.mu/s.mu is safe: no caller of
 	// sync/stop/status holds r.mu or s.mu while taking h.mu.
-	want := s.udpHeartbeatWanted()
+	want := !s.reachStopped() && s.udpHeartbeatWanted()
 	if !want {
 		if h.conn != nil {
 			_ = h.conn.Close()
@@ -195,6 +195,16 @@ func (s *runtimeState) watchUDPHeartbeat() {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
 		for range t.C {
+			if s.reachStopped() {
+				// rt1: watcher and socket stop with
+				// the runtime; the next rt0 re-arms
+				// via connectorLoop/applyForm.
+				s.stopUDPHeartbeat()
+				h.mu.Lock()
+				h.watching = false
+				h.mu.Unlock()
+				return
+			}
 			s.syncUDPHeartbeat()
 		}
 	}()

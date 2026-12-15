@@ -12,10 +12,11 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
-	"encoding/hex"
 	"strings"
+	"sync"
 )
 
 func extractArenaAssets(page string) (shell, css, js string) {
@@ -76,21 +77,12 @@ func materializeArenaAssets(baseDir string) {
 		"arena.json": arenaJSONBytes, "game.css": gameCSSBytes,
 		"game.js": gameJSBytes, "favicon.ico": faviconICO,
 	}
-	// Gallery pictures land beside the other assets so the disk
-	// listing matches the served library byte for byte.
-	for i := range galleryItems {
-		data, _ := galleryPNG(galleryItems[i].Slug)
-		if len(data) == 0 {
-			continue // never materialize an empty picture
-		}
-		files[filepath.Join("gallery", galleryItems[i].Slug+".png")] = data
-	}
-	for name, body := range files {
+	write := func(name string, body []byte) {
 		path := filepath.Join(dir, name)
 		_ = os.MkdirAll(filepath.Dir(path), 0o755)
 		if cur, err := os.ReadFile(path); err == nil &&
 			bytes.Equal(cur, body) {
-			continue
+			return
 		}
 		tmp := path + ".tmp"
 		if os.WriteFile(tmp, body, 0o644) == nil {
@@ -99,6 +91,32 @@ func materializeArenaAssets(baseDir string) {
 			}
 		}
 	}
+	for name, body := range files {
+		write(name, body)
+	}
+	// Gallery pictures land beside the other assets so the disk
+	// listing matches the served library byte for byte. Drawing
+	// all twelve serially before listen cost ~350 ms of startup;
+	// four workers cut that to roughly one picture's time, and
+	// on a warm cache (restart) generation is skipped entirely.
+	// Still synchronous: the disk listing must agree with the
+	// served library from the first request, not eventually.
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i := range galleryItems {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(slug string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			data, _ := galleryPNG(slug)
+			if len(data) == 0 {
+				return // never materialize an empty picture
+			}
+			write(filepath.Join("gallery", slug+".png"), data)
+		}(galleryItems[i].Slug)
+	}
+	wg.Wait()
 }
 
 // Lobby assets shared byte-for-byte with the launcher fallback
@@ -107,4 +125,3 @@ var (
 	gameCSSBytes = []byte("body{font-family:system-ui,sans-serif;background:#0b1020;color:#e8ecf8;margin:2rem}h1{letter-spacing:.05em}a{color:#8fd0ff}li{margin:.2rem 0}")
 	gameJSBytes  = []byte("fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ')});fetch('/api/leaderboard').then(r=>r.json()).then(d=>{document.getElementById('board').textContent=d.scores.slice(0,10).map(s=>s.name+' '+s.score).join(' - ')});")
 )
-

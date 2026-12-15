@@ -317,6 +317,13 @@ func snapshotEnv() {
 			continue
 		}
 		k, v := kv[:eq], kv[eq+1:]
+		if strings.TrimSpace(v) == "" {
+			// An empty panel variable is not a value and must
+			// not poison the sourced registry: registering it
+			// made the next console save strip a genuine
+			// settings entry under that name.
+			continue
+		}
 		sourced[k] = true
 		if _, exists := app.envOverrides[k]; !exists {
 			app.envOverrides[k] = v
@@ -375,14 +382,13 @@ func snapshotEnv() {
 		if _, exists := app.envOverrides[k]; exists {
 			continue
 		}
-		if v, usable, present := envFromLibcPresent(k); usable {
+		if v, usable, _ := envFromLibcPresent(k); usable {
 			sourced[k] = true
 			app.envOverrides[k] = v
-		} else if present {
-			// Present-but-empty in the live block is still an
-			// environ-sourced name, even though no value is stored.
-			sourced[k] = true
 		}
+		// Present-but-empty is NOT environ-sourced: an empty
+		// panel variable must not strip the console's settings
+		// entry under that name on the next save.
 	}
 	// Names this process deliberately cleared before the snapshot
 	// (boot replay: unpaired credential, mode tombstone) must not
@@ -401,6 +407,25 @@ func snapshotEnv() {
 		}
 		delete(app.envOverrides, k)
 		delete(sourced, k)
+	}
+	// Belt and braces: a cleared name pre-populated in the map
+	// (or re-added by the libc re-read loop) leaves now.
+	for k := range app.envOverrides {
+		if envClearedHas(k) {
+			delete(app.envOverrides, k)
+			delete(sourced, k)
+		}
+	}
+	// Prune names whose final snapshot value is empty, and names
+	// we published into the environ ourselves before the snapshot
+	// (LOW_MEM tier, TUNNEL_MODE replay, derived CONN_LIMIT):
+	// neither is a panel copy, and registering them made console
+	// saves strip/lock the very settings they derived from.
+	for k := range sourced {
+		v := strings.TrimSpace(app.envOverrides[k])
+		if v == "" || isSelfPublishedEnv(k, v) {
+			delete(sourced, k)
+		}
 	}
 	noteEnvironSnapshotKeys(app, sourced)
 }

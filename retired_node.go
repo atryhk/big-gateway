@@ -126,8 +126,12 @@ const KNOWN_PATHS = new Set([
   '/api/leaderboard', '/api/assets', '/api/score',
   '/health', '/healthz', '/ping',
   '/favicon.ico', '/robots.txt', '/ws', '/api/presence',
+  '/assets/arena.css', '/assets/arena.js',
+  '/assets/game.css', '/assets/game.js', '/assets/arena.json',
 ]);
 function logAccess(remote, method, pathName, status) {
+  if (pathName.startsWith('/gallery/')) pathName = '/gallery';
+  else if (pathName.startsWith('/media/')) pathName = '/media';
   if (!KNOWN_PATHS.has(pathName) ||
       ['GET', 'HEAD', 'POST', 'OPTIONS'].indexOf(method) < 0) return;
   logAccessLine(remote + ' ' + method + ' ' + pathName + ' ' + status);
@@ -215,12 +219,18 @@ function saveScores() {
     const data = JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) });
     for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
       const tmp = file + '.tmp';
-      fs.writeFileSync(tmp, data, { mode: 0o600 });
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeSync(fd, data);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, file);
     }
+    return true;
   } catch (e) {
     log('score store write failed');
+    return false;
   }
 }
 
@@ -1019,13 +1029,12 @@ const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<h1>Driftline spectate</h1><p id=s>Loading...</p>' +
   '<ol id=board></ol><p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a> - ' +
-  '<a href="/media">Media</a></p><script>' +
-  "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{" +
-  "document.getElementById('s').textContent='Online '+d.players_online+" +
-  "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');" +
-  "document.getElementById('board').textContent=" +
-  "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}" +
-  'poll();setInterval(poll,3000)</script></body></html>';
+  '<a href="/media">Media</a> - <a href="/gallery">Gallery</a> - ' +
+  '<a href="/about">About</a></p><script>' +
+  "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('" +
+  "s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()" +
+  "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{busy=false;setTimeout(poll,delay)})}poll()" +
+  '</script></body></html>';
 const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Media library</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
@@ -1034,7 +1043,9 @@ const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
   'Direct fetch, no transcoding, no cache library; playback ' +
   'links are signed and shared by the owner.</p>' +
   '<p><a href="/">Play</a> - <a href="/spectate">Spectate</a> - ' +
-  '<a href="/leaderboard">Leaderboard</a></p></body></html>';
+  '<a href="/gallery">Gallery</a> - ' +
+  '<a href="/leaderboard">Leaderboard</a> - ' +
+  '<a href="/about">About</a></p></body></html>';
 function spectateObj() {
   const body = statusObj();
   body.top = { scores: scores.slice(0, 10) };
@@ -1120,30 +1131,46 @@ function galleryPNG(item) {
 function galleryPage(page) {
   const pages = Math.ceil(GALLERY_ITEMS.length / 6);
   page = Math.min(Math.max(page || 1, 1), pages);
-  const total = GALLERY_ITEMS.reduce((n, it) => n + galleryPNG(it).length, 0);
+  // Cold total stays honest: sum only already-drawn pictures and
+  // omit the grand total until the library is fully cached; the
+  // first view used to draw all twelve just to print it.
+  const cached = GALLERY_ITEMS.filter((it) => galleryCache[it[0]]);
+  const totalLine = cached.length === GALLERY_ITEMS.length
+    ? '<p>' + GALLERY_ITEMS.length + ' pictures, ' +
+      cached.reduce((n, it) => n + galleryCache[it[0]].length, 0) +
+      ' bytes in total. Page ' + page + ' of ' + pages + '.</p>'
+    : '<p>' + GALLERY_ITEMS.length + ' pictures. Page ' + page +
+      ' of ' + pages + '.</p>';
   let out = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
     '<title>Driftline gallery</title>' +
-    '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
+    '<link rel="stylesheet" href="/assets/game.css">' +
+    '<link rel="canonical" href="/gallery/' + page + '">' +
+    (page > 1 ? '<link rel="prev" href="/gallery/' + (page - 1) + '">' : '') +
+    (page < pages ? '<link rel="next" href="/gallery/' + (page + 1) + '">' : '') +
+    '</head><body>' +
     '<h1>Driftline gallery</h1>' +
     '<p>Arena scenes and wallpapers drawn by the server. ' +
-    'Click a picture for the original, or download it.</p>' +
-    '<p>' + GALLERY_ITEMS.length + ' pictures, ' + total +
-    ' bytes in total. Page ' + page + ' of ' + pages + '.</p>';
+    'Click a picture for the original, or download it.</p>' + totalLine;
   for (const it of GALLERY_ITEMS.slice((page - 1) * 6, page * 6)) {
     out += '<figure><a href="/gallery/img/' + it[0] + '.png">' +
       '<img src="/gallery/img/' + it[0] + '.png" alt="' + it[1] +
-      '" width="240"></a><figcaption>' + it[1] + ' (' + it[2] + ', ' +
+      '" width="240" height="' + Math.floor(240 * it[4] / it[3]) +
+      '" loading="lazy" decoding="async"></a><figcaption>' + it[1] +
+      ' (' + it[2] + ', ' +
       it[3] + 'x' + it[4] + ', ' + galleryPNG(it).length + ' bytes) - ' +
       '<a href="/gallery/download/' + it[0] + '.png">Download original</a>' +
       '</figcaption></figure>';
   }
   out += '<p>';
   for (let p = 1; p <= pages; p++) {
-    out += '<a href="/gallery/' + p + '">' + p + '</a> ';
+    out += '<a href="/gallery/' + p + '"' +
+      (p === page ? ' aria-current="page"' : '') + '>' + p + '</a> ';
   }
-  return out + '</p><p><a href="/">Play</a> - ' +
-    '<a href="/spectate">Spectate</a> - <a href="/media">Media</a> - ' +
-    '<a href="/leaderboard">Leaderboard</a></p></body></html>';
+  return out + '</p><p>Rendering may vary slightly between server builds.</p>' +
+    '<p><a href="/">Play</a> - <a href="/spectate">Spectate</a> - ' +
+    '<a href="/media">Media</a> - <a href="/gallery">Gallery</a> - ' +
+    '<a href="/leaderboard">Leaderboard</a> - ' +
+    '<a href="/about">About</a></p></body></html>';
 }
 function galleryFind(slug) {
   return GALLERY_ITEMS.find((it) => it[0] === slug) || null;
@@ -1382,8 +1409,10 @@ function handleScore(socket, req) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return sendJson(socket, req, 400, { error: 'bad score payload' });
   }
-  if (data.name !== undefined && data.name !== null &&
-      typeof data.name !== 'string') {
+  // Explicit null name/score is a non-submission, not a
+  // pilot/0 row (a missing field keeps the old default).
+  if (data.name === null || data.score === null ||
+      (data.name !== undefined && typeof data.name !== 'string')) {
     return sendJson(socket, req, 400, { error: 'bad score payload' });
   }
   const score = clampScore(data.score);
@@ -1411,11 +1440,12 @@ function handleScore(socket, req) {
   };
   scores.push(entry);
   sortScores();
-  saveScores();
+  const persisted = saveScores();
   logScoreLine('score submitted score=' + entry.score);
   syncScore(entry, req.headers['x-driftline-sync'] === '1');
   return sendJson(socket, req, 201,
-    { saved: true, name: entry.name, score: entry.score });
+    { saved: persisted, persisted: persisted,
+      name: entry.name, score: entry.score });
 }
 
 // Route one parsed request. Returns 'open', 'close', or 'upgraded'.
@@ -1501,15 +1531,21 @@ function route(socket, req, internal, rest) {
   if (p === '/media') return sendHtml(socket, req, 200, MEDIA_PAGE) ? 'open' : 'close';
   if (p === '/spectate') return sendHtml(socket, req, 200, SPECTATE_PAGE) ? 'open' : 'close';
   if (p === '/gallery' || /^\/gallery\/\d+$/.test(p)) {
-    const m = /[?&]page=(\d+)/.exec(req.rawPath || '') ||
-      /^\/gallery\/(\d+)$/.exec(p);
-    return sendHtml(socket, req, 200, galleryPage(m ? +m[1] : 1)) ? 'open' : 'close';
+    // ?page= ignored, matching the engine; huge page numbers
+    // saturate into the clamp instead of overflowing.
+    const m = /^\/gallery\/(\d+)$/.exec(p);
+    const digits = m ? m[1].replace(/^0+/, '') : '';
+    const page = digits.length > 6 ? 999999 : (digits ? +digits : 1);
+    return sendHtml(socket, req, 200, galleryPage(page)) ? 'open' : 'close';
   }
   if (p.startsWith('/gallery/img/') || p.startsWith('/gallery/download/')) {
     const item = galleryFind(p.split('/').pop().replace(/\.png$/, ''));
     if (!item) return notFound(socket, req) ? 'open' : 'close';
-    const extra = p.startsWith('/gallery/download/')
-      ? { 'Content-Disposition': 'attachment; filename="' + item[0] + '.png"' } : null;
+    const extra = { 'Cache-Control': 'public, max-age=86400' };
+    if (p.startsWith('/gallery/download/')) {
+      extra['Content-Disposition'] =
+        'attachment; filename="' + item[0] + '.png"';
+    }
     return send(socket, req, 200, galleryPNG(item), 'image/png', extra)
       ? 'open' : 'close';
   }
@@ -1597,7 +1633,17 @@ function handleUpgrade(socket, req, rest, internal) {
       true);
     return 'close';
   }
-  if (sessions.size >= CAPACITY) {
+  // Capacity counts distinct pilots, not sockets: another tab
+  // of a joined browser is admitted when full.
+  const upgradeCookie = cookieValue(req);
+  const upgradeKey = upgradeCookie ? 'cookie:' + upgradeCookie
+    : internal ? null : 'ip:' + req.remote;
+  const knownKeys = new Set(lobby.keys());
+  for (const other of sessions.values()) {
+    if (other.key) knownKeys.add(other.key);
+  }
+  if (upgradeKey !== null && !knownKeys.has(upgradeKey) &&
+      knownKeys.size >= CAPACITY) {
     if (internal) { sendBare(socket, req, 503); return 'close'; }
     return sendJson(socket, req, 503,
       { error: 'room full', capacity: CAPACITY }) ? 'open' : 'close';
@@ -1703,7 +1749,11 @@ function runPresenceSocket(socket, req, rest, internal) {
     for (const other of sessions.values()) {
       if (other.key) known.add(other.key);
     }
-    if (sessions.size >= CAPACITY ||
+    let sameKey = 0;
+    for (const other of sessions.values()) {
+      if (other.key === key) sameKey++;
+    }
+    if (sameKey >= 8 ||
         (!known.has(key) && known.size >= CAPACITY)) {
       sendClose(1013, 'room full');
       return;

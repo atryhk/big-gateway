@@ -166,11 +166,12 @@ type simSnapshot struct {
 func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 	st := s.driftState()
 	cfg := s.simConfig()
+	seed := s.simSeed() // before st.mu: identity fields live under s.mu
 	st.mu.Lock()
 	humans := st.playersOnlineLocked(now)
 	var departed []simBot
 	if cfg.enabled {
-		departed = st.simAdvanceLocked(s, cfg, now, humans)
+		departed = st.simAdvanceLocked(seed, cfg, now, humans)
 	} else if st.sim != nil {
 		st.sim.bots = nil
 	}
@@ -214,20 +215,25 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 }
 
 func (s *runtimeState) simSeed() int64 {
+	// uuid/serverIP are written under s.mu (subscription refresh
+	// rewrites serverIP); reading them bare raced those writes.
+	s.mu.RLock()
+	id := s.uuid + "|" + s.serverIP + "|ambient"
+	s.mu.RUnlock()
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(s.uuid + "|" + s.serverIP + "|ambient"))
+	_, _ = h.Write([]byte(id))
 	return int64(h.Sum64())
 }
 
 // simAdvanceLocked steps the simulation in <=2s increments from
 // the last read to now (capped catch-up), returning bots that
 // departed during the window. Caller holds st.mu.
-func (st *driftlineState) simAdvanceLocked(s *runtimeState, cfg simConfig, now time.Time, humans int) []simBot {
+func (st *driftlineState) simAdvanceLocked(seed int64, cfg simConfig, now time.Time, humans int) []simBot {
 	if st.sim == nil {
 		st.sim = &simState{
 			started:  now,
 			lastTick: now,
-			rng:      rand.New(rand.NewSource(s.simSeed())),
+			rng:      rand.New(rand.NewSource(seed)),
 		}
 		return nil
 	}
@@ -268,6 +274,25 @@ func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans
 	}
 	sim.bots = kept
 
+	// Full room: bots yield immediately, not eventually. The
+	// snapshot cap used to hide the excess while bots kept
+	// their slots, so a full human room still carried bots
+	// that no surface admitted to.
+	if excess := humans + len(sim.bots) - driftlineCapacity; excess > 0 {
+		// Earliest-leaving bots go first.
+		for excess > 0 && len(sim.bots) > 0 {
+			earliest := 0
+			for i, b := range sim.bots {
+				if b.leave.Before(sim.bots[earliest].leave) {
+					earliest = i
+				}
+			}
+			departed = append(departed, sim.bots[earliest])
+			sim.bots = append(sim.bots[:earliest], sim.bots[earliest+1:]...)
+			excess--
+		}
+	}
+
 	if now.Sub(sim.started) < simGracePeriod {
 		return departed
 	}
@@ -294,7 +319,8 @@ func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans
 	// Arrivals: Poisson, rate grows with the gap to target, hard
 	// cap ~1 per 90s at normal level (scaled by level).
 	gap := target - float64(len(sim.bots))
-	if gap > 0 && len(sim.bots) < cfg.maxBots {
+	if gap > 0 && len(sim.bots) < cfg.maxBots &&
+		humans+len(sim.bots) < driftlineCapacity {
 		lambda := gap / 600.0 * cfg.scale // per second
 		if maxLambda := cfg.scale / 90.0; lambda > maxLambda {
 			lambda = maxLambda
@@ -430,6 +456,13 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	if h := local.Hour(); h < 6 {
 		return
 	}
+	// Roll first, spend the daily budget only on a score that
+	// actually lands: incrementing before the 0.35 roll burned
+	// the 24/day cap down to ~8 real scores.
+	rng := rand.New(rand.NewSource(int64(b.seed ^ uint64(b.leave.Unix()))))
+	if rng.Float64() > 0.35 {
+		return
+	}
 	st.mu.Lock()
 	day := local.Format("2006-01-02")
 	if st.sim != nil && st.sim.scoreDay != day {
@@ -440,9 +473,8 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	if !over {
 		st.sim.scoresToday++
 	}
-	rng := rand.New(rand.NewSource(int64(b.seed ^ uint64(now.Unix()))))
 	st.mu.Unlock()
-	if over || rng.Float64() > 0.35 {
+	if over {
 		return
 	}
 	score := int(400 + rng.NormFloat64()*250)
@@ -452,7 +484,8 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	if score > 2000 {
 		score = 2000
 	}
-	st.addScore(s.runtimeDir, b.name, score)
+	// Stamp the departure, not the catch-up batch time.
+	st.addScoreAt(s.runtimeDir, b.name, score, b.leave.Unix())
 }
 
 // simBotPos evaluates a bot's lazy trajectory: waypoint patrol

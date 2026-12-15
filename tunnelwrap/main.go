@@ -435,6 +435,10 @@ func registerBuildInfoOnce() {
 //
 // The quick-tunnel hostname is captured from the client's own output, so the
 // host process can poll cf_host() instead of parsing logs itself.
+// startPrevWait bounds how long start() waits for a previous
+// connector generation to finish exiting. A var for tests.
+var startPrevWait = 60 * time.Second
+
 func start(localURL string) int {
 	token := tunnelToken()
 	proto := tunnelProtocol()
@@ -453,6 +457,12 @@ func start(localURL string) int {
 
 	// Restart while the previous connector is still exiting:
 	// wait (bounded) for it to leave rather than double-running.
+	// Graceful connector shutdown can take well past the old
+	// 15s bound, and the caller treated the refusal as a hard
+	// start failure with no retry -- one slow exit killed the
+	// tunnel until a manual toggle. Wait in slices up to
+	// startPrevWait; the host side additionally retries.
+	deadline := time.Now().Add(startPrevWait)
 	for {
 		mu.Lock()
 		if running {
@@ -464,6 +474,14 @@ func start(localURL string) int {
 		if prevDone == nil {
 			break
 		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return 1
+		}
+		slice := remain
+		if slice > 5*time.Second {
+			slice = 5 * time.Second
+		}
 		select {
 		case <-prevDone:
 			mu.Lock()
@@ -471,8 +489,7 @@ func start(localURL string) int {
 				done = nil
 			}
 			mu.Unlock()
-		case <-time.After(15 * time.Second):
-			return 1
+		case <-time.After(slice):
 		}
 	}
 	mu.Lock()
@@ -533,13 +550,18 @@ func start(localURL string) int {
 	// pipe, the old drain and saved descriptors would leak, and
 	// the console would go permanently silent. Restore first.
 	restoreStdioLocked()
-	restore := redirectStdioToPipe(myGen)
+	restore, captureOK := redirectStdioToPipeFull(myGen)
 	if restore != nil {
 		g_restoreStdio = restore
 		g_stdioGen = myGen
 	}
 	stdioMu.Unlock()
-	if restore == nil {
+	if restore == nil || !captureOK {
+		// Partial redirect counts as capture failure when
+		// fd 2 -- the registration channel -- was not
+		// redirected: no registration line can be observed,
+		// so the fixed-hostname fallback must arm, and the
+		// connector's own output is reaching the console.
 		hostMu.Lock()
 		captureFailed = true
 		hostMu.Unlock()
@@ -591,27 +613,42 @@ func start(localURL string) int {
 	go func() {
 		defer close(myDone)
 		_ = app.Run(args)
-		// The client is gone: an edge that dropped the last channel, a bad
-		// argument, or a host that killed it. Report that honestly instead of
-		// leaving "running" set, which would make cf_state claim a live tunnel
-		// that no longer exists.
-		mu.Lock()
-		current := gen == myGen
-		if current {
-			running = false
-		}
-		mu.Unlock()
-		if current {
-			// Clear hostname and connection state with the
-			// death, same as cf_stop: cf_host must not keep
-			// handing out a dead name for a later watcher to
-			// resurrect, and state() tells stopped from idle
-			// via started, not via a retained hostname.
-			clearHostState()
-		}
+		connectorExited(myGen)
 	}()
 
 	return 0
+}
+
+// connectorExited records a connector generation's exit:
+// running cleared, hostname dropped, and stdio restored.
+// Restoring here -- not only in cf_stop -- is what saves a
+// classic deployment whose launcher never calls cf_stop
+// after a self-death: fd 1/2 stayed redirected into the
+// capture pipe, the host console went silent, and the next
+// start risked the pipe-into-pipe leak. Generation-tagged,
+// so a newer start that already took the descriptors over
+// is never restored over.
+func connectorExited(myGen int) {
+	// The client is gone: an edge that dropped the last
+	// channel, a bad argument, or a host that killed it.
+	// Report that honestly instead of leaving "running"
+	// set, which would make cf_state claim a live tunnel
+	// that no longer exists.
+	mu.Lock()
+	current := gen == myGen
+	if current {
+		running = false
+	}
+	mu.Unlock()
+	if current {
+		// Clear hostname and connection state with the
+		// death, same as cf_stop: cf_host must not keep
+		// handing out a dead name for a later watcher to
+		// resurrect, and state() tells stopped from idle
+		// via started, not via a retained hostname.
+		clearHostState()
+		restoreStdioIfGen(myGen)
+	}
 }
 
 var (
@@ -639,10 +676,32 @@ var (
 // A nil return means the redirect did not happen and the caller must assume
 // output still goes wherever the host put it. That is a degraded state, not an
 // error: losing the client would be worse than a noisy one.
+// stdioCaptureOK: capture counts as working only when fd 2
+// was redirected -- that is where registration lines arrive.
+func stdioCaptureOK(keptFds []int) bool {
+	for _, fd := range keptFds {
+		if fd == 2 {
+			return true
+		}
+	}
+	return false
+}
+
 func redirectStdioToPipe(myGen int) func() {
+	restore, _ := redirectStdioToPipeFull(myGen)
+	return restore
+}
+
+// redirectStdioToPipeFull additionally reports whether fd 2
+// (the connector's log/registration channel) was actually
+// redirected. A one-sided redirect that captured only fd 1
+// previously looked like full capture: captureFailed stayed
+// false, the fixed-hostname fallback never armed, and
+// connector output leaked to the console.
+func redirectStdioToPipeFull(myGen int) (func(), bool) {
 	r, w, err := os.Pipe()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	writeFd := int(w.Fd())
 
@@ -669,8 +728,13 @@ func redirectStdioToPipe(myGen int) func() {
 	if len(kept) == 0 {
 		_ = w.Close()
 		_ = r.Close()
-		return nil
+		return nil, false
 	}
+	keptFds := make([]int, 0, len(kept))
+	for _, sv := range kept {
+		keptFds = append(keptFds, sv.fd)
+	}
+	captureOK := stdioCaptureOK(keptFds)
 
 	// The saved stdout descriptor is where drain() forwards the game
 	// server's own console lines; stderr's saved copy is never written
@@ -703,7 +767,7 @@ func redirectStdioToPipe(myGen int) func() {
 			_ = unix.Dup2(s.dup, s.fd)
 			_ = unix.Close(s.dup)
 		}
-	}
+	}, captureOK
 }
 
 // --- console forwarding -----------------------------------------------------
@@ -1163,11 +1227,18 @@ func cf_stop() C.int {
 		case <-doneCh:
 			restoreStdioIfGen(oldGen)
 		case <-time.After(cfStopWait):
+			// Slow exit: restore ONLY when the
+			// connector actually leaves. The old
+			// 40s unconditional restore put fd 1/2
+			// back while a still-running connector
+			// kept writing -- its shutdown output
+			// landed on the real console. While we
+			// wait, drain keeps forwarding the
+			// game's own lines, and start() waits
+			// on the same done channel, so a
+			// restart cannot double-run.
 			go func() {
-				select {
-				case <-doneCh:
-				case <-time.After(40 * time.Second):
-				}
+				<-doneCh
 				restoreStdioIfGen(oldGen)
 			}()
 		}

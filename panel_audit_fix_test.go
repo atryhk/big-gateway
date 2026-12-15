@@ -46,7 +46,11 @@ func TestAuditUnchangedSavePinsNothing(t *testing.T) {
 	if restart {
 		t.Fatal("hot-only change claimed restart-required (P1-1)")
 	}
-	if len(s.envOverrides) != 1 || s.envOverrides["NOTIFY_NAME"] != "mouse-1" {
+	// NOTIFY_NAME is a notification-family change: it takes
+	// console ownership (NOTIFY_CONSOLE marker) by design, and
+	// nothing else lands.
+	if len(s.envOverrides) != 2 || s.envOverrides["NOTIFY_NAME"] != "mouse-1" ||
+		s.envOverrides["NOTIFY_CONSOLE"] != "1" {
 		t.Fatalf("change-set wrong: %v", s.envOverrides)
 	}
 	// One restart-class change does claim restart.
@@ -61,17 +65,22 @@ func TestAuditUnchangedSavePinsNothing(t *testing.T) {
 	}
 }
 
-// P0-1: alias-deployed secret is env-managed: shown disabled,
-// never copied into settings, alias rotation keeps winning.
+// P0-1 (notify contract): alias-deployed notification secret
+// is never panel-locked (console can take ownership), never
+// copied into settings by an unrelated save, and alias
+// rotation keeps winning until the console saves the family.
 func TestAuditAliasManagedNotCopied(t *testing.T) {
 	s := reachTestState(t)
 	t.Setenv("TG_BOT_TOKEN", "alias-token-1")
-	if !s.envManaged("NOTIFY_TOKEN") {
-		t.Fatal("alias spelling not recognised as env-managed")
+	if s.envManaged("NOTIFY_TOKEN") {
+		t.Fatal("notify family must not be panel-locked")
+	}
+	if !s.envManagedViaAlias("NOTIFY_TOKEN") {
+		t.Fatal("alias spelling not recognised")
 	}
 	formHTML := s.adminSettingsForm("secret", "/x", "csrf")
-	if !strings.Contains(formHTML, "旧拼写") {
-		t.Fatal("alias-managed note missing")
+	if !strings.Contains(formHTML, "面板环境变量也有此项") {
+		t.Fatal("alias panel-value note missing")
 	}
 	form := browserForm(s, "secret")
 	form["NOTIFY_NAME"] = []string{"x"}

@@ -1,32 +1,48 @@
-// Driftline 游戏服务器（离线版）。
-// 竞技场房间、排行榜与 bot 陪练。原生引擎文件随服务器文件一同
-// 部署，启动时普通加载本地 driftline-engine.so，不联网拉取任何
-// 内容；游戏设置在 /admin 页面修改。
 'use strict';
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-
-const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || '3000', 10);
+const PORT = [process.env.SERVER_PORT, process.env.PORT].map((v) => /^\d{1,5}$/.test(v || '') ? +v : 0).find((v) => v >= 1 && v <= 65535) || 3000;
+const STATE_BASE = path.resolve((process.env.APP_BASE_DIR || '').trim() || __dirname); // 状态目录与引擎对齐
+process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || STATE_BASE;
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
 const START = Date.now();
 let players = 0;
-// 排行榜文件与引擎共用同一份，格式一致。
-const SCORE_FILE = path.join(__dirname, '.local', 'state', 'driftline.json');
-// 排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。
+const humans = new Map(); let botDay = ['', 0];
+function simCfg() {
+  let marker = {};
+  try { marker = JSON.parse(fs.readFileSync(path.join(STATE_BASE, '.local', 'state', 'driftline-game.json'), 'utf-8')); } catch (e) {}
+  const pick = (envName, key) => (process.env[envName] || '').trim() || String(marker[key] ?? '').trim();
+  const on = !['0', 'false', 'off', 'no'].includes(pick('SIM_PLAYERS', 'sim_players').toLowerCase());
+  const level = pick('SIM_LEVEL', 'sim_level').toLowerCase();
+  const scale = level === 'quiet' ? 0.45 : level === 'lively' ? 1.7 : 1;
+  const parsed = parseInt(pick('SIM_MAX', 'sim_max'), 10);
+  const cap = Number.isFinite(parsed) ? Math.max(0, Math.min(parsed, 28)) : 28;
+  return { on, scale, cap, tz: pick('SIM_TZ', 'sim_tz') || process.env.TZ || '' };
+}
+const sim = simCfg();
+function simHour() {
+  try {
+    return sim.tz ? +new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: sim.tz }).format(new Date()) % 24
+      : new Date().getHours();
+  } catch (e) { return new Date().getHours(); }
+}
+function humanCount() {
+  const now = Date.now();
+  for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
+  return humans.size;
+}
+const SCORE_FILE = path.join(STATE_BASE, '.local', 'state', 'driftline.json');
 function sanitizeName(s) {
   const cleaned = [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim()].slice(0, 24).join('').trim();
   return cleaned || 'pilot';
 }
-
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
-
-// 收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。
 const scoreHits = new Map();
 function scoreAllowed(key) {
   const now = Date.now();
@@ -41,15 +57,26 @@ function scoreAllowed(key) {
   }
   return true;
 }
-
-let scores = (() => {
+function readScores(file) {
+  const rows = JSON.parse(fs.readFileSync(file, 'utf-8')).scores;
+  if (!Array.isArray(rows)) throw new Error('scores shape');
+  return rows.filter((r) => r && typeof r.name === 'string' &&
+      typeof r.score === 'number' && Number.isFinite(r.score))
+    .map((r) => ({ name: sanitizeName(r.name),
+      score: Math.max(0, Math.min(Math.trunc(r.score), 1000000)),
+      at: typeof r.at === 'number' ? Math.trunc(r.at) : 0 }))
+    .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
+}
+function loadScores() {
   try {
     fs.chmodSync(SCORE_FILE, 0o600);
-    const rows = JSON.parse(fs.readFileSync(SCORE_FILE, 'utf-8')).scores || [];
-    return rows.map((r) => ({ name: sanitizeName(String(r.name)),
-      score: parseInt(r.score, 10) || 0, at: parseInt(r.at, 10) || 0 }));
+    return readScores(SCORE_FILE);
   } catch (e) {
-    // 排行榜文件是状态目录的既定形状：新部署先落空榜。
+    if (e.code !== 'ENOENT') {
+      try { fs.renameSync(SCORE_FILE,
+        SCORE_FILE + '.bad-' + Math.floor(Date.now() / 1000)); } catch (ignored) {}
+    }
+    try { return readScores(SCORE_FILE + '.bak'); } catch (ignored) {}
     try {
       fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
       if (!fs.existsSync(SCORE_FILE)) {
@@ -57,46 +84,53 @@ let scores = (() => {
           { mode: 0o600 });
         fs.chmodSync(SCORE_FILE, 0o600);
       }
-    } catch (ignored) { /* 落盘失败不影响游戏 */ }
+    } catch (ignored) {}
     return [];
   }
-})();
-
-// 排行榜落盘：可读 JSON，重启不清零。
+}
+let scores = loadScores();
 function saveScores() {
-  if (engineLive) return;
+  if (engineLive) return false;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(SCORE_FILE + '.tmp',
-      JSON.stringify({ scores: scores.slice(0, 100) }) + '\n',
-      { mode: 0o600 });
-    fs.chmodSync(SCORE_FILE + '.tmp', 0o600);
-    fs.renameSync(SCORE_FILE + '.tmp', SCORE_FILE);
-  } catch (e) { /* 落盘失败不影响游戏 */ }
+    const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
+    for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
+      const fd = fs.openSync(file + '.tmp', 'w', 0o600);
+      fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd);
+      fs.chmodSync(file + '.tmp', 0o600);
+      fs.renameSync(file + '.tmp', file);
+    }
+    return true;
+  } catch (e) { return false; }
 }
-
-// 引擎运行后兜底面绝不再写共享排行榜（旧快照覆盖真人分，P0-4）。
 let engineLive = false;
 function tickPlayers() {
   if (engineLive) { setTimeout(tickPlayers, 45000); return; }
-  const hour = new Date().getHours();
-  const peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
+  if (!sim.on) { players = 0; setTimeout(tickPlayers, 45000); return; }
+  const hour = simHour();
+  let peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
+  peak = Math.max(0, Math.min(sim.cap, Math.round(peak * sim.scale)) - humanCount());
   if (players < peak && Math.random() < 0.4) players += 1;
   else if (players > peak && Math.random() < 0.3) players -= 1;
-  if (players < 1) { setTimeout(tickPlayers, 45000); return; }
-  const name = 'pilot-' + String(1 + Math.floor(Math.random() * 28)).padStart(2, '0');
-  scores.push({ name, score: 100 + Math.floor(Math.random() * 838),
-    at: Math.floor(Date.now() / 1000) });
-  scores.sort((a, b) => b.score - a.score || a.at - b.at);
-  scores = scores.slice(0, 100);
-  saveScores();
+  players = Math.min(players, sim.cap);
+  if (players >= 1 && hour >= 6 && Math.random() <= 0.35) {
+    const day = new Date().toDateString();
+    if (botDay[0] !== day) botDay = [day, 0];
+    if (botDay[1] < 24) {
+      botDay[1] += 1;
+      scores.push({ name: 'pilot-' + String(1 + Math.floor(Math.random() * 28)).padStart(2, '0'),
+        score: 100 + Math.floor(Math.random() * 838),
+        at: Math.floor(Date.now() / 1000) });
+      scores.sort((a, b) => b.score - a.score || a.at - b.at);
+      scores = scores.slice(0, 100);
+      saveScores();
+    }
+  }
   setTimeout(tickPlayers, 45000);
 }
-
 function rooms() {
-  // 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
   const out = [];
-  let left = players;
+  let left = players + humanCount();
   [16, 8, 8].forEach((capacity, i) => {
     const n = Math.min(left, capacity);
     if (i === 0 || n > 0) {
@@ -106,16 +140,12 @@ function rooms() {
   });
   return out;
 }
-
 function status() {
   return { game: 'driftline', version: '1.0',
     uptime_s: Math.floor((Date.now() - START) / 1000),
-    players_online: players, capacity: 32, rooms: rooms(),
+    players_online: players + humanCount(), capacity: 32, rooms: rooms(),
     asset_pack: 'driftline-assets-1.0' };
 }
-
-
-// 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）。
 const GAME_CSS = 'body{font-family:system-ui,sans-serif;background:#0b1020;' +
   'color:#e8ecf8;margin:2rem}a{color:#8fd0ff}';
 const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
@@ -124,7 +154,6 @@ const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
 const ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' +
   '{"name":"arena-2","capacity":8},{"name":"arena-3","capacity":8}]}';
 function faviconIco() {
-  // 与引擎同字节的 32x32 ICO（一张脸一种图标格式）。
   const out = Buffer.alloc(22 + 40 + 32 * 32 * 4);
   out[2] = 1; out[4] = 1; out[6] = 32; out[7] = 32;
   out.writeUInt16LE(1, 10); out.writeUInt16LE(32, 12);
@@ -163,7 +192,6 @@ function ensureAssets() {
     }
   } catch (e) { /* 资产落盘失败不影响游戏 */ }
 }
-
 const PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Driftline</title>' +
   '<link rel="stylesheet" href="/assets/game.css">' +
@@ -175,7 +203,6 @@ const PAGE = '<!doctype html><html lang="en"><head>' +
   ' - <a href="/gallery">Gallery</a>' +
   ' - <a href="/about">About</a> - <a href="/admin">Admin</a></p>' +
   '<script src="/assets/game.js"></script></body></html>';
-
 const ABOUT = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>About Driftline</title></head>' +
   '<body><h1>About Driftline</h1><p>Driftline is a small realtime ' +
@@ -210,9 +237,6 @@ const ADMIN = '<!doctype html><html lang="en"><head>' +
   'autocomplete="current-password"></label> ' +
   '<button type="submit">Sign in</button></form>' +
   '</body></html>';
-
-// 降级面同样门外可见：观战报本服真实 status/榜单，媒体面只说
-// 库是什么（站长台与播放由引擎服务，降级期不冒充可用）。
 const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Driftline spectate</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
@@ -241,9 +265,6 @@ function spectate() {
   body.at = body.uptime_s;
   return body;
 }
-
-// 图库：竞技场场景与壁纸，代码现场绘制为真 PNG
-// （与引擎面同一图库，字节如实计数）。
 const GALLERY_ITEMS = [
     ["arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11],
     ["falcon-run", "Falcon run", "scene", 480, 640, 23],
@@ -341,75 +362,89 @@ function galleryPage(page) {
 function galleryFind(slug) {
   return GALLERY_ITEMS.find((it) => it[0] === slug) || null;
 }
-
 function serveGame() {
   http.createServer((req, res) => {
+    const urlPath = req.url.split('?')[0];
     const send = (body, kind) => {
       res.writeHead(200, { 'Content-Type': kind || 'application/json' });
-      res.end(body);
+      res.end(req.method === 'HEAD' ? undefined : body);
     };
-    if (req.url === '/' || req.url === '/index.html') {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(200, { 'Content-Type': 'text/plain',
+        Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS' });
+      res.end(); return;
+    }
+    if (urlPath === '/' || urlPath === '/index.html') {
       send(PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/api/status') {
+    } else if (urlPath === '/api/status') {
       send(JSON.stringify(status()));
-    } else if (['/health', '/healthz', '/ping'].includes(req.url)) {
+    } else if (['/health', '/healthz', '/ping'].includes(urlPath)) {
       send(JSON.stringify(Object.assign({ status: 'degraded' }, status())));
-    } else if (req.url === '/api/rooms') {
+    } else if (urlPath === '/api/assets') {
+      let size = 0;
+      try { size = fs.statSync(ENGINE).size; } catch (e) {}
+      send(JSON.stringify({ game: 'driftline',
+        asset_pack: 'driftline-assets-1.0', present: size > 0 ? 1 : 0,
+        total: 1, bytes_total: size }));
+    } else if (urlPath === '/api/rooms') {
       send(JSON.stringify({ rooms: rooms() }));
-    } else if (req.url === '/api/leaderboard') {
+    } else if (urlPath === '/api/leaderboard') {
       send(JSON.stringify({ scores: scores.slice(0, 20) }));
-    } else if (req.url === '/leaderboard') {
+    } else if (urlPath === '/leaderboard') {
       const rows = scores.slice(0, 20)
         .map((r) => '<li>' + escapeHtml(r.name) + ' ' + r.score + '</li>').join('');
       send('<!doctype html><title>Driftline leaderboard</title>' +
         '<h1>Leaderboard</h1><ol>' + rows + '</ol>',
         'text/html; charset=utf-8');
-    } else if (req.url === '/robots.txt') {
+    } else if (urlPath === '/robots.txt') {
       send('User-agent: *\nDisallow: /api/\n',
         'text/plain; charset=utf-8');
-    } else if (req.url === '/favicon.ico') {
+    } else if (urlPath === '/favicon.ico') {
       send(FAVICON, 'image/x-icon');
-    } else if (req.url === '/assets/game.css') {
+    } else if (urlPath === '/assets/game.css') {
       send(GAME_CSS, 'text/css; charset=utf-8');
-    } else if (req.url === '/assets/game.js') {
+    } else if (urlPath === '/assets/game.js') {
       send(GAME_JS, 'text/javascript; charset=utf-8');
-    } else if (req.url === '/assets/arena.css' ||
-        req.url === '/assets/arena.js') {
+    } else if (urlPath === '/assets/arena.css' ||
+        urlPath === '/assets/arena.js') {
       try {
         const data = fs.readFileSync(path.join(__dirname, 'assets',
-          req.url.split('/').pop()));
-        send(data, req.url.endsWith('.css')
+          urlPath.split('/').pop()));
+        send(data, urlPath.endsWith('.css')
           ? 'text/css; charset=utf-8'
           : 'text/javascript; charset=utf-8');
       } catch (e) {
         res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(NOT_FOUND);
       }
-    } else if (req.url === '/assets/arena.json') {
+    } else if (urlPath === '/assets/arena.json') {
       send(ARENA_JSON);
-    } else if (req.url === '/admin') {
+    } else if (urlPath === '/admin') {
       send(ADMIN, 'text/html; charset=utf-8');
     } else if (req.method === 'POST' &&
         req.url.split('?')[0] === '/api/score') {
-      // 兜底服同样收分：与引擎同一排行榜文件同一格式。
       let raw = '';
       req.on('data', (c) => { if (raw.length < 4096) raw += c; });
       req.on('end', () => {
         try {
           const data = JSON.parse(raw || '{}');
-          const name = sanitizeName(String(data.name || ''));
-          const score = parseInt(data.score, 10);
-          if (!(score >= 0 && score <= 10000000)) throw 0;
+          if (typeof data.name !== 'string' || !Number.isInteger(data.score)) throw 0;
+          const name = sanitizeName(data.name);
+          const score = Math.max(0, Math.min(data.score, 1000000));
           if (!scoreAllowed(req.socket.remoteAddress || '')) {
             res.writeHead(429);
             res.end();
             return;
           }
+          if (engineLive) {
+            res.writeHead(503, { 'Retry-After': '2' }); res.end(); return;
+          }
+          humans.set(req.socket.remoteAddress || '', Date.now());
           scores.push({ name, score,
             at: Math.floor(Date.now() / 1000) });
           scores.sort((a, b) => b.score - a.score || a.at - b.at);
           scores = scores.slice(0, 100);
-          saveScores();
+          if (!saveScores()) { res.writeHead(500); res.end(); return; }
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end('{"ok":true}');
         } catch (e) {
@@ -417,27 +452,29 @@ function serveGame() {
           res.end();
         }
       });
-    } else if (req.url === '/about') {
+    } else if (urlPath === '/about') {
       send(ABOUT, 'text/html; charset=utf-8');
-    } else if (req.url === '/media') {
+    } else if (urlPath === '/media') {
       send(MEDIA_PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/spectate') {
+    } else if (urlPath === '/spectate') {
       send(SPECTATE_PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/api/spectate') {
+    } else if (urlPath === '/api/spectate') {
       send(JSON.stringify(spectate()));
-    } else if (req.url.split('?')[0] === '/gallery') {
-      const m = /[?&]page=(\d+)/.exec(req.url);
+    } else if (urlPath === '/gallery' ||
+        /^\/gallery\/\d{1,6}$/.test(urlPath)) {
+      const m = /[?&]page=(\d{1,6})(?:&|$)/.exec(req.url) ||
+        /^\/gallery\/(\d{1,6})$/.exec(urlPath);
       send(galleryPage(m ? +m[1] : 1), 'text/html; charset=utf-8');
-    } else if (req.url.startsWith('/gallery/img/') ||
-        req.url.startsWith('/gallery/download/')) {
+    } else if (urlPath.startsWith('/gallery/img/') ||
+        urlPath.startsWith('/gallery/download/')) {
       const item = galleryFind(
-        req.url.split('/').pop().replace(/\.png$/, ''));
+        urlPath.split('/').pop().replace(/\.png$/, ''));
       if (!item) { res.writeHead(404); res.end(NOT_FOUND); }
       else {
         const data = galleryPNG(item);
         const head = { 'Content-Type': 'image/png',
           'Content-Length': data.length };
-        if (req.url.startsWith('/gallery/download/')) {
+        if (urlPath.startsWith('/gallery/download/')) {
           head['Content-Disposition'] =
             'attachment; filename="' + item[0] + '.png"';
         }
@@ -447,20 +484,19 @@ function serveGame() {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(NOT_FOUND);
     }
+  }).on('error', (e) => {
+    fs.writeSync(1, 'Driftline cannot listen on port ' + PORT +
+      ' (' + e.message + '); exiting\n');
+    process.exit(1);
   }).listen(PORT);
 }
-
-// 本地引擎：只加载同目录的 driftline-engine.so。
 function arch() {
-  // 返回本机架构名；不支持时明说需要哪种引擎构建。
   if (process.arch === 'x64') return 'x86_64';
   if (process.arch === 'arm64') return 'aarch64';
   throw new Error('unsupported architecture: ' + process.arch +
     ' (need an x86_64 or aarch64 driftline-engine.so build)');
 }
-
 function checkEngine() {
-  // 确认本地引擎文件在位且架构可支持，缺失时明说放法。
   const a = arch();
   if (!fs.existsSync(ENGINE)) {
     throw new Error('driftline-engine.so not found next to index.js; ' +
@@ -468,8 +504,6 @@ function checkEngine() {
   }
   return ENGINE;
 }
-
-// 普通加载本地引擎文件。
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'offline';
   const koffi = require('koffi');
@@ -481,11 +515,9 @@ function loadEngine(p) {
       ' (' + e.message + '); check the engine build matches this ' +
       'architecture and libc');
   }
-  // 返回值是错误字符串，成功为 null。
   const boot = engine.func('const char* driftline_engine_boot(const char* profile)');
   const bootError = boot(process.env.DRIFTLINE_PROFILE || process.env.SERVICE_PROFILE || '');
   if (bootError) throw new Error('engine failed to start: ' + bootError);
-  // 引擎自检：状态位异常说明引擎没有完整启动。
   let flags = 0;
   try { flags = engine.func('int driftline_engine_status()')(); } catch (e) { flags = 0; }
   if (flags & 0x500) {
@@ -494,7 +526,6 @@ function loadEngine(p) {
   }
   return engine;
 }
-
 function main() {
   ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
@@ -511,5 +542,4 @@ function main() {
     serveGame();
   }
 }
-
 main();

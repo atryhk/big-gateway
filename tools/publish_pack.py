@@ -19,7 +19,19 @@ commit in the pack repository that changes nothing but the timestamp.
 Authentication is a token in EDGE_TOKEN. It needs write access to the pack
 repository only, which is the reason the two are separate repositories in the
 first place: the build project does not get to push to itself, and this runs in
-the build project's CI with a token scoped to one repository.
+the build project's CI with a token scoped to one repository. The token is
+handed to git through a credential helper that reads it from the environment:
+it never appears in a URL, in .git/config, or in an error message.
+
+Signing policy (tools/signing_policy.json, bug-hunt4 team 14/15): the
+manifest is signed whenever MANIFEST_SIGNING_KEY is set. Without a key it
+publishes unsigned ONLY while the policy file explicitly declares
+"unsigned-declared" (the pre-G1 empty-key period) AND the pack repository
+has never carried a signed manifest. A missing/unreadable policy, a
+"required" policy, REQUIRE_SIGNING=1, or a previously signed pack with
+the key now missing (deleted secret) all refuse to publish -- a signed
+channel must never silently downgrade. Setting the key for real means
+flipping the policy to "required" in the same change.
 
     python3 tools/publish_pack.py --src artifacts
     python3 tools/publish_pack.py --src artifacts --dry-run
@@ -68,6 +80,8 @@ DEFAULT_BRANCH = "main"
 # Where the files live inside the pack repository.
 LIB_DIR = "pykit/assets/lib"
 MANIFEST = "pykit/assets/assets.json"
+# pack 内的签名状态标记（已签渠道降级拒绝的依据）。
+SIGNING_STATE = "pykit/assets/signing-state.json"
 # The URL a launcher builds: it never learns where the bytes came from.
 RAW_BASE = "https://raw.githubusercontent.com/{repo}/{branch}/" + LIB_DIR
 
@@ -80,18 +94,42 @@ def sha256_of(path: Path) -> str:
     return h.hexdigest()
 
 
+def redact(text: str) -> str:
+    """凭据脱敏：异常/日志里绝不出现 EDGE_TOKEN 或带凭据的 URL。"""
+    import re
+    token = os.environ.get("EDGE_TOKEN", "").strip()
+    if token:
+        text = text.replace(token, "***")
+    return re.sub(r"(https://)[^/@\s]+@", r"\1***@", text)
+
+
 def run(args: list[str], cwd: Path | None = None, quiet: bool = True) -> str:
     proc = subprocess.run(
         args, cwd=cwd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        raise RuntimeError("%s failed: %s" % (" ".join(args), detail))
+        detail = redact((proc.stderr or proc.stdout).strip())
+        raise RuntimeError("%s failed: %s"
+                           % (redact(" ".join(args)), detail))
     return proc.stdout if quiet else proc.stdout + proc.stderr
 
 
+# 凭据助手只引用环境变量名：令牌值不进 URL、不进 .git/config、
+# 不进进程命令行（ps 可见面）。
+CREDENTIAL_HELPER = ("!f() { echo username=x-access-token; "
+                     "echo \"password=$EDGE_TOKEN\"; }; f")
+
+
 def clone(repo: str, branch: str, token: str, dest: Path) -> None:
-    url = "https://x-access-token:%s@github.com/%s.git" % (token, repo)
-    run(["git", "clone", "--depth", "1", "--branch", branch, url, str(dest)])
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise SystemExit("invalid pack repository name")
+    url = "https://github.com/%s.git" % repo
+    run(["git", "-c", "credential.helper=", "-c",
+         "credential.helper=" + CREDENTIAL_HELPER,
+         "clone", "--depth", "1", "--branch", branch, url, str(dest)])
+    # push 同样走环境变量凭据助手（config 里只有助手脚本，无令牌值）。
+    run(["git", "config", "credential.helper", CREDENTIAL_HELPER],
+        cwd=dest)
 
 
 def build_manifest(src: Path, repo: str, branch: str) -> dict:
@@ -158,6 +196,34 @@ def ed25519_sign(seed, message):
                        "little") % _ED_L
     s = (r + k * a) % _ED_L
     return pub, r_enc + s.to_bytes(32, "little")
+def signing_policy() -> str:
+    """tools/signing_policy.json 的 mode；缺失/损坏返回 ""（拒发）。"""
+    path = Path(__file__).resolve().parent / "signing_policy.json"
+    try:
+        mode = json.loads(path.read_text(encoding="utf-8")).get("mode", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return mode if mode in ("required", "unsigned-declared") else ""
+
+
+def previously_signed(work: Path) -> bool:
+    """pack 现有清单是否已签（有 .sig 或信封带 key_id+计数）。
+
+    已签渠道在钥被误删后必须拒发未签名包，而不是悄悄降级；
+    空钥期从未签过则不受影响。
+    """
+    if (work / (MANIFEST + ".sig")).is_file():
+        return True
+    # 签名状态标记：.sig 被误删时仍能识别已签渠道（未签名信封
+    # 本身也带 key_id/计数，不能拿信封字段当已签证据）。
+    try:
+        state = json.loads((work / SIGNING_STATE).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return state.get("signed") is True
+
+
 def sign_manifest(manifest):
     """给清单加信封字段并签名；返回 (manifest_bytes, sig_bytes|None)。"""
     import base64, time
@@ -168,12 +234,30 @@ def sign_manifest(manifest):
                      "expires_at": int(time.time()) + 180 * 86400})
     raw = (json.dumps(manifest, indent=2) + "\n").encode()
     if not key:
+        # 无钥发布只许声明式空钥期：策略文件显式 unsigned-declared
+        # 且 REQUIRE_SIGNING 未开。策略缺失/损坏/required 一律拒发
+        # （fail-closed），不再静默 fail-open。已签 pack 的降级拒绝
+        # 在 main() 里查 pack 现状后执行（见 previously_signed）。
         if os.environ.get("REQUIRE_SIGNING") == "1":
             raise SystemExit("REQUIRE_SIGNING=1 but MANIFEST_SIGNING_KEY "
                              "is not set; refusing to publish unsigned")
-        print("MANIFEST_SIGNING_KEY not set; publishing UNSIGNED index "
+        if signing_policy() != "unsigned-declared":
+            raise SystemExit(
+                "MANIFEST_SIGNING_KEY is not set and "
+                "tools/signing_policy.json does not declare "
+                "unsigned-declared; refusing to publish unsigned "
+                "(fail-closed)")
+        print("::warning::MANIFEST_SIGNING_KEY not set; publishing "
+              "UNSIGNED index under the declared empty-key policy "
               "(launchers with UPDATE_KEYS configured will refuse it)",
               file=sys.stderr)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as fh:
+                fh.write("### ⚠️ 未签名发布（声明式空钥期）\n\n"
+                         "MANIFEST_SIGNING_KEY 未配置，本次 pack 清单"
+                         "未签名。设钥时须同批把 "
+                         "tools/signing_policy.json 改为 required。\n")
         return raw, None
     seed = base64.b64decode(key)
     if len(seed) != 32:
@@ -225,11 +309,26 @@ def main() -> int:
         for name, _, _ in FILES:
             shutil.copy2(src / name, lib / name)
 
+        if manifest_sig is None and previously_signed(work):
+            raise SystemExit(
+                "pack repository already carries a SIGNED manifest "
+                "but MANIFEST_SIGNING_KEY is not set; refusing to "
+                "downgrade a signed channel to unsigned (restore the "
+                "secret, or deliberately retire signing first)")
         target = work / MANIFEST
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(manifest_raw)
+        sig_target = work / (MANIFEST + ".sig")
         if manifest_sig is not None:
-            (work / (MANIFEST + ".sig")).write_bytes(manifest_sig)
+            sig_target.write_bytes(manifest_sig)
+            (work / SIGNING_STATE).write_text(json.dumps(
+                {"signed": True,
+                 "key_id": json.loads(manifest_raw).get("key_id")},
+                indent=2) + "\n", encoding="utf-8")
+        elif sig_target.exists():
+            # 陈旧 .sig 必须删：留着会让启动器拿旧签名验新清单，
+            # 轻则拒收新包、重则掩盖未签名降级。
+            sig_target.unlink()
 
         # Nothing to say if the tree already matches. A re-run of the same build
         # should not add a commit that only moves a timestamp.

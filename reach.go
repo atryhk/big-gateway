@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,28 +105,50 @@ func normNodeSwitch(v string) string {
 func (s *runtimeState) envSourceLayer(key string) string {
 	names := []string{key}
 	names = append(names, envAliases[key]...)
-	// Console-owned relay/rotation values outrank env in readEnv.
-	if relayConsoleKey(key) && s.relayConsoleOwned() {
+	// Mirror lookupEnv/getEnv precedence exactly, or the label
+	// lies about which layer supplied the effective value:
+	// console-owned families + tombstones first, then the
+	// environment across every spelling, then settings across
+	// every spelling, then self-published/deferred values,
+	// then compiled defaults.
+	if _, ok := s.ownedSettingsValue(key); ok {
+		return "console"
+	}
+	deferred := false
+	for _, n := range names {
+		v := environValueOf(n)
+		if v == "" && s.environSnapshotHas(n) {
+			// Scrubbed after the boot snapshot: the snapshot
+			// copy in envOverrides is still the environ layer,
+			// not a console setting.
+			s.mu.RLock()
+			v = strings.TrimSpace(s.envOverrides[n])
+			s.mu.RUnlock()
+		}
+		if v == "" {
+			continue
+		}
+		if isSelfPublishedEnv(n, v) ||
+			((n == "PUBLIC_HOST" || n == "ARGO_DOMAIN") &&
+				isTempRelayHost(v)) {
+			deferred = true
+			continue
+		}
+		return "env"
+	}
+	for _, n := range names {
+		if s.environSnapshotHas(n) {
+			continue
+		}
 		s.mu.RLock()
-		_, ok := s.envOverrides[key]
+		v, ok := s.envOverrides[n]
 		s.mu.RUnlock()
-		if ok {
+		if ok && strings.TrimSpace(v) != "" {
 			return "console"
 		}
 	}
-	for _, n := range names {
-		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
-			return "env"
-		}
-		if _, ok := envFromLibc(n); ok {
-			return "env"
-		}
-	}
-	s.mu.RLock()
-	_, ok := s.envOverrides[key]
-	s.mu.RUnlock()
-	if ok {
-		return "console"
+	if deferred {
+		return "env"
 	}
 	for _, n := range names {
 		if raw, _ := buildDefaultValue(n); strings.TrimSpace(raw) != "" {
@@ -488,6 +509,19 @@ type reachState struct {
 	nextRebuildRetry   time.Time
 	heartbeatHealAt    time.Time
 	heartbeatHealQueue bool
+	// heartbeatHealAttempts counts consecutive heal rebuilds
+	// that did not recover HY2; the cooldown follows the
+	// backoff ladder instead of a fixed 30s, so a HY2 that
+	// can never bind (port held by something else) does not
+	// flap the whole engine every minute forever.
+	heartbeatHealAttempts int
+	// stopped latches when connectorLoop exits (rt1): pending
+	// rebuilds, heartbeat sync and heal queueing all refuse
+	// until the next connectorLoop entry (rt0) clears it.
+	// loopGen keeps a slow old loop's exit from latching
+	// stopped over a newer start.
+	stopped bool
+	loopGen int
 
 	// test seams
 	nowFn              func() time.Time
@@ -517,6 +551,30 @@ func (r *reachState) now() time.Time {
 		return r.nowFn()
 	}
 	return time.Now()
+}
+
+// reachStopped reports the rt1 latch.
+func (s *runtimeState) reachStopped() bool {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopped
+}
+
+// seedPairSample records the credential-pair presence at
+// boot, before any console save can be the first sample.
+// Without it, a clear that happened to be the first
+// applyForm ever seen was indistinguishable from "never
+// set" and wrote no off (first-sample race).
+func (s *runtimeState) seedPairSample() {
+	pairSet := s.relayPairSet()
+	r := s.reach()
+	r.mu.Lock()
+	if !r.pairSeen {
+		r.pairSeen = true
+		r.pairSet = pairSet
+	}
+	r.mu.Unlock()
 }
 
 func (s *runtimeState) currentFormInput() reachFormInput {
@@ -673,6 +731,12 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 		r.formGen++
 	}
 	gen := r.formGen
+	if changed {
+		// A form change is a new situation for HY2; the
+		// heal backoff starts over.
+		r.heartbeatHealAttempts = 0
+		r.heartbeatHealAt = time.Time{}
+	}
 	pairCleared := r.pairSeen && r.pairSet && !pairSet
 	r.pairSeen = true
 	r.pairSet = pairSet
@@ -854,6 +918,9 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 }
 
 func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in reachFormInput) {
+	if s.reachStopped() {
+		return // rt1: never build an engine behind a stopped runtime
+	}
 	r := s.reach()
 	r.mu.Lock()
 	buildFn := r.engineBuildFn
@@ -890,6 +957,9 @@ func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in r
 			}()
 			for attempt := 0; attempt < maxAttempts; attempt++ {
 				time.Sleep(delay)
+				if s.reachStopped() {
+					return // pending rebuild dies with rt1
+				}
 				if s.claimArgoRebuild() {
 					// Fresh generation/input at claim time: a stale
 					// prevForm/in must not resurrect an old intent
@@ -957,6 +1027,9 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 	}()
 	r := s.reach()
 	for loop := 0; ; loop++ {
+		if s.reachStopped() {
+			return
+		}
 		r.mu.Lock()
 		buildFn := r.engineBuildFn
 		genAtBuild := r.formGen
@@ -1083,6 +1156,10 @@ func (s *runtimeState) noteEngineBuilt(f reachForm, tcp, udp, ws bool) {
 	r.engineForm = f
 	r.engineFingerprint = fp
 	r.liveTCP, r.liveUDP, r.liveWS = tcp, udp, ws
+	if f.runUDP && udp {
+		r.heartbeatHealAttempts = 0
+		r.heartbeatHealAt = time.Time{}
+	}
 	if udp == f.runUDP && tcp == f.runTCP {
 		r.engineErr = ""
 	} else if f.runUDP && !udp {
@@ -1115,16 +1192,26 @@ func (s *runtimeState) noteEngineBuilt(f reachForm, tcp, udp, ws bool) {
 // on every build. The periodic reconcile retries after the
 // cooldown if the steal is still present.
 func (s *runtimeState) queueHeartbeatHeal() {
+	if s.reachStopped() {
+		return
+	}
 	r := s.reach()
 	r.mu.Lock()
+	// Exponential cooldown on the connector backoff ladder
+	// (1m, 2m, 5m, ... 1h cap), counted from the last heal
+	// attempt: the first retry is still prompt, a HY2 that
+	// can never bind stops flapping the whole engine --
+	// REALITY/VMess included -- every minute forever.
+	cooldown := backoffFor(r.heartbeatHealAttempts)
 	if r.heartbeatHealQueue ||
 		!r.heartbeatHealAt.IsZero() &&
-			r.now().Sub(r.heartbeatHealAt) < 30*time.Second {
+			r.now().Sub(r.heartbeatHealAt) < cooldown {
 		r.mu.Unlock()
 		return
 	}
 	r.heartbeatHealQueue = true
 	r.heartbeatHealAt = r.now()
+	r.heartbeatHealAttempts++
 	r.mu.Unlock()
 	s.stopUDPHeartbeat()
 	r.mu.Lock()
@@ -1314,6 +1401,32 @@ func (s *runtimeState) reconcileReach() {
 // watchdog plus an hourly egress-candidate refresh when no better
 // publish address exists. No probing of our own ingress, ever.
 func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
+	r0 := s.reach()
+	r0.mu.Lock()
+	r0.loopGen++
+	gen := r0.loopGen
+	r0.stopped = false
+	r0.mu.Unlock()
+	s.seedPairSample()
+	// Ensure the heartbeat watcher exists for this run: the
+	// previous run's watcher exits on the stopped latch, and
+	// applyForm may have raced it.
+	s.watchUDPHeartbeat()
+	defer func() {
+		r := s.reach()
+		r.mu.Lock()
+		current := r.loopGen == gen
+		if current {
+			r.stopped = true
+		}
+		r.mu.Unlock()
+		if current {
+			// rt1: heartbeat socket and watcher stop
+			// with the runtime instead of answering
+			// game packets behind a stopped engine.
+			s.stopUDPHeartbeat()
+		}
+	}()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -1355,6 +1468,7 @@ func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
 
 // initReach derives the initial manual form.
 func (s *runtimeState) initReach() {
+	s.seedPairSample()
 	_ = s.currentForm()
 }
 
@@ -1478,7 +1592,10 @@ func (s *runtimeState) clientRateKey(req *requestHead) string {
 	if s.tunnelOrigin(req) {
 		if v := strings.TrimSpace(req.headers["cf-connecting-ip"]); v != "" &&
 			net.ParseIP(v) != nil {
-			return v
+			// Same /64 aggregation as direct peers, so a v6
+			// visitor cannot rotate inside its prefix to wash
+			// a bucket clean.
+			return clientKeyAddr(v)
 		}
 	}
 	return clientKeyAddr(req.remote)

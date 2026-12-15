@@ -83,6 +83,19 @@ type driftlineState struct {
 	// their browsers hold lobby sessions, so they are not added
 	// on top of the session count.
 	relaySockets int
+	// presenceKeys refcounts presence sockets by lobby session
+	// key: one browser with many tabs is one pilot, however
+	// many sockets it holds. presenceAnon counts keyless
+	// sockets (each its own pilot). presenceIPs caps sockets
+	// per client address so one source cannot spend the whole
+	// socket budget.
+	presenceKeys map[string]int
+	presenceIPs  map[string]int
+	presenceAnon int
+	// loadedDirs remembers directories already merged, so
+	// switching state dir back and forth cannot re-merge (and
+	// duplicate) the same board.
+	loadedDirs map[string]bool
 	// sim is the ambient-pilot (bot warm-up) state, advanced
 	// lazily by snapshot(); nil until first read.
 	sim *simState
@@ -138,31 +151,130 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	path := filepath.Join(dir, driftlineStateFile)
 	st.loadedPath = path
 	st.loadedDir = dir
+	if st.loadedDirs == nil {
+		st.loadedDirs = map[string]bool{}
+	}
+	if st.loadedDirs[dir] {
+		return // already merged once; never duplicate the board
+	}
+	st.loadedDirs[dir] = true
 	// State files are owner-only like their neighbours; an older
 	// install may have created the board group-writable.
 	_ = os.Chmod(path, 0600)
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		// The leaderboard file is part of the state directory's
-		// declared shape; a fresh deployment writes the empty board
-		// at once instead of the file appearing only after the
-		// first submitted score. Best-effort: a read-only directory
-		// still serves an in-memory board.
 		if os.IsNotExist(err) {
+			// A surviving .bak is the last saved board; only a
+			// truly fresh deployment writes the empty board.
+			if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+				if rows, ok := parseScoreBoard(bak); ok {
+					st.mergeScoresLocked(rows)
+					return
+				}
+			}
 			_ = st.persistLocked(dir)
 		}
 		return
 	}
-	var stored struct {
-		Scores []scoreEntry `json:"scores"`
-	}
-	if err := json.Unmarshal(raw, &stored); err != nil {
+	rows, ok := parseScoreBoard(raw)
+	if !ok {
+		// Corrupt board: quarantine the original (.bad-<unix>)
+		// so the first save cannot overwrite the only recovery
+		// copy, then fall back to .bak. The About page promises
+		// exactly this; the engine used to silently start empty
+		// and overwrite the evidence.
+		bad := path + ".bad-" + strconv.FormatInt(time.Now().Unix(), 10)
+		if rerr := os.Rename(path, bad); rerr == nil {
+			_ = os.Chmod(bad, 0600)
+		}
+		if bak, berr := os.ReadFile(path + ".bak"); berr == nil {
+			if brows, bok := parseScoreBoard(bak); bok {
+				st.mergeScoresLocked(brows)
+				_ = st.persistLocked(dir)
+				return
+			}
+		}
 		return
 	}
-	for _, e := range stored.Scores {
-		e.Name = sanitizeScoreName(e.Name)
-		e.Score = clampScore(e.Score)
-		st.scores = append(st.scores, e)
+	st.mergeScoresLocked(rows)
+}
+
+// parseScoreBoard parses driftline.json tolerantly per row: a
+// float score, a string score or one malformed row must not
+// discard the whole board (a single 123.5 used to zero it).
+// ok=false only when the document shape itself is unusable.
+func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
+	var doc struct {
+		Scores []json.RawMessage `json:"scores"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || doc.Scores == nil {
+		// Accept a bare array too (older/hand-edited boards).
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) != nil {
+			return nil, false
+		}
+		doc.Scores = arr
+	}
+	rows := make([]scoreEntry, 0, len(doc.Scores))
+	for _, rawRow := range doc.Scores {
+		var row struct {
+			Name  interface{} `json:"name"`
+			Score interface{} `json:"score"`
+			At    interface{} `json:"at"`
+		}
+		if json.Unmarshal(rawRow, &row) != nil {
+			continue
+		}
+		name, _ := row.Name.(string)
+		score, sok := scoreNumber(row.Score)
+		if !sok {
+			continue
+		}
+		at, _ := scoreNumber(row.At)
+		rows = append(rows, scoreEntry{
+			Name:  sanitizeScoreName(name),
+			Score: clampScore(score),
+			At:    int64(at),
+		})
+	}
+	return rows, true
+}
+
+func scoreNumber(v interface{}) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n > 1e15 {
+			return 1000000, true
+		}
+		if n < -1e15 {
+			return 0, true
+		}
+		return int(n), true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		if err != nil {
+			return 0, false
+		}
+		return scoreNumber(f)
+	case nil:
+		return 0, true
+	}
+	return 0, false
+}
+
+// mergeScoresLocked adds rows not already present (exact
+// name/score/at), so a directory switch or a .bak restore can
+// never duplicate entries. Caller holds st.mu.
+func (st *driftlineState) mergeScoresLocked(rows []scoreEntry) {
+	seen := make(map[scoreEntry]bool, len(st.scores))
+	for _, e := range st.scores {
+		seen[e] = true
+	}
+	for _, e := range rows {
+		if !seen[e] {
+			st.scores = append(st.scores, e)
+			seen[e] = true
+		}
 	}
 	st.sortScoresLocked()
 }
@@ -208,7 +320,18 @@ func (st *driftlineState) scoreCount() int {
 // operation by design (unit tests, a state directory not yet known),
 // not a write failure.
 func (st *driftlineState) addScore(dir, name string, score int) (scoreEntry, bool) {
-	entry := scoreEntry{Name: name, Score: score, At: time.Now().Unix()}
+	return st.addScoreAt(dir, name, score, time.Now().Unix())
+}
+
+// addScoreAt records a score with its real event time: a bot
+// that departed during a catch-up window used to be stamped
+// with the batch time, so a whole catch-up landed as one
+// identical timestamp.
+func (st *driftlineState) addScoreAt(dir, name string, score int, at int64) (scoreEntry, bool) {
+	if at <= 0 || at > time.Now().Unix() {
+		at = time.Now().Unix()
+	}
+	entry := scoreEntry{Name: name, Score: clampScore(score), At: at}
 	st.mu.Lock()
 	st.scores = append(st.scores, entry)
 	st.sortScoresLocked()
@@ -229,23 +352,61 @@ func (st *driftlineState) persistLocked(dir string) bool {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
 	}
+	scores := st.scores
+	if scores == nil {
+		scores = []scoreEntry{}
+	}
 	raw, err := json.Marshal(struct {
 		Scores []scoreEntry `json:"scores"`
-	}{Scores: st.scores})
+	}{Scores: scores})
 	if err != nil {
 		return false
 	}
 	path := filepath.Join(dir, driftlineStateFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0600); err != nil {
+	write := func(target string) bool {
+		tmp := target + ".tmp-" + strconv.Itoa(os.Getpid())
+		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		if err != nil {
+			return false
+		}
+		if _, err := f.Write(append(raw, '\n')); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return false
+		}
+		// fsync before rename: without it a power loss could
+		// rename an empty/partial file over the good board.
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return false
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
+			return false
+		}
+		if err := os.Rename(tmp, target); err != nil {
+			_ = os.Remove(tmp)
+			return false
+		}
+		return true
+	}
+	if !write(path) {
 		return false
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return false
+	// .bak mirrors the last good board (the About page promises
+	// it); a failed backup does not un-save the main file.
+	_ = write(path + ".bak")
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	st.loadedPath = path
 	st.loadedDir = dir
+	if st.loadedDirs == nil {
+		st.loadedDirs = map[string]bool{}
+	}
+	st.loadedDirs[dir] = true
 	return true
 }
 
@@ -329,6 +490,7 @@ func (st *driftlineState) admitSessionLocked(now time.Time) {
 func (st *driftlineState) socketJoined() {
 	st.mu.Lock()
 	st.joinedSockets++
+	st.presenceAnon++
 	st.mu.Unlock()
 }
 
@@ -336,6 +498,9 @@ func (st *driftlineState) socketLeft() {
 	st.mu.Lock()
 	if st.joinedSockets > 0 {
 		st.joinedSockets--
+	}
+	if st.presenceAnon > 0 {
+		st.presenceAnon--
 	}
 	st.mu.Unlock()
 }
@@ -351,7 +516,11 @@ func (st *driftlineState) socketLeft() {
 func (st *driftlineState) relayReserve() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.playersOnlineLocked(time.Now()) >= driftlineCapacity {
+	// Presence sockets are unauthenticated and cheap: they must
+	// not be able to fill the room and 503 the relay node for
+	// real clients. The relay gate counts sessions, UDP and
+	// relay sockets -- not presence.
+	if st.countLocked(time.Now(), false) >= driftlineCapacity {
 		return false
 	}
 	st.joinedSockets++
@@ -385,6 +554,14 @@ func (st *driftlineState) playersOnline() int {
 
 // playersOnlineLocked is playersOnline with st.mu held.
 func (st *driftlineState) playersOnlineLocked(now time.Time) int {
+	return st.countLocked(now, true)
+}
+
+// countLocked is the union count. Presence contributes distinct
+// session keys (multi-tab browsers count once) plus keyless
+// sockets; with includePresence=false it is the relay gate's
+// view (see relayReserve).
+func (st *driftlineState) countLocked(now time.Time, includePresence bool) int {
 	sessions := 0
 	for k, seen := range st.sessions {
 		if now.Sub(seen) > driftlineSessionTTL {
@@ -404,19 +581,15 @@ func (st *driftlineState) playersOnlineLocked(now time.Time) int {
 	// Union, not max over everything and not a plain sum:
 	// presence sockets belong to browsers that hold (or are just
 	// creating) a lobby session, so that pair contributes
-	// max(sessions, presence) -- the presence term also keeps
-	// the capacity gate honest during the reserve-to-session
-	// window. UDP clients and relay sockets hold no lobby
-	// session, so each is a distinct pilot added on top. The
-	// old max(sessions+udp, joined) swallowed UDP and relay
-	// pilots whenever sockets were the larger view.
-	presence := st.joinedSockets - st.relaySockets
-	if presence < 0 {
-		presence = 0
-	}
+	// max(sessions, distinct presence keys). UDP clients and
+	// relay sockets hold no lobby session, so each is a distinct
+	// pilot added on top.
 	n := sessions
-	if presence > n {
-		n = presence
+	if includePresence {
+		presence := len(st.presenceKeys) + st.presenceAnon
+		if presence > n {
+			n = presence
+		}
 	}
 	n += udp + st.relaySockets
 	if n > driftlineCapacity {

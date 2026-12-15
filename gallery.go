@@ -375,9 +375,14 @@ func galleryPage(page int) string {
 			fmt.Fprintf(&b, "<a href=\"/gallery/%d\">%d</a> ", p, p)
 		}
 	}
+	// Declared, not hidden: the catalogue is the same in every
+	// server form, the rendering is each form's own drawing.
+	b.WriteString("<p>Rendering may vary slightly between server builds.</p>")
 	b.WriteString("</p><p><a href=\"/\">Play</a> - " +
 		"<a href=\"/spectate\">Spectate</a> - " +
 		"<a href=\"/media\">Media</a> - " +
-		"<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+		"<a href=\"/gallery\">Gallery</a> - " +
+		"<a href=\"/leaderboard\">Leaderboard</a> - " +
+		"<a href=\"/about\">About</a></p></body></html>")
 	return b.String()
 }

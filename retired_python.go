@@ -172,12 +172,19 @@ _KNOWN_PATHS = frozenset([
     "/api/leaderboard", "/api/assets", "/api/score",
     "/health", "/healthz", "/ping",
     "/favicon.ico", "/robots.txt", "/ws", "/api/presence",
+    "/assets/arena.css", "/assets/arena.js",
+    "/assets/game.css", "/assets/game.js", "/assets/arena.json",
 ])
 
 
 def log_access(ip, method, path, status):
     # Known routes and the implemented methods only: an unknown route
-    # or method is never named in the access log.
+    # or method is never named in the access log. Cover subpaths
+    # log as their parent route (slug/item id never logged).
+    if path.startswith("/gallery/"):
+        path = "/gallery"
+    elif path.startswith("/media/"):
+        path = "/media"
     if path not in _KNOWN_PATHS or method not in (
             "GET", "HEAD", "POST", "OPTIONS"):
         return
@@ -254,6 +261,8 @@ def save_scores_locked():
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, path)
 
 
@@ -402,13 +411,12 @@ SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"
     "<h1>Driftline spectate</h1><p id=s>Loading...</p>"
     "<ol id=board></ol><p><a href=\"/\">Play</a> - "
     "<a href=\"/leaderboard\">Leaderboard</a> - "
-    "<a href=\"/media\">Media</a></p><script>"
-    "function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{"
-    "document.getElementById('s').textContent='Online '+d.players_online+"
-    "' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');"
-    "document.getElementById('board').textContent="
-    "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}"
-    "poll();setInterval(poll,3000)</script></body></html>")
+    "<a href=\"/media\">Media</a> - <a href=\"/gallery\">Gallery</a> - "
+    "<a href=\"/about\">About</a></p><script>"
+    "var busy=false,delay=3000;function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{delay=3000;document.getElementById('"
+    "s').textContent='Online '+d.players_online+' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');document.getElementById('board').textContent=d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()"
+    "=>{delay=Math.min(delay*2,30000);document.getElementById('s').textContent='Reconnecting...'}).then(()=>{busy=false;setTimeout(poll,delay)})}poll()"
+    "</script></body></html>")
 
 MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<title>Media library</title>"
@@ -418,7 +426,9 @@ MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "Direct fetch, no transcoding, no cache library; playback "
     "links are signed and shared by the owner.</p>"
     "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
-    "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+    "<a href=\"/gallery\">Gallery</a> - "
+    "<a href=\"/leaderboard\">Leaderboard</a> - "
+    "<a href=\"/about\">About</a></p></body></html>")
 
 
 def spectate_obj():
@@ -493,30 +503,52 @@ def _draw_gallery_png(item):
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
-    total = sum(len(_gallery_png(it)) for it in GALLERY_ITEMS)
+    # Cold total stays honest: only already-drawn pictures are
+    # summed, and the grand total is omitted until the whole
+    # library is cached -- the first page view used to draw all
+    # twelve pictures just to print the total.
+    with _gallery_lock:
+        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
+                  if it[0] in _gallery_cache]
+    if len(cached) == len(GALLERY_ITEMS):
+        total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), sum(cached), page, pages)
+    else:
+        total_line = "<p>%d pictures. Page %d of %d.</p>" % (
+            len(GALLERY_ITEMS), page, pages)
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<title>Driftline gallery</title>"
-           "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
+           "<link rel=\"stylesheet\" href=\"/assets/game.css\">"
+           "<link rel=\"canonical\" href=\"/gallery/%d\">" % page
+           + ("<link rel=\"prev\" href=\"/gallery/%d\">" % (page - 1)
+              if page > 1 else "")
+           + ("<link rel=\"next\" href=\"/gallery/%d\">" % (page + 1)
+              if page < pages else "")
+           + "</head><body>"
            "<h1>Driftline gallery</h1>"
            "<p>Arena scenes and wallpapers drawn by the server. "
            "Click a picture for the original, or download it.</p>"
-           "<p>%d pictures, %d bytes in total. Page %d of %d.</p>"
-           % (len(GALLERY_ITEMS), total, page, pages)]
+           + total_line]
     for it in GALLERY_ITEMS[(page - 1) * 6:page * 6]:
         out.append(
             "<figure><a href=\"/gallery/img/%s.png\">"
-            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"
+            "<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\" "
+            "height=\"%d\" loading=\"lazy\" decoding=\"async\"></a>"
             "<figcaption>%s (%s, %dx%d, %d bytes) - "
             "<a href=\"/gallery/download/%s.png\">Download original</a>"
             "</figcaption></figure>"
-            % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
+            % (it[0], it[0], it[1], 240 * it[4] // it[3],
+               it[1], it[2], it[3], it[4],
                len(_gallery_png(it)), it[0]))
     out.append("<p>" + " ".join(
-        "<a href=\"/gallery/%d\">%d</a>" % (p, p)
+        "<a href=\"/gallery/%d\"%s>%d</a>" % (
+            p, ' aria-current="page"' if p == page else "", p)
         for p in range(1, pages + 1)) + "</p>"
+        "<p>Rendering may vary slightly between server builds.</p>"
         "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
-        "<a href=\"/media\">Media</a> - "
-        "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+        "<a href=\"/media\">Media</a> - <a href=\"/gallery\">Gallery</a> - "
+        "<a href=\"/leaderboard\">Leaderboard</a> - "
+        "<a href=\"/about\">About</a></p></body></html>")
     return "".join(out)
 def _gallery_find(slug):
     for it in GALLERY_ITEMS:
@@ -1187,7 +1219,19 @@ def run_websocket(conn, request, internal=False):
             log_access(conn.ip, request["method"], "/api/presence", status)
             return False
     with _lock:
-        full = len(_sessions) >= CAPACITY
+        # Capacity counts distinct pilots, not sockets: a browser
+        # already joined (another tab) is admitted when full, and
+        # unauthenticated sockets cannot spend the whole room by
+        # count alone (per-key cap at join below).
+        _cookie = _cookie_value(request)
+        _key = ("cookie:" + _cookie) if _cookie else (
+            None if internal else "ip:" + conn.ip)
+        _known = set(_lobby)
+        for _other in _sessions.values():
+            if _other.lobby_key:
+                _known.add(_other.lobby_key)
+        full = _key is not None and _key not in _known and \
+            len(_known) >= CAPACITY
     if full:
         if internal:
             send_bare(conn, 503)
@@ -1331,7 +1375,9 @@ def run_websocket(conn, request, internal=False):
                     for other in _sessions.values():
                         if other.lobby_key:
                             known.add(other.lobby_key)
-                    if len(_sessions) >= CAPACITY or (
+                    same_key = sum(1 for other in _sessions.values()
+                                   if other.lobby_key == lobby_key)
+                    if same_key >= 8 or (
                             lobby_key not in known
                             and len(known) >= CAPACITY):
                         session_id = None
@@ -1413,12 +1459,14 @@ def handle_score(conn, request, keep_alive):
         data = json.loads(body.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("score payload shape")
+        # Explicit null name/score is a non-submission, not a
+        # pilot/0 row (a missing field keeps the old default).
+        if data.get("name", "") is None or data.get("score", 0) is None:
+            raise ValueError("score payload shape")
         raw_name = data.get("name")
         if raw_name is not None and not isinstance(raw_name, str):
             raise ValueError("score name")
         raw_score = data.get("score", 0)
-        if raw_score is None:
-            raw_score = 0
         if isinstance(raw_score, str):
             # A numeric string is a score; anything else is not.
             if not re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?",
@@ -1457,6 +1505,7 @@ def handle_score(conn, request, keep_alive):
     else:
         score = max(0, min(int(raw_score), SCORE_MAX))
     row = {"name": name, "score": score, "at": int(time.time())}
+    persisted = True
     with _lock:
         _scores.append(row)
         _scores.sort(key=lambda item: (-item["score"], item["at"]))
@@ -1464,9 +1513,11 @@ def handle_score(conn, request, keep_alive):
         try:
             save_scores_locked()
         except OSError:
+            persisted = False
             log("score store write failed")
     _budgeted_log(_score_budget, "score submitted score=%d" % score)
-    send_json(conn, 201, {"saved": True, "name": name, "score": score},
+    send_json(conn, 201, {"saved": persisted, "persisted": persisted,
+                          "name": name, "score": score},
               keep_alive=keep_alive)
     log_access(conn.ip, "POST", "/api/score", 201)
     return keep_alive
@@ -1587,9 +1638,15 @@ def route_request(conn, request, service):
         send_json(conn, 200, spectate_obj(), head_only=head_only,
                   keep_alive=alive)
         status = 200
-    elif path == "/gallery" or path.startswith("/gallery/") and path[9:].isdigit():
-        m = re.search(r"(?:^|&)page=(\d+)", request.get("query", ""))
-        page = int(path[9:]) if path[9:].isdigit() else int(m.group(1)) if m else 1
+    elif path == "/gallery" or (path.startswith("/gallery/")
+            and path[9:].isascii() and path[9:].isdigit()):
+        # ASCII digits only, saturating parse: str.isdigit() also
+        # accepts superscripts (int() then raises) and a 5000-digit
+        # page hit the int conversion limit -- both crashed the
+        # connection with a traceback. ?page= is ignored, matching
+        # the engine route.
+        digits = path[9:].lstrip("0") if path.startswith("/gallery/") else ""
+        page = int(digits) if 0 < len(digits) <= 6 else (999999 if digits else 1)
         send_html(conn, 200, _gallery_page(page), head_only=head_only,
                   keep_alive=alive)
         status = 200
@@ -1601,10 +1658,10 @@ def route_request(conn, request, service):
                        keep_alive=alive)
             status = 404
         else:
-            extra = None
+            extra = [("Cache-Control", "public, max-age=86400")]
             if path.startswith("/gallery/download/"):
-                extra = [("Content-Disposition",
-                          'attachment; filename="%s.png"' % item[0])]
+                extra.append(("Content-Disposition",
+                              'attachment; filename="%s.png"' % item[0]))
             send_response(conn, 200, _gallery_png(item), "image/png",
                           head_only=head_only, keep_alive=alive, extra=extra)
             status = 200

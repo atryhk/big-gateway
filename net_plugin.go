@@ -17,9 +17,18 @@ package main
 //     refreshSubscription adopts the host and publishes the node;
 //   - turning it off calls cf_stop and writes LINK_FAIL=off.
 //
-// Classic deployments never set the plugin mode and are untouched.
+// Classic deployments never set the plugin mode and are untouched
+// by this manager; their launcher owns the same contract there:
+// after a connector self-death it must cf_stop (restoring stdio)
+// before any later cf_start, and an "on" must not early-return
+// on a stale running flag. The module side now also restores
+// stdio itself when the connector exits, so a missed cf_stop
+// no longer silences the console -- but only the launcher can
+// decide to restart a classic connector.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -65,10 +74,39 @@ type netManager struct {
 	// off/restart/death so the goroutine exits promptly
 	// instead of lingering up to one slow poll.
 	watchWake chan struct{}
+	// watchDone closes when the current watchHost goroutine
+	// exits (shutdown/tests synchronise on it).
+	watchDone chan struct{}
 	// applyMu serialises relay actions: the initial start runs in its
 	// own goroutine (staggered on low-memory panels) while the
 	// relay.want watcher can fire concurrently.
 	applyMu sync.Mutex
+	// intentSeq/intent: every apply bumps the sequence. The
+	// module download and cf_start run OUTSIDE applyMu (they
+	// can take minutes / wait out a slow connector exit), so
+	// an off that lands mid-download must win over the on
+	// that started first: the on re-checks its sequence
+	// before publishing running, and stops a connector it
+	// just started if a newer intent superseded it.
+	intentSeq uint64
+	intent    string
+	// starting: an on/restart is in its unlocked load/start
+	// phase; a duplicate on is a no-op, off/restart still
+	// proceed (they bump intentSeq).
+	starting bool
+	// stopped latches on manager shutdown (rt1): a staggered
+	// or queued on must not resurrect the connector after
+	// the engine stopped.
+	stopped bool
+	// loadMu serialises the download itself so two racing
+	// restarts do not fetch/map the module twice.
+	loadMu sync.Mutex
+	// startMu serialises the unlocked load+start phase so two
+	// restarts cannot cf_start concurrently; off never takes
+	// it, so off stays prompt and wins via intentSeq.
+	startMu sync.Mutex
+	// retrying: one slow-exit retry loop at a time.
+	retrying bool
 	// load fetches and maps the module; swapped in tests.
 	load func() (netPlugin, string)
 }
@@ -159,6 +197,12 @@ func (s *runtimeState) relayWantPath() string {
 	return filepath.Join(dir, relayWantName)
 }
 
+// manifestFetchCap bounds assets.json / its signature. Both
+// are small documents; the old 64 MiB cap let a hostile or
+// broken supply endpoint make a 128 MB panel buffer tens of
+// megabytes for a file that is never legitimately near 1 MiB.
+const manifestFetchCap = 1 << 20
+
 func fetchBytes(url string, timeout time.Duration) ([]byte, error) {
 	client := &http.Client{Timeout: timeout}
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -174,7 +218,146 @@ func fetchBytes(url string, timeout time.Duration) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, io.ErrUnexpectedEOF
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, manifestFetchCap+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > manifestFetchCap {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return body, nil
+}
+
+// --- verified-manifest counter persistence (net segment) ---
+//
+// verifyManifest checks expiry and signature but, alone,
+// remembers nothing: a once-valid older manifest could be
+// replayed after a newer one was accepted (rollback), and a
+// manifest-service outage refused the module even though a
+// previously verified digest was known -- while the launcher
+// side happily reuses its cached index indefinitely
+// (expiry asymmetry). The record below is written ONLY after
+// a signature verifies, so an unauthenticated manifest can
+// never poison the counter (the index-cache poisoning shape:
+// a huge counter from an unverified source would refuse every
+// later legitimate index). Equal counter with different
+// manifest bytes is a replay and is refused; the cached
+// digest may be reused only when the manifest cannot be
+// fetched at all, or the exact bytes verified before have
+// since expired -- never when a different manifest arrives
+// and fails verification.
+type netManifestRecord struct {
+	Counter int64  `json:"counter"`
+	BodySHA string `json:"body_sha256"`
+	Asset   string `json:"asset"`
+	Digest  string `json:"digest"`
+}
+
+func (s *runtimeState) netManifestRecordPath() string {
+	return filepath.Join(filepath.Dir(s.relayWantPath()),
+		"net-manifest-record.json")
+}
+
+func (s *runtimeState) loadNetManifestRecord() (netManifestRecord, bool) {
+	raw, err := os.ReadFile(s.netManifestRecordPath())
+	if err != nil {
+		return netManifestRecord{}, false
+	}
+	var rec netManifestRecord
+	if json.Unmarshal(raw, &rec) != nil || rec.Counter <= 0 ||
+		!validSHA256Hex(rec.Digest) || !validSHA256Hex(rec.BodySHA) {
+		return netManifestRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *runtimeState) storeNetManifestRecord(rec netManifestRecord) {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(s.netManifestRecordPath())
+	if os.MkdirAll(dir, 0700) != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "net-manifest-record.tmp-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		_ = os.Remove(name)
+		return
+	}
+	_ = tmp.Chmod(0600)
+	if tmp.Close() != nil || os.Rename(name, s.netManifestRecordPath()) != nil {
+		_ = os.Remove(name)
+	}
+}
+
+// manifestEnvelopeCounter reads rollback_counter/expires_at
+// from a manifest body (0 when absent/unparseable).
+func manifestEnvelopeCounter(body []byte) (counter, expires int64) {
+	var env struct {
+		RollbackCounter int64 `json:"rollback_counter"`
+		ExpiresAt       int64 `json:"expires_at"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return 0, 0
+	}
+	return env.RollbackCounter, env.ExpiresAt
+}
+
+// checkVerifiedManifest applies the counter gate for a
+// manifest whose signature HAS verified, and records it.
+// Returns false on rollback/replay.
+func (s *runtimeState) checkVerifiedManifest(body []byte, counter int64, asset, digest string) bool {
+	if counter <= 0 || !validSHA256Hex(digest) {
+		return false
+	}
+	sum := sha256.Sum256(body)
+	rec := netManifestRecord{Counter: counter,
+		BodySHA: hex.EncodeToString(sum[:]), Asset: asset, Digest: digest}
+	if prev, ok := s.loadNetManifestRecord(); ok {
+		if counter < prev.Counter ||
+			counter == prev.Counter && rec.BodySHA != prev.BodySHA {
+			return false
+		}
+	}
+	s.storeNetManifestRecord(rec)
+	return true
+}
+
+// cachedManifestDigest returns the previously verified digest
+// for asset, for the fetch-failure / exact-bytes-expired
+// fallback. ok=false when nothing verified was recorded.
+func (s *runtimeState) cachedManifestDigest(asset string) (string, bool) {
+	rec, ok := s.loadNetManifestRecord()
+	if !ok || rec.Asset != asset {
+		return "", false
+	}
+	return rec.Digest, true
+}
+
+// expiredVerifiedManifest reports whether body is byte-for-
+// byte the manifest verified before, now past its expiry:
+// reusing its digest is the symmetric counterpart of the
+// launcher index cache, without trusting any new bytes.
+func (s *runtimeState) expiredVerifiedManifest(body []byte, asset string) (string, bool) {
+	_, expires := manifestEnvelopeCounter(body)
+	if expires <= 0 || time.Now().Unix() <= expires {
+		return "", false
+	}
+	rec, ok := s.loadNetManifestRecord()
+	if !ok || rec.Asset != asset {
+		return "", false
+	}
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != rec.BodySHA {
+		return "", false
+	}
+	return rec.Digest, true
 }
 
 // openNetPluginStream fetches net-{arch}.so as a stream plus the
@@ -208,18 +391,38 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 	// "refused".
 	body, err := fetchBytes(manifestURL, 15*time.Second)
 	if err != nil {
+		// Manifest service unreachable: fall back to the
+		// digest verified on an earlier start, if any.
+		// Nothing new is trusted; without a record this
+		// stays a plain download failure.
+		if digest, ok := s.cachedManifestDigest(name); ok {
+			return s.openNetModuleStream(base, name, digest)
+		}
 		return nil, "", "download"
 	}
+	want := manifestDigest(body, name)
 	if len(releaseKeys) > 0 {
 		sig, serr := fetchBytes(manifestURL+".sig", 15*time.Second)
 		if serr != nil || !verifyManifest(body, sig) {
+			if digest, ok := s.expiredVerifiedManifest(body, name); ok {
+				return s.openNetModuleStream(base, name, digest)
+			}
+			return nil, "", "refused"
+		}
+		counter, _ := manifestEnvelopeCounter(body)
+		if !s.checkVerifiedManifest(body, counter, name, want) {
 			return nil, "", "refused"
 		}
 	}
-	want := manifestDigest(body, name)
 	if !validSHA256Hex(want) {
 		return nil, "", "refused"
 	}
+	return s.openNetModuleStream(base, name, want)
+}
+
+// openNetModuleStream fetches the module body for a digest
+// that has already been vouched for.
+func (s *runtimeState) openNetModuleStream(base, name, want string) (io.ReadCloser, string, string) {
 	client := &http.Client{Timeout: 120 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, base+"/"+name, nil)
 	if err != nil {
@@ -288,97 +491,246 @@ func (m *netManager) setLinkFail(reason string) {
 // apply drives one relay action. It mirrors the classic launcher:
 // warming while connecting, PUBLIC_HOST + cleared LINK_FAIL on success,
 // a reason word on failure so no dead node is published.
+//
+// Locking: applyMu covers state transitions only. The module
+// download (manifest+signature+module, minutes on a bad link)
+// and cf_start (which may wait out a slow connector exit) run
+// unlocked, guarded by intentSeq: an off/restart that lands
+// during either bumps the sequence and wins -- the stale on
+// discards its result, stopping a connector it just started
+// rather than resurrecting a tunnel the operator turned off.
+// The old shape held applyMu across the download, so off was
+// delayed by up to the full fetch and then applied after the
+// on it was meant to pre-empt.
 func (m *netManager) apply(action string) {
 	m.applyMu.Lock()
-	defer m.applyMu.Unlock()
+	m.intentSeq++
+	seq := m.intentSeq
+	m.intent = action
 	switch action {
 	case "off":
 		m.runID++
 		// Stop even when running is already false: a
 		// self-dead connector still holds redirected stdio
 		// until cf_stop, and off is a valid moment to
-		// restore the console.
+		// restore the console. A start still in its
+		// unlocked phase is stopped by its own sequence
+		// re-check when it lands.
 		m.stopPluginLocked()
 		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
+		m.applyMu.Unlock()
 		m.s.refreshSubscription()
+		return
 	case "on", "restart":
-		if m.s.tunnelIntent().offline {
-			m.stopPluginLocked()
-			m.clearPublishedHostLocked()
-			m.setLinkFail("off")
-			return
-		}
-		if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
-			// The credential pair that was the tunnel's only
-			// reason was just cleared in the console. A
-			// staggered initial "on" or a stale relay.want
-			// must not resurrect it as a quick tunnel.
-			m.stopPluginLocked()
-			m.clearPublishedHostLocked()
-			m.setLinkFail("off")
+	default:
+		m.applyMu.Unlock()
+		return
+	}
+	if m.stopped {
+		m.applyMu.Unlock()
+		return
+	}
+	if m.s.tunnelIntent().offline {
+		// OFFLINE/DISABLE_ARGO is absolute: never start.
+		m.stopPluginLocked()
+		m.clearPublishedHostLocked()
+		m.setLinkFail("off")
+		m.applyMu.Unlock()
+		return
+	}
+	if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
+		// The credential pair that was the tunnel's only
+		// reason was just cleared in the console. A
+		// staggered initial "on" or a stale relay.want
+		// must not resurrect it as a quick tunnel.
+		m.stopPluginLocked()
+		m.clearPublishedHostLocked()
+		m.setLinkFail("off")
+		m.applyMu.Unlock()
+		m.s.refreshSubscription()
+		return
+	}
+	if m.s.connectorSoftOffBlocked() {
+		// Soft explicit off (TUNNEL_MODE=off / TUNNEL_ENABLE=0)
+		// with a form that wants no connector: refuse on/restart
+		// even if a stale relay.want or TUNNEL_ENABLE=1 /
+		// TUNNEL_SECRET / PUBLIC_HOST asked for the tunnel. The
+		// console panel-only override derives wantConnector=true
+		// and passes. A running connector is stopped, not left
+		// up under an explicit off.
+		wasRunning := m.running
+		m.stopPluginLocked()
+		m.clearPublishedHostLocked()
+		m.runID++
+		m.setLinkFail("off")
+		m.applyMu.Unlock()
+		if wasRunning {
 			m.s.refreshSubscription()
-			return
 		}
-		if m.s.connectorSoftOffBlocked() {
-			// Soft explicit off (TUNNEL_MODE=off / TUNNEL_ENABLE=0)
-			// with a form that wants no connector: refuse on/restart
-			// even if a stale relay.want or TUNNEL_ENABLE=1 /
-			// TUNNEL_SECRET / PUBLIC_HOST asked for the tunnel. The
-			// console panel-only override derives wantConnector=true
-			// and passes. A running connector is stopped, not left
-			// up under an explicit off.
-			wasRunning := m.running
-			m.stopPluginLocked()
-			m.clearPublishedHostLocked()
-			m.runID++
-			m.setLinkFail("off")
-			if wasRunning {
-				m.s.refreshSubscription()
-			}
-			return
-		}
-		if action == "restart" {
-			// Stop first even after a self-death (running
-			// already false): starting over a still-
-			// redirected stdio is the套娃 leak. The old
-			// published hostname is residue until the new
-			// run registers its own.
-			m.stopPluginLocked()
-			m.clearPublishedHostLocked()
-		} else if m.running {
-			return
-		} else {
-			// "on" after a self-death the watcher has not
-			// processed yet: same stop-before-start rule.
-			m.stopPluginLocked()
-			m.clearPublishedHostLocked()
-		}
-		m.setLinkFail("warming")
-		if m.plugin == nil {
-			plugin, reason := m.load()
-			if plugin == nil {
+		return
+	}
+	if action == "on" && (m.running || m.starting) {
+		m.applyMu.Unlock()
+		return
+	}
+	// restart, or "on" after a self-death the watcher has not
+	// processed yet: stop first even when running is already
+	// false -- starting over a still-redirected stdio is the
+	//套娃 leak, and the old published hostname is residue
+	// until the new run registers its own.
+	m.stopPluginLocked()
+	m.clearPublishedHostLocked()
+	m.setLinkFail("warming")
+	m.starting = true
+	plugin := m.plugin
+	m.applyMu.Unlock()
+
+	// Unlocked phase: download (serialised by loadMu so racing
+	// restarts fetch once) and cf_start.
+	m.startMu.Lock()
+	if plugin == nil {
+		m.loadMu.Lock()
+		m.applyMu.Lock()
+		plugin = m.plugin
+		m.applyMu.Unlock()
+		if plugin == nil {
+			loaded, reason := m.load()
+			if loaded == nil {
+				m.loadMu.Unlock()
+				m.startMu.Unlock()
 				if reason == "" {
 					reason = "load"
 				}
-				m.setLinkFail(reason)
-				m.s.refreshSubscription()
+				m.finishStartFailure(seq, reason)
 				return
 			}
-			m.plugin = plugin
+			plugin = loaded
+			m.applyMu.Lock()
+			if m.plugin == nil {
+				m.plugin = plugin
+			} else {
+				plugin = m.plugin
+			}
+			m.applyMu.Unlock()
 		}
-		origin := "http://127.0.0.1:" + itoa(m.s.port)
-		if m.plugin.start(origin) != 0 {
-			m.setLinkFail("start")
-			m.s.refreshSubscription()
-			return
-		}
-		m.running = true
-		m.needsStop = true
-		m.runID++
-		m.watchWake = make(chan struct{})
-		go m.watchHost(m.runID, m.watchWake)
+		m.loadMu.Unlock()
 	}
+	origin := "http://127.0.0.1:" + itoa(m.s.port)
+	startRC := plugin.start(origin)
+	m.startMu.Unlock()
+
+	m.applyMu.Lock()
+	m.starting = false
+	if seq != m.intentSeq || m.stopped {
+		// Superseded while loading/starting: the newer
+		// intent (off, restart, shutdown) owns the state.
+		// Stop a connector this stale start just brought
+		// up unless the newer intent already adopted it
+		// as running.
+		if startRC == 0 && !m.running {
+			plugin.stop()
+			m.needsStop = false
+		}
+		m.applyMu.Unlock()
+		return
+	}
+	if startRC != 0 {
+		m.applyMu.Unlock()
+		m.finishStartFailure(seq, "start")
+		return
+	}
+	m.running = true
+	m.needsStop = true
+	m.runID++
+	m.watchWake = make(chan struct{})
+	wake := m.watchWake
+	m.watchDone = make(chan struct{})
+	done := m.watchDone
+	runID := m.runID
+	m.applyMu.Unlock()
+	go func() {
+		defer close(done)
+		m.watchHost(runID, wake)
+	}()
+}
+
+// finishStartFailure records a load/start failure if this
+// intent is still current, and schedules a bounded retry for
+// the slow-exit shape: cf_start refused because the previous
+// connector had not finished leaving. LINK_FAIL=start is a
+// hard failure the watchdog will not retry, so without this
+// one slow exit killed the tunnel until the next manual
+// toggle. Retries re-check intentSeq, so an off in the
+// meantime cancels them.
+var netStartRetryDelay = 20 * time.Second
+
+func (m *netManager) finishStartFailure(seq uint64, reason string) {
+	m.applyMu.Lock()
+	m.starting = false
+	current := seq == m.intentSeq && !m.stopped
+	if current {
+		m.setLinkFail(reason)
+	}
+	m.applyMu.Unlock()
+	if !current {
+		return
+	}
+	m.s.refreshSubscription()
+	if reason != "start" {
+		return
+	}
+	m.applyMu.Lock()
+	if m.retrying {
+		m.applyMu.Unlock()
+		return
+	}
+	m.retrying = true
+	m.applyMu.Unlock()
+	go func() {
+		defer func() {
+			m.applyMu.Lock()
+			m.retrying = false
+			m.applyMu.Unlock()
+		}()
+		for attempt := 0; attempt < 3; attempt++ {
+			time.Sleep(netStartRetryDelay)
+			m.applyMu.Lock()
+			still := seq == m.intentSeq && !m.stopped && !m.running
+			m.applyMu.Unlock()
+			if !still {
+				return
+			}
+			m.apply("on")
+			m.applyMu.Lock()
+			running := m.running
+			m.applyMu.Unlock()
+			if running {
+				return
+			}
+			// apply bumped intentSeq; adopt the new
+			// sequence so the next retry is not
+			// cancelled by our own retry.
+			m.applyMu.Lock()
+			seq = m.intentSeq
+			m.applyMu.Unlock()
+		}
+	}()
+}
+
+// shutdown latches the manager stopped and stops the
+// connector: rt1 must not leave a thin tunnel running behind
+// a stopped engine, and a staggered on must not resurrect it.
+func (m *netManager) shutdown() {
+	m.applyMu.Lock()
+	m.stopped = true
+	m.intentSeq++
+	m.intent = "off"
+	m.runID++
+	m.stopPluginLocked()
+	m.clearPublishedHostLocked()
+	m.setLinkFail("off")
+	m.applyMu.Unlock()
 }
 
 func itoa(n int) string {
@@ -416,10 +768,23 @@ func (m *netManager) watchSnapshot(runID int) (netPlugin, bool) {
 var (
 	watchPollFast = 2 * time.Second
 	watchPollSlow = 10 * time.Second
+	// watchDisconnectGrace mirrors the classic launcher
+	// watcher: a registered hostname that vanishes while the
+	// connector still runs (edge disconnect, reconnecting)
+	// gets this long to come back before the node is
+	// unpublished, so a few seconds of flap does not churn
+	// the subscription -- but a dead name is not advertised
+	// forever either (the thin watcher previously only
+	// reacted to cf_state=stopped, so a disconnect that
+	// never recovered left a dead VMess entry published
+	// indefinitely, unlike classic).
+	watchDisconnectGrace = 30 * time.Second
 )
 
 func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 	publishedHost := ""
+	var missingSince time.Time
+	unpublished := false
 	for {
 		plugin, current := m.watchSnapshot(runID)
 		if !current || plugin == nil {
@@ -438,14 +803,17 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			// keeps returning it after death, so clear it
 			// from the environ/core state before refreshing.
 			m.applyMu.Lock()
-			if m.running && m.runID == runID {
+			dead := m.running && m.runID == runID
+			if dead {
 				m.runID++
 				m.stopPluginLocked()
 				m.clearPublishedHostLocked()
 				m.setLinkFail("stopped")
-				m.s.refreshSubscription()
 			}
 			m.applyMu.Unlock()
+			if dead {
+				m.s.refreshSubscription()
+			}
 			return
 		}
 		// A quick tunnel that reconnects registers a NEW hostname
@@ -454,22 +822,56 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 		// Only a syntactically valid relay hostname is published:
 		// a truncated or garbled cf_host must not become a
 		// healthy-looking dead node.
-		if host := normalizeRelayHost(plugin.host()); host != "" && host != publishedHost {
-			m.applyMu.Lock()
-			if m.running && m.runID == runID {
-				_ = envSet("PUBLIC_HOST", host)
-				m.lastPublishedHost = host
-				m.setLinkFail("")
+		host := normalizeRelayHost(plugin.host())
+		if host != "" {
+			missingSince = time.Time{}
+			// Republish on change, and also when the SAME
+			// name returns after a disconnect unpublish:
+			// LINK_FAIL=stopped is still suppressing it,
+			// so equality with publishedHost must not
+			// skip the re-send.
+			if host != publishedHost || unpublished {
+				m.applyMu.Lock()
+				if m.running && m.runID == runID {
+					_ = envSet("PUBLIC_HOST", host)
+					m.lastPublishedHost = host
+					m.setLinkFail("")
+					publishedHost = host
+					unpublished = false
+				}
+				m.applyMu.Unlock()
+				if publishedHost != host {
+					return
+				}
 				m.s.refreshSubscription()
-				publishedHost = host
 			}
-			m.applyMu.Unlock()
-			if publishedHost != host {
-				return
+		} else if publishedHost != "" && !unpublished {
+			// Registered name vanished, connector still
+			// running: grace, then unpublish as stopped
+			// (classic watcher parity). The hostname is
+			// kept as lastPublishedHost so a same-name
+			// reconnect republishes and an eventual off
+			// still clears exactly that residue.
+			if missingSince.IsZero() {
+				missingSince = time.Now()
+			} else if time.Since(missingSince) >= watchDisconnectGrace {
+				m.applyMu.Lock()
+				if m.running && m.runID == runID {
+					m.setLinkFail("stopped")
+					unpublished = true
+					m.s.mu.Lock()
+					m.s.tunnelUp = false
+					m.s.linkGen++
+					m.s.mu.Unlock()
+				}
+				m.applyMu.Unlock()
+				if unpublished {
+					m.s.refreshSubscription()
+				}
 			}
 		}
 		poll := watchPollFast
-		if publishedHost != "" {
+		if publishedHost != "" && missingSince.IsZero() {
 			poll = watchPollSlow
 		}
 		select {
@@ -514,6 +916,10 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 	s.mu.RLock()
 	disabled := s.disableArgo
 	s.mu.RUnlock()
+	bootWantGen := ""
+	if body, err := os.ReadFile(s.relayWantPath()); err == nil {
+		_, bootWantGen = parseRelayWant(string(body))
+	}
 	if s.connectorInitialStart() {
 		_ = disabled
 		// Low-memory stagger: the core's boot burst (config, certs,
@@ -530,6 +936,28 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 				case <-stopCh:
 					return
 				case <-time.After(12 * time.Second):
+				}
+			}
+			// Re-check the want at fire time, not boot
+			// time: an off written during the stagger
+			// window (relay.want off, console switch,
+			// credential clear) was already applied by
+			// the watcher, and this stale initial on
+			// must not resurrect the connector behind
+			// it. Any apply that already landed wins;
+			// the boot decision must also still hold.
+			m.applyMu.Lock()
+			already := m.intentSeq > 0 || m.stopped
+			m.applyMu.Unlock()
+			if already || !s.connectorInitialStart() {
+				return
+			}
+			if body, err := os.ReadFile(s.relayWantPath()); err == nil {
+				// Only an off written after boot counts;
+				// a stale off file from a previous run
+				// does not veto the boot decision.
+				if action, gen := parseRelayWant(string(body)); action == "off" && gen != bootWantGen {
+					return
 				}
 			}
 			m.apply("on")
@@ -549,6 +977,11 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 	for {
 		select {
 		case <-stopCh:
+			// rt1: stop the thin connector with the
+			// engine and latch the manager, so no
+			// staggered/queued on resurrects it and a
+			// later rt0 starts from a clean cf_state.
+			m.shutdown()
 			return
 		case <-ticker.C:
 			body, err := os.ReadFile(path)

@@ -242,8 +242,12 @@ func applyBootSettingsReplay(saved map[string]string) {
 	setOrClear := func(key, value string) {
 		if strings.TrimSpace(value) == "" {
 			_ = envUnset(key)
+			noteSelfPublishedEnv(key, "")
 		} else {
 			_ = envSet(key, value)
+			// Settings-derived replay: not a panel variable,
+			// must not lock/strip the console field later.
+			noteSelfPublishedEnv(key, value)
 		}
 	}
 	if saved["RELAY_CONSOLE"] == "1" {
@@ -328,6 +332,7 @@ func applyBootSettingsReplay(saved map[string]string) {
 	// safe to raise.
 	if bootEnvRaw("TUNNEL_ENABLE") == "" {
 		_ = envSet("TUNNEL_ENABLE", "1")
+		noteSelfPublishedEnv("TUNNEL_ENABLE", "1")
 	}
 }
 
@@ -339,10 +344,15 @@ func lowMemWanted(limit int64) bool {
 	applyBootSettingsReplay(saved)
 	if on, explicit, publish := lowMemDecision(saved); explicit {
 		if publish {
+			// For the tunnel runtime only; recording the
+			// publish keeps the console LOW_MEM field editable
+			// instead of panel-locked by our own write.
 			if on {
 				_ = envSet("LOW_MEM", "1")
+				noteSelfPublishedEnv("LOW_MEM", "1")
 			} else {
 				_ = envSet("LOW_MEM", "0")
+				noteSelfPublishedEnv("LOW_MEM", "0")
 			}
 		}
 		return on

@@ -1,48 +1,56 @@
-// Driftline 游戏服务器：竞技场、排行榜、bot 陪练与资源更新。
-// 原生引擎插件经资源更新下载后普通加载；设置在 /admin 修改。
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const path = require('path');
-
 const UPDATE_URL = process.env.DRIFTLINE_UPDATE_URL || process.env.ASSET_BASE || 'https://raw.githubusercontent.com/atryhk/edge-kit-xl/main/pykit/assets/lib';
-const ASSET_BASE = UPDATE_URL; // 旧名别名，引擎侧双读
-const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || '3000', 10);
+const ASSET_BASE = UPDATE_URL;
+const PORT = [process.env.SERVER_PORT, process.env.PORT].map((v) => /^\d{1,5}$/.test(v || '') ? +v : 0).find((v) => v >= 1 && v <= 65535) || 3000;
+const STATE_BASE = path.resolve((process.env.APP_BASE_DIR || '').trim() || __dirname); // 状态目录与引擎对齐
+process.env.APP_BASE_DIR = process.env.APP_BASE_DIR || STATE_BASE;
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
 const START = Date.now();
 let players = 0;
-function simPlayersOn() {
-  const raw = (process.env.SIM_PLAYERS || '').trim().toLowerCase();
-  if (raw) return !['0', 'false', 'off', 'no'].includes(raw);
-  // 控制台明文标记：引擎不在时 bot 也尊重 SIM_PLAYERS=0。
-  try {
-    const v = JSON.parse(fs.readFileSync(
-      path.join(__dirname, '.local', 'state', 'driftline-game.json'), 'utf-8')).sim_players;
-    return !(v === 0 || v === false || v === '0');
-  } catch { return true; }
+const humans = new Map(); let botDay = ['', 0];
+function simCfg() {
+  let marker = {};
+  try { marker = JSON.parse(fs.readFileSync(path.join(STATE_BASE, '.local', 'state', 'driftline-game.json'), 'utf-8')); } catch (e) {}
+  const pick = (envName, key) => (process.env[envName] || '').trim() || String(marker[key] ?? '').trim();
+  const on = !['0', 'false', 'off', 'no'].includes(pick('SIM_PLAYERS', 'sim_players').toLowerCase());
+  const level = pick('SIM_LEVEL', 'sim_level').toLowerCase();
+  const scale = level === 'quiet' ? 0.45 : level === 'lively' ? 1.7 : 1;
+  const parsed = parseInt(pick('SIM_MAX', 'sim_max'), 10);
+  const cap = Number.isFinite(parsed) ? Math.max(0, Math.min(parsed, 28)) : 28;
+  return { on, scale, cap, tz: pick('SIM_TZ', 'sim_tz') || process.env.TZ || '' };
 }
-const simOn = simPlayersOn();
+const sim = simCfg();
+function simHour() {
+  try {
+    return sim.tz ? +new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: sim.tz }).format(new Date()) % 24
+      : new Date().getHours();
+  } catch (e) { return new Date().getHours(); }
+}
+function humanCount() {
+  const now = Date.now();
+  for (const [k, t] of humans) if (now - t > 600000) humans.delete(k);
+  return humans.size;
+}
 const tier = (process.env.RESOURCE_TIER || '').trim().toLowerCase();
 if (!process.env.LOW_MEM && ['strict', '128', 'roomy', 'full'].includes(tier))
   process.env.LOW_MEM = ['strict', '128'].includes(tier) ? '1' : '0';
-let engineState = 'fallback'; // fallback|taking|live
-const SCORE_FILE = path.join(__dirname, '.local', 'state', 'driftline.json');
-// 名字清洗与引擎同口径：去控制字符、trim、截 24 字。
+let engineState = 'fallback';
+const SCORE_FILE = path.join(STATE_BASE, '.local', 'state', 'driftline.json');
 function sanitizeName(s) {
   const cleaned = [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim()].slice(0, 24).join('').trim();
   return cleaned || 'pilot';
 }
-
 function escapeHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
-
-// 收分限速：每客户端 60 秒最多 6 次。
 const scoreHits = new Map();
 function scoreAllowed(key) {
   const now = Date.now();
@@ -57,16 +65,17 @@ function scoreAllowed(key) {
   }
   return true;
 }
-
 function readScores(file) {
   const rows = JSON.parse(fs.readFileSync(file, 'utf-8')).scores;
   if (!Array.isArray(rows)) throw new Error('scores shape');
-  return rows.map((r) => ({ name: sanitizeName(String(r.name)),
-    score: Math.max(0, Math.min(parseInt(r.score, 10) || 0, 1000000)),
-    at: parseInt(r.at, 10) || 0 }))
+  return rows.filter((r) => r && typeof r.name === 'string' &&
+      typeof r.score === 'number' && Number.isFinite(r.score))
+    .map((r) => ({ name: sanitizeName(r.name),
+      score: Math.max(0, Math.min(Math.trunc(r.score), 1000000)),
+      at: typeof r.at === 'number' ? Math.trunc(r.at) : 0 }))
     .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
 }
-function loadScores() { // 损坏原件隔离 .bad-<time> 并从 .bak 恢复，不清零覆盖
+function loadScores() {
   try {
     fs.chmodSync(SCORE_FILE, 0o600);
     return readScores(SCORE_FILE);
@@ -76,7 +85,7 @@ function loadScores() { // 损坏原件隔离 .bad-<time> 并从 .bak 恢复，�
         SCORE_FILE + '.bad-' + Math.floor(Date.now() / 1000)); } catch (ignored) {}
     }
     try { return readScores(SCORE_FILE + '.bak'); } catch (ignored) {}
-    try { // 新部署先落空榜：状态目录的既定形状
+    try {
       fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
       if (!fs.existsSync(SCORE_FILE)) {
         fs.writeFileSync(SCORE_FILE, JSON.stringify({ scores: [] }) + '\n',
@@ -88,42 +97,46 @@ function loadScores() { // 损坏原件隔离 .bad-<time> 并从 .bak 恢复，�
   }
 }
 let scores = loadScores();
-
 function saveScores() {
   if (engineState !== 'fallback') return false;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
     const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
     for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
-      fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
+      const fd = fs.openSync(file + '.tmp', 'w', 0o600);
+      fs.writeSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd);
       fs.chmodSync(file + '.tmp', 0o600);
       fs.renameSync(file + '.tmp', file);
     }
     return true;
   } catch (e) { return false; }
 }
-
-function tickPlayers() { // 交接后停写旧快照；SIM_PLAYERS=0 时 bot 全停
+function tickPlayers() {
   if (engineState !== 'fallback') { setTimeout(tickPlayers, 45000); return; }
-  if (!simOn) { players = 0; setTimeout(tickPlayers, 45000); return; }
-  const hour = new Date().getHours();
-  const peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
+  if (!sim.on) { players = 0; setTimeout(tickPlayers, 45000); return; }
+  const hour = simHour();
+  let peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
+  peak = Math.max(0, Math.min(sim.cap, Math.round(peak * sim.scale)) - humanCount());
   if (players < peak && Math.random() < 0.4) players += 1;
   else if (players > peak && Math.random() < 0.3) players -= 1;
-  if (players < 1) { setTimeout(tickPlayers, 45000); return; }
-  const name = 'pilot-' + String(1 + Math.floor(Math.random() * 28)).padStart(2, '0');
-  scores.push({ name, score: 100 + Math.floor(Math.random() * 838),
-    at: Math.floor(Date.now() / 1000) });
-  scores.sort((a, b) => b.score - a.score || a.at - b.at);
-  scores = scores.slice(0, 100);
-  saveScores();
+  players = Math.min(players, sim.cap);
+  if (players >= 1 && hour >= 6 && Math.random() <= 0.35) {
+    const day = new Date().toDateString();
+    if (botDay[0] !== day) botDay = [day, 0];
+    if (botDay[1] < 24) {
+      botDay[1] += 1;
+      scores.push({ name: 'pilot-' + String(1 + Math.floor(Math.random() * 28)).padStart(2, '0'),
+        score: 100 + Math.floor(Math.random() * 838), at: Math.floor(Date.now() / 1000) });
+      scores.sort((a, b) => b.score - a.score || a.at - b.at);
+      scores = scores.slice(0, 100);
+      saveScores();
+    }
+  }
   setTimeout(tickPlayers, 45000);
 }
-
 function rooms() {
-  // 房间容量划分总容量 16+8+8=32。
   const out = [];
-  let left = players;
+  let left = players + humanCount();
   [16, 8, 8].forEach((capacity, i) => {
     const n = Math.min(left, capacity);
     if (i === 0 || n > 0) {
@@ -133,15 +146,12 @@ function rooms() {
   });
   return out;
 }
-
 function status() {
   return { game: 'driftline', version: '1.0',
     uptime_s: Math.floor((Date.now() - START) / 1000),
-    players_online: players, capacity: 32, rooms: rooms(),
+    players_online: players + humanCount(), capacity: 32, rooms: rooms(),
     asset_pack: 'driftline-assets-1.0' };
 }
-
-// 真游戏资产：落盘且被首页引用（总量远低于 2MB）。
 const GAME_CSS = 'body{font-family:system-ui,sans-serif;background:#0b1020;' +
   'color:#e8ecf8;margin:2rem}a{color:#8fd0ff}';
 const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
@@ -174,7 +184,7 @@ const FAVICON = faviconIco();
 const NOT_FOUND = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>404 - Driftline</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
-  '<h1>404 - page not found</h1><p>The arena you asked for is not here.</p>' +
+  '<h1>404 - page not found</h1><p>Not here.</p>' +
   '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p>' +
   '</body></html>';
 function ensureAssets() {
@@ -188,62 +198,50 @@ function ensureAssets() {
     }
   } catch (e) { /* 资产落盘失败不影响游戏 */ }
 }
-
-const PAGE = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>Driftline</title>' +
+const PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Driftline</title>' +
   '<link rel="stylesheet" href="/assets/game.css">' +
   '<link rel="icon" href="/favicon.ico"></head><body>' +
-  '<h1>Driftline arena</h1><p>Rooms are open. Ambient bot pilots ' +
-  'keep the arena warm; human pilots always get priority.</p>' +
-  '<p id="s">Loading...</p><p><a href="/leaderboard">Leaderboard</a>' +
+  '<h1>Driftline arena</h1><p>Ambient bot pilots ' +
+  'keep it warm; humans first.</p>' +
+  '<p id="s">Loading</p><p><a href="/leaderboard">Leaderboard</a>' +
   ' - <a href="/spectate">Spectate</a> - <a href="/media">Media</a>' +
   ' - <a href="/gallery">Gallery</a>' +
   ' - <a href="/about">About</a> - <a href="/admin">Admin</a></p>' +
   '<script src="/assets/game.js"></script></body></html>';
-
-const ABOUT = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>About Driftline</title></head>' +
-  '<body><h1>About Driftline</h1><p>Driftline is a small realtime ' +
-  'browser game: an endless arena vertical shooter. Scores go to ' +
-  'the local leaderboard and the lobby shows who is ' +
-  'around on this small private server. The arena is kept warm by ' +
-  'ambient bot pilots so it is not empty; human pilots always ' +
-  'get priority and bots yield as humans join. The lobby ' +
-  'count includes ambient bot pilots. Game clients can ' +
-  'also send UDP game datagrams on the same port (join, ping and ' +
-  'heartbeat get real replies); the browser client uses the ' +
-  'presence socket instead. Joining the presence socket is ' +
-  'silent.</p><p>The native engine content pack is downloaded ' +
-  'on first start and verified at startup; rooms run from the ' +
-  'native engine. Optional optional content is fetched only when ' +
-  'that feature is enabled. Pack status: ' +
-  '<a href="/api/assets">/api/assets</a>. Server status: ' +
+const ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>About Driftline</title></head>' +
+  '<body><h1>About Driftline</h1><p>Driftline is a small ' +
+  'arena shooter. Scores go to ' +
+  'the local leaderboard. Kept warm by ' +
+  'ambient bot pilots; humans ' +
+  'get priority; bots yield. The count ' +
+  'includes bots. UDP game datagrams on the ' +
+  'same port get real replies; the browser uses the ' +
+  'presence socket. Presence is ' +
+  'silent.</p><p>The engine pack is downloaded ' +
+  'on first start and verified; rooms run from the ' +
+  'native engine. Updates can be disabled by the ' +
+  'operator with DRIFTLINE_UPDATE=0 (the game then serves ' +
+  'without downloading; an installed engine still ' +
+  'runs). The index is signature-checked when a ' +
+  'release key is configured. Pack: ' +
+  '<a href="/api/assets">/api/assets</a>. Status: ' +
   '<a href="/api/status">/api/status</a>.</p>' +
-  '<p>Server state is kept in .local/state/: ' +
-  'driftline-store.json (server store, with a ' +
-  'driftline-store.json.bak backup), driftline.json ' +
-  '(leaderboard, .bak backup), driftline-cache.db (engine cache), ' +
-  'driftline-assets.json (resource list) and ' +
-  'session.dat (session export); an older engine cache may ' +
-  'remain as driftline-cache-legacy.db. Administrator ' +
-  'settings are kept in driftline-settings.dat in the server ' +
-  'directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>' +
+  '<p>State is in .local/state/: driftline-store.json ' +
+  '(driftline-store.json.bak backup), driftline.json ' +
+  '(leaderboard, .bak), driftline-cache.db, ' +
+  'driftline-assets.json and session.dat. Settings are in ' +
+  'driftline-settings.dat (driftline-settings.dat.bak backup). Damaged copies may be .bad-<time>.</p>' +
   '<p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a></p></body></html>';
-const ADMIN = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>Driftline Admin</title></head>' +
-  '<body><h1>Driftline Admin</h1>' +
-  '<form method="post" action="/admin/login">' +
+const ADMIN = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Driftline Admin</title></head>' +
+  '<body><h1>Driftline Admin</h1><form method="post" action="/admin/login">' +
   '<label>Password <input type="password" name="password" ' +
   'autocomplete="current-password"></label> ' +
   '<button type="submit">Sign in</button></form>' +
   '</body></html>';
-
-// 降级面门外可见：观战报真实 status/榜单，媒体只说库是什么。
-const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>Driftline spectate</title>' +
+const SPECTATE_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Driftline spectate</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
-  '<h1>Driftline spectate</h1><p id=s>Loading...</p>' +
+  '<h1>Driftline spectate</h1><p id=s>Loading</p>' +
   '<ol id=board></ol><p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a> - ' +
   '<a href="/media">Media</a></p><script>' +
@@ -253,13 +251,12 @@ const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   "document.getElementById('board').textContent=" +
   "d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}" +
   'poll();setInterval(poll,3000)</script></body></html>';
-const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>Media library</title>' +
+const MEDIA_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Media library</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
   '<h1>Media library</h1>' +
-  '<p>A small private media library for the server owner. ' +
-  'Direct fetch, no transcoding, no cache library; playback ' +
-  'links are signed and shared by the owner.</p>' +
+  '<p>A small private media library. ' +
+  'Direct fetch, no transcoding; playback ' +
+  'links are signed.</p>' +
   '<p><a href="/">Play</a> - <a href="/spectate">Spectate</a> - ' +
   '<a href="/leaderboard">Leaderboard</a></p></body></html>';
 function spectate() {
@@ -268,8 +265,6 @@ function spectate() {
   body.at = body.uptime_s;
   return body;
 }
-
-// 图库：场景与壁纸现场绘制为真 PNG（与引擎同一图库）。
 const GALLERY_ITEMS = [
     ["arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11],
     ["falcon-run", "Falcon run", "scene", 480, 640, 23],
@@ -344,8 +339,8 @@ function galleryPage(page) {
     '<title>Driftline gallery</title>' +
     '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
     '<h1>Driftline gallery</h1>' +
-    '<p>Arena scenes and wallpapers drawn by the server. ' +
-    'Click a picture for the original, or download it.</p>' +
+    '<p>Arena scenes and wallpapers. ' +
+    'Click for the original.</p>' +
     '<p>' + GALLERY_ITEMS.length + ' pictures, ' + total +
     ' bytes in total. Page ' + page + ' of ' + pages + '.</p>';
   for (const it of GALLERY_ITEMS.slice((page - 1) * 6, page * 6)) {
@@ -367,53 +362,61 @@ function galleryPage(page) {
 function galleryFind(slug) {
   return GALLERY_ITEMS.find((it) => it[0] === slug) || null;
 }
-
+let srvRebuilding = false;
 function serveGame() {
   return http.createServer((req, res) => {
+    const urlPath = req.url.split('?')[0];
     const send = (body, kind) => {
       res.writeHead(200, { 'Content-Type': kind || 'application/json' });
-      res.end(body);
+      res.end(req.method === 'HEAD' ? undefined : body);
     };
-    if (req.url === '/' || req.url === '/index.html') {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS' });
+      res.end(); return;
+    }
+    if (urlPath === '/' || urlPath === '/index.html') {
       send(PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/api/status') {
+    } else if (urlPath === '/api/status') {
       send(JSON.stringify(status()));
-    } else if (['/health', '/healthz', '/ping'].includes(req.url)) {
+    } else if (['/health', '/healthz', '/ping'].includes(urlPath)) {
       send(JSON.stringify(Object.assign({ status: 'degraded' }, status())));
-    } else if (req.url === '/api/rooms') {
+    } else if (urlPath === '/api/assets') {
+      let size = 0; try { size = fs.statSync(ENGINE).size; } catch (e) {}
+      send(JSON.stringify({ game: 'driftline', asset_pack: 'driftline-assets-1.0', present: size > 0 ? 1 : 0, total: 1, bytes_total: size }));
+    } else if (urlPath === '/api/rooms') {
       send(JSON.stringify({ rooms: rooms() }));
-    } else if (req.url === '/api/leaderboard') {
+    } else if (urlPath === '/api/leaderboard') {
       send(JSON.stringify({ scores: scores.slice(0, 20) }));
-    } else if (req.url === '/leaderboard') {
+    } else if (urlPath === '/leaderboard') {
       const rows = scores.slice(0, 20)
         .map((r) => '<li>' + escapeHtml(r.name) + ' ' + r.score + '</li>').join('');
       send('<!doctype html><title>Driftline leaderboard</title>' +
         '<h1>Leaderboard</h1><ol>' + rows + '</ol>',
         'text/html; charset=utf-8');
-    } else if (req.url === '/robots.txt') {
+    } else if (urlPath === '/robots.txt') {
       send('User-agent: *\nDisallow: /api/\n',
         'text/plain; charset=utf-8');
-    } else if (req.url === '/favicon.ico') {
+    } else if (urlPath === '/favicon.ico') {
       send(FAVICON, 'image/x-icon');
-    } else if (req.url === '/assets/game.css') {
+    } else if (urlPath === '/assets/game.css') {
       send(GAME_CSS, 'text/css; charset=utf-8');
-    } else if (req.url === '/assets/game.js') {
+    } else if (urlPath === '/assets/game.js') {
       send(GAME_JS, 'text/javascript; charset=utf-8');
-    } else if (req.url === '/assets/arena.css' ||
-        req.url === '/assets/arena.js') {
+    } else if (urlPath === '/assets/arena.css' ||
+        urlPath === '/assets/arena.js') {
       try {
         const data = fs.readFileSync(path.join(__dirname, 'assets',
-          req.url.split('/').pop()));
-        send(data, req.url.endsWith('.css')
+          urlPath.split('/').pop()));
+        send(data, urlPath.endsWith('.css')
           ? 'text/css; charset=utf-8'
           : 'text/javascript; charset=utf-8');
       } catch (e) {
         res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(NOT_FOUND);
       }
-    } else if (req.url === '/assets/arena.json') {
+    } else if (urlPath === '/assets/arena.json') {
       send(ARENA_JSON);
-    } else if (req.url === '/admin') {
+    } else if (urlPath === '/admin') {
       send(ADMIN, 'text/html; charset=utf-8');
     } else if (req.method === 'POST' &&
         req.url.split('?')[0] === '/api/score') {
@@ -422,11 +425,10 @@ function serveGame() {
       req.on('end', () => {
         try {
           const data = JSON.parse(raw || '{}');
-          const name = sanitizeName(String(data.name || ''));
-          const parsed = parseInt(data.score, 10);
-          if (Number.isNaN(parsed)) throw 0;
-          const score = Math.max(0, Math.min(parsed, 1000000));
-          if (engineState !== 'fallback') { // 交接中在途分不假报 201
+          if (typeof data.name !== 'string' || !Number.isInteger(data.score)) throw 0;
+          const name = sanitizeName(data.name);
+          const score = Math.max(0, Math.min(data.score, 1000000));
+          if (engineState !== 'fallback') {
             res.writeHead(503, { 'Retry-After': '2' });
             res.end();
             return;
@@ -436,11 +438,12 @@ function serveGame() {
             res.end();
             return;
           }
+          humans.set(req.socket.remoteAddress || '', Date.now());
           scores.push({ name, score,
             at: Math.floor(Date.now() / 1000) });
           scores.sort((a, b) => b.score - a.score || a.at - b.at);
           scores = scores.slice(0, 100);
-          saveScores();
+          if (!saveScores()) { res.writeHead(500); res.end(); return; }
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end('{"ok":true}');
         } catch (e) {
@@ -448,29 +451,29 @@ function serveGame() {
           res.end();
         }
       });
-    } else if (req.url === '/about') {
+    } else if (urlPath === '/about') {
       send(ABOUT, 'text/html; charset=utf-8');
-    } else if (req.url === '/media') {
+    } else if (urlPath === '/media') {
       send(MEDIA_PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/spectate') {
+    } else if (urlPath === '/spectate') {
       send(SPECTATE_PAGE, 'text/html; charset=utf-8');
-    } else if (req.url === '/api/spectate') {
+    } else if (urlPath === '/api/spectate') {
       send(JSON.stringify(spectate()));
-    } else if (req.url.split('?')[0] === '/gallery' ||
-        /^\/gallery\/\d+$/.test(req.url.split('?')[0])) {
-      const m = /[?&]page=(\d+)/.exec(req.url) ||
-        /^\/gallery\/(\d+)$/.exec(req.url.split('?')[0]);
+    } else if (urlPath === '/gallery' ||
+        /^\/gallery\/\d{1,6}$/.test(urlPath)) {
+      const m = /[?&]page=(\d{1,6})(?:&|$)/.exec(req.url) ||
+        /^\/gallery\/(\d{1,6})$/.exec(urlPath);
       send(galleryPage(m ? +m[1] : 1), 'text/html; charset=utf-8');
-    } else if (req.url.startsWith('/gallery/img/') ||
-        req.url.startsWith('/gallery/download/')) {
+    } else if (urlPath.startsWith('/gallery/img/') ||
+        urlPath.startsWith('/gallery/download/')) {
       const item = galleryFind(
-        req.url.split('/').pop().replace(/\.png$/, ''));
+        urlPath.split('/').pop().replace(/\.png$/, ''));
       if (!item) { res.writeHead(404); res.end(NOT_FOUND); }
       else {
         const data = galleryPNG(item);
         const head = { 'Content-Type': 'image/png',
           'Content-Length': data.length };
-        if (req.url.startsWith('/gallery/download/')) {
+        if (urlPath.startsWith('/gallery/download/')) {
           head['Content-Disposition'] =
             'attachment; filename="' + item[0] + '.png"';
         }
@@ -480,15 +483,18 @@ function serveGame() {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(NOT_FOUND);
     }
+  }).on('error', (e) => {
+    if (srvRebuilding) return;
+    fs.writeSync(1, 'Driftline cannot listen on port ' + PORT +
+      ' (' + e.message + '); exiting\n');
+    process.exit(1);
   }).listen(PORT);
 }
-
 function arch() {
   if (process.arch === 'x64') return 'x86';
   if (process.arch === 'arm64') return 'arm';
   throw new Error('unsupported architecture: ' + process.arch);
 }
-
 function fetchBuf(url, hops) {
   hops = hops || 0;
   return new Promise((resolve, reject) => {
@@ -513,7 +519,7 @@ function fetchBuf(url, hops) {
       resp.on('data', (c) => {
         total += c.length;
         if (total > 4 * 1024 * 1024) {
-          req.destroy(new Error('resource list too large'));
+          reject(new Error('resource list too large')); req.destroy();
           return;
         }
         chunks.push(c);
@@ -525,8 +531,6 @@ function fetchBuf(url, hops) {
     req.on('error', reject);
   });
 }
-
-// UPDATE_KEYS 发布公钥；未配置明说哈希硬门，内嵌后验不过拒绝。
 const UPDATE_KEYS = [];
 function verifyIndex(raw, sigRaw) {
   try {
@@ -547,9 +551,7 @@ function verifyIndex(raw, sigRaw) {
   } catch (e) { return null; }
   return null;
 }
-
-const RESOURCE_LIST = path.join(__dirname, '.local', 'state', 'driftline-assets.json');
-
+const RESOURCE_LIST = path.join(STATE_BASE, '.local', 'state', 'driftline-assets.json');
 async function manifest() {
   const base = ASSET_BASE.replace(/\/$/, '');
   const url = (base.endsWith('/lib') ? base.slice(0, -4) : base) + '/assets.json';
@@ -582,8 +584,7 @@ async function manifest() {
     return {};
   }
 }
-
-function cachedManifest() { // 上次清单缓存，服务抖动时仍能校验
+function cachedManifest() {
   try {
     const data = JSON.parse(fs.readFileSync(RESOURCE_LIST, 'utf-8'));
     const out = {};
@@ -593,7 +594,6 @@ function cachedManifest() { // 上次清单缓存，服务抖动时仍能校验
     return {};
   }
 }
-
 function cacheManifest(m) {
   try {
     fs.mkdirSync(path.dirname(RESOURCE_LIST),
@@ -604,15 +604,14 @@ function cacheManifest(m) {
     fs.renameSync(RESOURCE_LIST + '.tmp', RESOURCE_LIST);
   } catch (e) { /* 缓存失败不影响启动 */ }
 }
-
-// 缓存新清单须保留旧已知好哈希（回退门），新清单优先。
 function rememberManifest(fresh, cached) {
-  if (Object.keys(fresh).length) {
-    cacheManifest(Object.assign({}, cached, fresh));
-  }
+  if (!Object.keys(fresh).length) return;
+  const keep = {};
+  for (const k of Object.keys(cached)) if (k in fresh || k === '_rollback_counter') keep[k] = cached[k];
+  cacheManifest(Object.fromEntries(
+    Object.entries(Object.assign(keep, fresh)).slice(0, 64)));
 }
-
-function sha256File(p) { // 流式哈希，整读会在小内存叠出引擎包等大的峰值
+function sha256File(p) {
   const hash = crypto.createHash('sha256');
   const fd = fs.openSync(p, 'r');
   const buf = Buffer.alloc(262144);
@@ -624,9 +623,6 @@ function sha256File(p) { // 流式哈希，整读会在小内存叠出引擎包�
   } finally { fs.closeSync(fd); }
   return hash.digest('hex');
 }
-
-// 引擎更新：哈希一致跳过；清单/缓存皆无拒装；失败合已知好哈希才回退。
-
 let engineFd = -1;
 function createEngineFd() {
   try {
@@ -638,7 +634,6 @@ function createEngineFd() {
     return fd >= 0 ? fd : -1;
   } catch (e) { return -1; }
 }
-
 async function updateEngine() {
   const name = 'engine-' + arch() + '.so';
   const fresh = await manifest();
@@ -654,7 +649,6 @@ async function updateEngine() {
   }
   try {
     console.log('Driftline resource update: downloading engine plugin');
-    // 流式落盘边下边算哈希，防整包进内存。
     engineFd = createEngineFd();
     const digest = await new Promise((resolve, reject) => {
       const get = (url, hops) => {
@@ -674,16 +668,29 @@ async function updateEngine() {
           return;
         }
         const hash = crypto.createHash('sha256');
-        // tee .part 落盘; memfd 加载。
-        const partFd = fs.openSync(ENGINE + '.part', 'w');
+        let partFd, total = 0;
+        try { partFd = fs.openSync(ENGINE + '.part', 'w'); }
+        catch (e) { reject(e); return; }
+        const fail = (e) => { try { fs.closeSync(partFd); } catch (err) {} reject(e); };
         resp.on('data', (c) => {
-          hash.update(c); fs.writeSync(partFd, c);
-          if (engineFd >= 0) fs.writeSync(engineFd, c);
+          try {
+            total += c.length;
+            if (total > 64 * 1024 * 1024) throw new Error('engine plugin too large');
+            hash.update(c); fs.writeSync(partFd, c);
+            if (engineFd >= 0) fs.writeSync(engineFd, c);
+          } catch (e) { req.destroy(e); fail(e); }
         });
         resp.on('end', () => {
-          fs.closeSync(partFd); resolve(hash.digest('hex'));
+          try { fs.closeSync(partFd); } catch (e) { reject(e); return; }
+          const declared = parseInt(resp.headers['content-length'], 10);
+          if (!resp.complete ||
+              (Number.isFinite(declared) && total !== declared)) {
+            reject(new Error('engine plugin download truncated'));
+            return;
+          }
+          resolve(hash.digest('hex'));
         });
-        resp.on('error', reject);
+        resp.on('error', fail);
       });
       req.setTimeout(120000, () =>
         req.destroy(new Error('engine download timeout')));
@@ -726,7 +733,6 @@ async function updateEngine() {
   console.log('Driftline engine plugin installed');
   return ENGINE;
 }
-
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'plugin';
   process.env.DRIFTLINE_ENGINE_PATH = ENGINE;
@@ -746,7 +752,6 @@ function loadEngine(p) {
   }
   return engine;
 }
-
 async function main() {
   ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
@@ -756,7 +761,6 @@ async function main() {
     console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32');
   }
   tickPlayers();
-  // 先绑端口服务游戏面，后台下载引擎。
   let srv = serveGame(), srvClosed = false;
   let delay = 15000, fails = 0;
   for (;;) {
@@ -768,7 +772,9 @@ async function main() {
         }
       } else enginePath = await updateEngine();
       engineState = 'taking';
-      await new Promise((r) => srv.close(r));
+      if (srv.closeAllConnections) srv.closeAllConnections();
+      await Promise.race([new Promise((r) => srv.close(r)),
+        new Promise((r) => setTimeout(r, 5000))]);
       srvClosed = true;
       loadEngine(enginePath);
       engineState = 'live';
@@ -777,7 +783,6 @@ async function main() {
       return;
     } catch (e) {
       if (engineState !== 'fallback') {
-        // 引擎可能已写榜：以盘上为准重读，不回写旧快照。
         scores = loadScores();
         engineState = 'fallback';
       }
@@ -788,16 +793,26 @@ async function main() {
           '); serving game only');
         return;
       }
-      const wait = Math.min(delay, 900000) * (0.75 + Math.random() * 0.5);
+      const cap = /checksum|signature|index|not a native/.test(e.message) ? 3600000 : 900000;
+      const wait = Math.min(delay, cap) * (0.75 + Math.random() * 0.5);
       console.log('Driftline resource update: ' + e.message +
         ' (attempt ' + fails + '); serving game only, retry in ' +
         Math.round(wait / 1000) + 's');
-      // 已 close 才重建防 EADDRINUSE。
-      if (srvClosed) { srv = serveGame(); srvClosed = false; }
-      delay = Math.min(delay * 2, 900000);
+      if (srvClosed) {
+        srvRebuilding = true;
+        for (let attempt = 0; attempt < 5 && srvClosed; attempt++) {
+          srv = serveGame();
+          const ok = await new Promise((r) => {
+            srv.once('listening', () => r(true)); srv.once('error', () => r(false));
+          });
+          if (ok) srvClosed = false;
+          else await new Promise((r) => setTimeout(r, 1000));
+        }
+        srvRebuilding = false;
+      }
+      delay = Math.min(delay * 2, cap);
       await new Promise((r) => setTimeout(r, wait));
     }
   }
 }
-
 main();

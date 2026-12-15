@@ -1,0 +1,4 @@
+{
+  "mode": "unsigned-declared",
+  "note": "声明式空钥期（G1 未设钥）：MANIFEST_SIGNING_KEY 未配置时允许未签名发布并在 CI summary 明示。设钥时必须同批把 mode 改为 required 并把公钥填进启动器 UPDATE_KEYS；pack 一旦出现已签清单，钥缺失即拒发（已签渠道不静默降级）。删除本文件或改坏格式 = 拒发（fail-closed）。"
+}

@@ -6,8 +6,9 @@ Also carries the Driftline UDP game demultiplexer: the QUIC
 service's PacketConn is wrapped so game-shaped datagrams
 (magic "DLG1", see udp_game.go) are answered by the game
 responder instead of dying in the QUIC stack. The wrap is
-gated on the process environment (UDP_GAME off, or UDP_MASK
-salamander on, means the raw socket is returned untouched).
+gated on the effective UDP_GAME/UDP_MASK settings, which the
+engine publishes into the process environment before the
+listener builds (off/salamander-on returns the raw socket).
 
 The REALITY inbound is fed in-process through sing-box's
 TCPInjectableInbound API (see core.go handleTCPConn), so its
@@ -126,15 +127,21 @@ UDP_GAME = '''
 // demultiplexer even when the socket is wrapped.
 var UDPGameHandler func(pkt []byte, addr net.Addr) []byte
 
-// udpGameGateOpen applies the environment gate at wrap time:
+// udpGameGateOpen applies the gate at wrap time:
 // UDP_GAME=0/false/no/off turns the responder off, and salamander
-// obfuscation (UDP_MASK=1/true/yes/on) forces it off -- obfuscated
-// packets are salt plus XOR noise, so a magic test on them is
-// meaningless and diverting one would kill the node silently.
+// obfuscation (UDP_MASK/HY2_OBFS=1/true/yes/on) forces it off --
+// obfuscated packets are salt plus XOR noise, so a magic test on
+// them is meaningless and diverting one would kill the node
+// silently. The engine publishes the effective settings-layer
+// values into the environment before building the listener
+// (publishUDPGameGateEnv), so console saves decide this gate,
+// not only panel variables.
 func udpGameGateOpen() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("UDP_MASK"))) {
-	case "1", "true", "yes", "on":
-		return false
+	for _, key := range []string{"UDP_MASK", "HY2_OBFS"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "1", "true", "yes", "on":
+			return false
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("UDP_GAME"))) {
 	case "0", "false", "no", "off":

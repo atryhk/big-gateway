@@ -13,13 +13,23 @@ const spectatePage = `<!doctype html><html lang="en"><head><meta charset="utf-8"
 	`<h1>Driftline spectate</h1><p id=s>Loading...</p>` +
 	`<ol id=board></ol><p><a href="/">Play</a> - ` +
 	`<a href="/leaderboard">Leaderboard</a> - ` +
-	`<a href="/media">Media</a></p><script>` +
-	`function poll(){fetch('/api/spectate').then(r=>r.json()).then(d=>{` +
+	`<a href="/media">Media</a> - <a href="/gallery">Gallery</a> - ` +
+	`<a href="/about">About</a></p><script>` +
+	// Polling discipline: never overlap requests, pause while the
+	// tab is hidden, surface failures instead of freezing on
+	// stale numbers, and back off while the server is unreachable.
+	`var busy=false,delay=3000;` +
+	`function poll(){if(busy||document.hidden){setTimeout(poll,delay);return}` +
+	`busy=true;fetch('/api/spectate').then(r=>{if(!r.ok)throw 0;return r.json()})` +
+	`.then(d=>{delay=3000;` +
 	`document.getElementById('s').textContent='Online '+d.players_online+` +
 	`' - '+d.rooms.map(r=>r.name+' '+r.players+'/'+r.capacity).join(' - ');` +
 	`document.getElementById('board').textContent=` +
-	`d.top.scores.map(s=>s.name+' '+s.score).join(' - ')}).catch(()=>{})}` +
-	`poll();setInterval(poll,3000)</script></body></html>`
+	`d.top.scores.map(s=>s.name+' '+s.score).join(' - ')})` +
+	`.catch(()=>{delay=Math.min(delay*2,30000);` +
+	`document.getElementById('s').textContent='Reconnecting...'})` +
+	`.then(()=>{busy=false;setTimeout(poll,delay)})}` +
+	`poll()</script></body></html>`
 
 func (s *runtimeState) spectateJSON() []byte {
 	snap, uptime := s.snapshotValues()

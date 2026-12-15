@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +78,17 @@ type mediaRuntime struct {
 	streams int
 	imgSem  chan struct{}
 	imgRL   map[string][]time.Time
+	// addHits bounds desk adds (each add probes upstream, so an
+	// unbounded add loop is an outbound fetch amplifier).
+	addHits []time.Time
+	// Save debounce + write serialisation: stats used to marshal
+	// and write the whole state under rt.mu on every segment.
+	lastSave   time.Time
+	saveGen    int64
+	writtenGen int64
+	saveMu     sync.Mutex
+	saveWarnAt time.Time
+	enableWarn string
 }
 
 var mediaRTs sync.Map // *runtimeState -> *mediaRuntime
@@ -90,14 +102,28 @@ func (s *runtimeState) mediaRT() *mediaRuntime {
 }
 
 // mediaEnabled defaults ON: only an explicit off spelling
-// (0/false/no/off) disables the desk. Unset, empty and the
-// on spellings all serve the public face.
+// disables the desk. Unset, empty and the on spellings serve
+// the public face. An unrecognised non-empty value (a typo like
+// "flase") fails CLOSED with a console warning: silently
+// treating it as on left a desk the operator believed disabled
+// publicly linked.
 func (s *runtimeState) mediaEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(s.getEnv("MEDIA_ENABLE", ""))) {
-	case "0", "false", "no", "off":
+	v := strings.ToLower(strings.TrimSpace(s.getEnv("MEDIA_ENABLE", "")))
+	switch v {
+	case "", "1", "true", "yes", "on", "enable", "enabled":
+		return true
+	case "0", "false", "no", "off", "disable", "disabled":
 		return false
 	}
-	return true
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	if rt.enableWarn != v {
+		rt.enableWarn = v
+		consoleLogPush("[warn] MEDIA_ENABLE 取值无法识别（" + v +
+			"），媒体库已按关闭处理；请改成 1 或 0")
+	}
+	rt.mu.Unlock()
+	return false
 }
 
 func (s *runtimeState) mediaMaxStreams() int {
@@ -111,9 +137,12 @@ func (s *runtimeState) mediaMaxStreams() int {
 	return n
 }
 
-// mediaLoad reads (or mints) the sealed media state. A damaged file
-// degrades to an empty library with a console warning; the signing
-// key is never silently rotated without that warning.
+// mediaLoad reads (or mints) the sealed media state. A damaged
+// file is quarantined to media.dat.bad-<unix> (never silently
+// overwritten by the next save), the .bak copy written on every
+// save is tried next, and only then does the library degrade to
+// empty -- each step with a console warning, because a rotated
+// signing key kills every outstanding link.
 func (s *runtimeState) mediaLoad() *mediaState {
 	rt := s.mediaRT()
 	rt.mu.Lock()
@@ -124,32 +153,99 @@ func (s *runtimeState) mediaLoad() *mediaState {
 	rt.loaded = true
 	rt.st = &mediaState{Daily: map[string]int64{}}
 	path := s.statePath("media.dat")
-	if raw, ok := readStateFile(path); ok && len(raw) > 0 {
+	parse := func(raw []byte) *mediaState {
 		var st mediaState
-		if json.Unmarshal(raw, &st) == nil && st.Key != "" {
-			if st.Daily == nil {
-				st.Daily = map[string]int64{}
-			}
-			rt.st = &st
+		if json.Unmarshal(raw, &st) != nil {
+			return nil
+		}
+		if key, err := hex.DecodeString(st.Key); err != nil || len(key) != 32 {
+			return nil
+		}
+		if st.Daily == nil {
+			st.Daily = map[string]int64{}
+		}
+		return &st
+	}
+	if raw, ok := readStateFile(path); ok && len(raw) > 0 {
+		if st := parse(raw); st != nil {
+			rt.st = st
 			return rt.st
 		}
-		consoleLogPush("[warn] 媒体库状态损坏，已降级为空库（旧链接失效）")
+		bad := path + ".bad-" + strconv.FormatInt(time.Now().Unix(), 10)
+		if err := os.Rename(path, bad); err == nil {
+			_ = os.Chmod(bad, 0600)
+			consoleLogPush("[warn] 媒体库状态损坏，原件已隔离为 " +
+				bad + "，尝试从备份恢复")
+		} else {
+			consoleLogPush("[warn] 媒体库状态损坏且隔离失败，尝试从备份恢复")
+		}
+	}
+	if raw, ok := readStateFile(path + ".bak"); ok && len(raw) > 0 {
+		if st := parse(raw); st != nil {
+			rt.st = st
+			consoleLogPush("[warn] 媒体库已从备份恢复（media.dat.bak）")
+			if err := s.mediaSaveLocked(rt); err != nil {
+				consoleLogPush("[warn] 媒体库恢复后回写失败：" + err.Error())
+			}
+			return rt.st
+		}
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
+		consoleLogPush("[warn] 媒体库签名钥生成失败，媒体链接功能不可用")
 		return rt.st
 	}
 	rt.st.Key = hex.EncodeToString(key)
-	s.mediaSaveLocked(rt)
+	if err := s.mediaSaveLocked(rt); err != nil {
+		consoleLogPush("[warn] 媒体库状态保存失败：" + err.Error())
+	}
 	return rt.st
 }
 
-func (s *runtimeState) mediaSaveLocked(rt *mediaRuntime) {
+// mediaMarshalLocked snapshots the state for writing outside
+// rt.mu. The generation lets mediaPersist drop a stale snapshot
+// that lost the race to a newer one. Caller holds rt.mu.
+func (s *runtimeState) mediaMarshalLocked(rt *mediaRuntime) (int64, []byte, error) {
 	raw, err := json.Marshal(rt.st)
 	if err != nil {
-		return
+		return 0, nil, err
 	}
-	_ = writeSealedState(s.statePath("media.dat"), raw)
+	rt.saveGen++
+	rt.lastSave = time.Now()
+	return rt.saveGen, raw, nil
+}
+
+// mediaPersist writes one snapshot (main + .bak) serialised
+// against other writers; a snapshot older than the last written
+// generation is dropped instead of resurrecting stale state.
+func (s *runtimeState) mediaPersist(gen int64, raw []byte) error {
+	rt := s.mediaRT()
+	rt.saveMu.Lock()
+	defer rt.saveMu.Unlock()
+	if gen <= rt.writtenGen {
+		return nil
+	}
+	path := s.statePath("media.dat")
+	if err := writeSealedState(path, raw); err != nil {
+		return err
+	}
+	rt.writtenGen = gen
+	// Best-effort backup: the main file already landed, a failed
+	// .bak must not report the save as failed.
+	_ = writeSealedState(path+".bak", raw)
+	return nil
+}
+
+// mediaSaveLocked marshals and writes while the caller holds
+// rt.mu (rare operator actions: add/rotate/load). It reports the
+// failure instead of swallowing it, so the desk never claims a
+// save that did not reach disk.
+func (s *runtimeState) mediaSaveLocked(rt *mediaRuntime) error {
+	gen, raw, err := s.mediaMarshalLocked(rt)
+	if err != nil {
+		return err
+	}
+	return s.mediaPersist(gen, raw)
 }
 
 func (s *runtimeState) mediaKey() []byte {
@@ -215,6 +311,10 @@ func mediaIPBlocked(ip net.IP) bool {
 		case v4[0] == 192 && v4[1] == 0 && v4[2] == 0: // 192.0.0/24
 			return true
 		case v4[0] == 198 && v4[1]&0xfe == 18: // benchmarking 198.18/15
+			return true
+		case v4[0] == 192 && v4[1] == 0 && v4[2] == 2, // TEST-NET-1
+			v4[0] == 198 && v4[1] == 51 && v4[2] == 100, // TEST-NET-2
+			v4[0] == 203 && v4[1] == 0 && v4[2] == 113:  // TEST-NET-3
 			return true
 		}
 		return false
@@ -384,6 +484,16 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 			if err != nil {
 				return nil, "", fmt.Errorf("bad redirect")
 			}
+			if u.Scheme == "https" && next.Scheme == "http" {
+				// Downgrade: the operator's Referer must not
+				// travel in cleartext, and an upstream-controlled
+				// playlist/segment chain (allowedPort set) may
+				// not downgrade at all.
+				if allowedPort > 0 {
+					return nil, "", fmt.Errorf("https downgrade refused")
+				}
+				delete(headers, "Referer")
+			}
 			current = next.String()
 			continue
 		}
@@ -415,7 +525,6 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 	st := s.mediaLoad() // never silently drop a stat pre-load
 	rt := s.mediaRT()
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	st.Stats = append(st.Stats, stat)
 	if len(st.Stats) > 512 {
 		// Copy on trim: reslicing kept the ever-growing backing
@@ -443,7 +552,35 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 			}
 		}
 	}
-	s.mediaSaveLocked(rt)
+	// Persist at most every 15 s and never write while holding
+	// rt.mu: every segment used to marshal+write the full state
+	// under the lock (~50 ms), stalling every other media call.
+	// Operator actions (add/rotate) still save immediately, and
+	// they carry any pending stats with them.
+	var gen int64
+	var raw []byte
+	var merr error
+	if time.Since(rt.lastSave) >= 15*time.Second {
+		gen, raw, merr = s.mediaMarshalLocked(rt)
+	}
+	rt.mu.Unlock()
+	if merr != nil {
+		consoleLogPush("[warn] 媒体统计保存失败：" + merr.Error())
+		return
+	}
+	if raw != nil {
+		if err := s.mediaPersist(gen, raw); err != nil {
+			rt.mu.Lock()
+			warn := time.Since(rt.saveWarnAt) >= time.Minute
+			if warn {
+				rt.saveWarnAt = time.Now()
+			}
+			rt.mu.Unlock()
+			if warn {
+				consoleLogPush("[warn] 媒体统计保存失败：" + err.Error())
+			}
+		}
+	}
 }
 
 // mediaStreamUpstream writes the upstream response to the client,
@@ -477,8 +614,14 @@ func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead
 	var hdr strings.Builder
 	fmt.Fprintf(&hdr, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
 	fmt.Fprintf(&hdr, "Content-Type: %s\r\n", ctype)
-	chunked := resp.ContentLength < 0
-	if !chunked {
+	// 204/304 carry no body: forwarding the upstream
+	// Content-Length (or chunked framing) left the client
+	// waiting for bytes that must never come.
+	noBody := status == 204 || status == 304
+	chunked := resp.ContentLength < 0 && !noBody
+	if noBody {
+		// no length, no chunked
+	} else if !chunked {
 		fmt.Fprintf(&hdr, "Content-Length: %d\r\n", resp.ContentLength)
 	} else {
 		hdr.WriteString("Transfer-Encoding: chunked\r\n")
@@ -510,7 +653,7 @@ func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead
 	if err := bw.Flush(); err != nil {
 		return 0, 0, false
 	}
-	if req.method == "HEAD" {
+	if req.method == "HEAD" || noBody {
 		return 0, 0, true
 	}
 	buf := make([]byte, 32<<10)
@@ -589,6 +732,13 @@ func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead
 func mediaContentAllowed(ctype string) bool {
 	ct := strings.ToLower(strings.Split(ctype, ";")[0])
 	ct = strings.TrimSpace(ct)
+	if ct == "" {
+		// Plenty of file servers send no Content-Type at all;
+		// the stream is served as octet-stream with nosniff +
+		// CSP sandbox, so an empty type is not an HTML page in
+		// disguise. It used to 502 playable media.
+		return true
+	}
 	switch {
 	case strings.HasPrefix(ct, "video/"), strings.HasPrefix(ct, "audio/"),
 		strings.HasPrefix(ct, "image/"):
@@ -665,7 +815,13 @@ func (s *runtimeState) mediaCSRF() string {
 }
 
 func (s *runtimeState) mediaCSRFDay(day time.Time) string {
-	mac := hmac.New(sha256.New, s.mediaKey())
+	key := s.mediaKey()
+	if len(key) == 0 {
+		// No key: an HMAC under an empty key is predictable by
+		// anyone. Fail closed like mediaSign does.
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
 	fmt.Fprintf(mac, "csrf|%s", day.Format("2006-01-02"))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:12])
 }
@@ -740,12 +896,27 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 		rt := s.mediaRT()
 		rt.mu.Lock()
 		st.EntryEpoch++
-		s.mediaSaveLocked(rt)
+		gen, raw, merr := s.mediaMarshalLocked(rt)
 		rt.mu.Unlock()
+		if merr == nil {
+			merr = s.mediaPersist(gen, raw)
+		}
+		if merr != nil {
+			rt.mu.Lock()
+			st.EntryEpoch--
+			rt.mu.Unlock()
+			_ = writeResponse(bw, req, 500, htmlContent,
+				[]byte("<p>作废失败：状态保存失败（"+html.EscapeString(merr.Error())+"），入口链接未作废。</p>"), nil, keep)
+			return keep
+		}
 		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
 			[]headerPair{{"Location", "/media/desk"}}, keep)
 	case path == "/media/add" && req.method == "POST":
-		if !s.mediaAuthed(req) {
+		// Adding (and the eviction it can trigger at the 200-item
+		// cap) is operator-only. An entry-cookie holder could
+		// otherwise flood the library and evict the operator's
+		// own items; entry holders keep desk/playback access.
+		if s.mediaAuthKind(req) != 2 {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
@@ -856,6 +1027,24 @@ func (s *runtimeState) mediaFind(id string) *mediaItem {
 	return nil
 }
 
+// mediaClassifyKind decides the item kind from the probe result.
+// The URL path is evidence too: a .m3u8 whose HEAD probe failed
+// (many CDNs refuse HEAD) is still HLS -- classifying it "prog"
+// streamed the playlist raw and leaked every upstream segment
+// URL to the player.
+func mediaClassifyKind(ct, finalPath string) string {
+	switch {
+	case strings.Contains(ct, "mpegurl") ||
+		strings.HasSuffix(strings.ToLower(finalPath), ".m3u8"):
+		return "hls"
+	case strings.HasPrefix(ct, "audio/"):
+		return "audio"
+	case strings.HasPrefix(ct, "image/"):
+		return "img"
+	}
+	return "prog"
+}
+
 func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 	rawurl = strings.TrimSpace(rawurl)
 	referer = strings.TrimSpace(referer)
@@ -868,45 +1057,109 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 			ru.Host == "" || strings.ContainsAny(referer, "\r\n") {
 			return nil, fmt.Errorf("Referer 格式不对")
 		}
+		ru.Fragment = ""
+		referer = ru.String()
 	}
 	u, err := url.Parse(rawurl)
 	if err != nil {
 		return nil, fmt.Errorf("链接格式不对")
 	}
+	// A fragment is client-side only; pasted links often carry
+	// one. Strip it instead of rejecting the add outright.
+	u.Fragment = ""
+	u.RawFragment = ""
 	if _, err := mediaValidateTarget(u, false); err != nil {
 		return nil, fmt.Errorf("目标不允许（私网/回环/保留地址一律拒绝）：%v", err)
 	}
-	item := &mediaItem{URL: u.String(), Referer: strings.TrimSpace(referer),
+	// Rate limit + dedupe before probing: each add is an outbound
+	// fetch, and re-adding the same URL must not mint duplicates
+	// (which also evicted real items at the cap).
+	st := s.mediaLoad()
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	now := time.Now()
+	hits := rt.addHits[:0]
+	for _, t := range rt.addHits {
+		if now.Sub(t) < time.Minute {
+			hits = append(hits, t)
+		}
+	}
+	rt.addHits = hits
+	if len(hits) >= 10 {
+		rt.mu.Unlock()
+		return nil, fmt.Errorf("添加太频繁，请一分钟后再试")
+	}
+	for _, it := range st.Items {
+		if it.URL == u.String() {
+			cp := *it
+			rt.mu.Unlock()
+			return &cp, nil
+		}
+	}
+	rt.addHits = append(rt.addHits, now)
+	rt.mu.Unlock()
+
+	item := &mediaItem{URL: u.String(), Referer: referer,
 		AddedAt: time.Now().Unix(), Kind: "prog", Unverified: true}
-	// Light probe: HEAD (or ranged GET) for type/size/title.
+	// Light probe: HEAD first; on failure or an error status,
+	// a ranged GET (bytes=0-0) -- CDNs that refuse HEAD used to
+	// leave HLS misclassified as prog.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	hdr := map[string]string{}
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
-	if resp, final, err := s.mediaFetch(ctx, item.URL, "HEAD", hdr, false); err == nil {
+	probe := func(method string, extra map[string]string) bool {
+		h := map[string]string{}
+		for k, v := range hdr {
+			h[k] = v
+		}
+		for k, v := range extra {
+			h[k] = v
+		}
+		resp, final, err := s.mediaFetch(ctx, item.URL, method, h, false)
+		if err != nil {
+			return false
+		}
+		// Drain a bounded prefix so a playlist body can confirm
+		// HLS even with a generic content type, then close.
+		prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return false
+		}
 		item.URL = final
-		if resp.ContentLength > 0 {
+		if resp.ContentLength > 0 && method == "HEAD" {
 			item.Size = resp.ContentLength
 		}
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			if i := strings.LastIndex(cr, "/"); i >= 0 {
+				if n, perr := strconv.ParseInt(cr[i+1:], 10, 64); perr == nil {
+					item.Size = n
+				}
+			}
+		}
 		finalPath := u.Path
 		if fu, ferr := url.Parse(final); ferr == nil {
 			finalPath = fu.Path
 		}
-		switch {
-		case strings.Contains(ct, "mpegurl") ||
-			strings.HasSuffix(strings.ToLower(finalPath), ".m3u8"):
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		item.Kind = mediaClassifyKind(ct, finalPath)
+		if strings.HasPrefix(strings.TrimSpace(
+			strings.TrimPrefix(string(prefix), "\ufeff")), "#EXTM3U") {
 			item.Kind = "hls"
-		case strings.HasPrefix(ct, "audio/"):
-			item.Kind = "audio"
-		case strings.HasPrefix(ct, "image/"):
-			item.Kind = "img"
 		}
-		// A 4xx/5xx probe verified nothing about the media.
-		item.Unverified = resp.StatusCode >= 400
+		item.Unverified = false
+		return true
+	}
+	if !probe("HEAD", nil) {
+		probe("GET", map[string]string{"Range": "bytes=0-0"})
+	}
+	if item.Unverified {
+		// Probe verified nothing, but the path still classifies:
+		// never stream a .m3u8 raw as prog.
+		item.Kind = mediaClassifyKind("", u.Path)
 	}
 	if item.Title == "" {
 		base := u.Path
@@ -919,13 +1172,20 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 			item.Title = u.Hostname()
 		}
 	}
-	st := s.mediaLoad()
-	rt := s.mediaRT()
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	// Re-check dedupe after the probe: a concurrent add of the
+	// same (possibly redirected) URL wins, this one returns it.
+	for _, it := range st.Items {
+		if it.URL == item.URL {
+			cp := *it
+			rt.mu.Unlock()
+			return &cp, nil
+		}
+	}
 	for {
 		idb := make([]byte, 6)
 		if _, err := rand.Read(idb); err != nil {
+			rt.mu.Unlock()
 			return nil, fmt.Errorf("生成条目编号失败")
 		}
 		item.ID = hex.EncodeToString(idb)
@@ -941,7 +1201,24 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 	}
 	st.Items = append(st.Items, item)
 	mediaEvictLocked(st)
-	s.mediaSaveLocked(rt)
+	gen, raw, merr := s.mediaMarshalLocked(rt)
+	rt.mu.Unlock()
+	if merr == nil {
+		merr = s.mediaPersist(gen, raw)
+	}
+	if merr != nil {
+		// Roll back: an item that did not reach disk must not
+		// look added (it would vanish on restart).
+		rt.mu.Lock()
+		for i, it := range st.Items {
+			if it.ID == item.ID {
+				st.Items = append(st.Items[:i], st.Items[i+1:]...)
+				break
+			}
+		}
+		rt.mu.Unlock()
+		return nil, fmt.Errorf("状态保存失败，条目未添加：%v", merr)
+	}
 	cp := *item
 	return &cp, nil
 }
@@ -981,11 +1258,16 @@ func (s *runtimeState) mediaDeskPage(admin bool) string {
 	var b strings.Builder
 	b.WriteString("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>媒体库管理</title></head><body>")
 	b.WriteString("<h1>私人媒体库</h1><p>直接播放、无转码、无缓存。空库就是空库，用起来后看统计。</p>")
-	b.WriteString("<form method=\"post\" action=\"/media/add\">")
-	fmt.Fprintf(&b, "<input type=\"hidden\" name=\"csrf\" value=\"%s\">", s.mediaCSRF())
-	b.WriteString("<label>直链（文件/HLS/音频/图片）<input name=\"url\" size=\"60\"></label> ")
-	b.WriteString("<label>Referer（可选）<input name=\"referer\" size=\"30\"></label> ")
-	b.WriteString("<button type=\"submit\">添加</button></form>")
+	if !admin {
+		b.WriteString("<p>入口链接只能查看与播放；添加条目请在控制台登录后操作。</p>")
+	}
+	if admin {
+		b.WriteString("<form method=\"post\" action=\"/media/add\">")
+		fmt.Fprintf(&b, "<input type=\"hidden\" name=\"csrf\" value=\"%s\">", s.mediaCSRF())
+		b.WriteString("<label>直链（文件/HLS/音频/图片）<input name=\"url\" size=\"60\"></label> ")
+		b.WriteString("<label>Referer（可选）<input name=\"referer\" size=\"30\"></label> ")
+		b.WriteString("<button type=\"submit\">添加</button></form>")
+	}
 	if len(items) == 0 {
 		b.WriteString("<p>暂无条目。</p>")
 	}
@@ -1077,7 +1359,9 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
 	defer cancel()
-	hdr := map[string]string{"Range": req.headers["range"], "If-Range": req.headers["if-range"]}
+	hdr := map[string]string{"Range": req.headers["range"], "If-Range": req.headers["if-range"],
+		"If-None-Match":     req.headers["if-none-match"],
+		"If-Modified-Since": req.headers["if-modified-since"]}
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
@@ -1138,6 +1422,14 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 		}
 	}
 	key := s.clientRateKey(req)
+	if _, known := rt.imgRL[key]; !known && len(rt.imgRL) >= 1024 {
+		// Hard cap: the expired-key sweep alone let a flood of
+		// fresh keys inside one minute grow the map without
+		// bound. New keys wait for the sweep.
+		rt.mu.Unlock()
+		s.writeError(bw, req, 429, keep)
+		return keep
+	}
 	hits := rt.imgRL[key][:0]
 	for _, t := range rt.imgRL[key] {
 		if now.Sub(t) < time.Minute {
@@ -1162,7 +1454,9 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	start := time.Now()
-	resp, _, err := s.mediaFetch(ctx, string(raw), req.method, nil, true)
+	resp, _, err := s.mediaFetch(ctx, string(raw), req.method,
+		map[string]string{"If-None-Match": req.headers["if-none-match"],
+			"If-Modified-Since": req.headers["if-modified-since"]}, true)
 	if err != nil {
 		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
 			Entry: mediaEntryKind(s, req),

@@ -48,6 +48,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -75,14 +76,72 @@ const (
 	relayWantName      = "relay.want"
 )
 
+// adminPathProblem reports why a configured ADMIN_PATH cannot be
+// the operator door ("" = usable). A colliding or malformed path
+// used to fail silently: the door simply never matched and the
+// operator was locked out with no hint anywhere.
+func (s *runtimeState) adminPathProblem(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if !strings.HasPrefix(v, "/") {
+		v = "/" + v
+	}
+	v = strings.TrimSuffix(v, "/")
+	if v == "" || v == "/" {
+		return "ADMIN_PATH 不能是根路径"
+	}
+	if strings.ContainsAny(v, " \\?#%") || strings.Contains(v, "//") ||
+		strings.Contains(v, "..") {
+		return "ADMIN_PATH 含非法字符"
+	}
+	first := strings.Split(strings.TrimPrefix(v, "/"), "/")[0]
+	switch first {
+	case "admin", "api", "media", "gallery", "assets", "spectate",
+		"leaderboard", "about", "health", "healthz", "ping", "ws",
+		"favicon.ico", "robots.txt":
+		return "ADMIN_PATH 与游戏页面路径冲突"
+	}
+	s.mu.RLock()
+	sub := strings.TrimLeft(s.subPath, "/")
+	s.mu.RUnlock()
+	if sub != "" && (v == "/"+sub || strings.HasPrefix(v, "/"+sub+"/")) {
+		return "ADMIN_PATH 与订阅路径冲突"
+	}
+	return ""
+}
+
+var adminPathWarnOnce sync.Once
+
 func (s *runtimeState) adminSecretPath() string {
 	if v := strings.TrimSpace(s.getEnv("ADMIN_PATH", "")); v != "" {
+		if problem := s.adminPathProblem(v); problem != "" {
+			adminPathWarnOnce.Do(func() {
+				operatorWarnf("%s，已回退默认后台路径；请改面板变量 ADMIN_PATH 后重启", problem)
+			})
+			return adminSecretPathDefault
+		}
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
 		return strings.TrimSuffix(v, "/")
 	}
 	return adminSecretPathDefault
+}
+
+// adminPathWarning is the in-console version of the same fact, so
+// an operator who reaches the ordinary door can see why the
+// operator door is not where they configured it.
+func (s *runtimeState) adminPathWarning() string {
+	v := strings.TrimSpace(s.getEnv("ADMIN_PATH", ""))
+	if v == "" {
+		return ""
+	}
+	if problem := s.adminPathProblem(v); problem != "" {
+		return problem + "，当前已回退默认后台路径；改面板变量 ADMIN_PATH 后重启生效。"
+	}
+	return ""
 }
 
 // adminScope: "" not admin, "admin" ordinary door, "secret" operator door.
@@ -102,7 +161,10 @@ func (s *runtimeState) adminScope(path string) string {
 // adminPasswordState: "env" (ADMIN_PASSWORD set), "hash" (changed,
 // stored), "default" (built-in; change is voluntary).
 func (s *runtimeState) adminPasswordState() (state, stored string) {
-	if v, ok := s.readEnv("ADMIN_PASSWORD"); ok && v != "" {
+	// Only a real environ value counts as the env password: a
+	// settings-layer copy (stock contamination) must never
+	// override the stored hash.
+	if v := environValueOf("ADMIN_PASSWORD"); v != "" {
 		return "env", v
 	}
 	s.mu.RLock()
@@ -114,7 +176,15 @@ func (s *runtimeState) adminPasswordState() (state, stored string) {
 	return "default", ""
 }
 
+// scryptSem bounds concurrent scrypt work process-wide: each
+// verify/hash allocates ~16 MB, so an unbounded parallel login
+// burst is a memory amplifier on a 128 MB box even before the
+// per-IP lockout counter moves.
+var scryptSem = make(chan struct{}, 2)
+
 func hashAdminPassword(pw string) (string, error) {
+	scryptSem <- struct{}{}
+	defer func() { <-scryptSem }()
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -139,7 +209,9 @@ func verifyAdminPassword(pw, stored string) bool {
 	if err1 != nil || err2 != nil || len(want) == 0 {
 		return false
 	}
+	scryptSem <- struct{}{}
 	dk, err := scrypt.Key([]byte(pw), salt, 16384, 8, 1, len(want))
+	<-scryptSem
 	if err != nil {
 		return false
 	}
@@ -170,6 +242,14 @@ type adminGuard struct {
 	mu       sync.Mutex
 	sessions map[string]*adminSession
 	failures map[string]*adminFailure
+	// inflight counts login attempts currently being verified,
+	// per lock key and in total. The lockout counter only moves
+	// after a verification finishes, so without reserving a slot
+	// up front a parallel burst all passed the "not locked"
+	// check before any failure was recorded (24 parallel wrong
+	// passwords, zero 429s, 24 scrypt allocations).
+	inflight      map[string]int
+	inflightTotal int
 }
 
 type adminFailure struct {
@@ -181,6 +261,52 @@ type adminFailure struct {
 var adminState = &adminGuard{
 	sessions: make(map[string]*adminSession),
 	failures: make(map[string]*adminFailure),
+	inflight: make(map[string]int),
+}
+
+// adminLoginGlobalCap bounds concurrent verifications across all
+// source addresses (scrypt memory + connection holding).
+const adminLoginGlobalCap = 8
+
+// beginLogin reserves a verification slot for key, or reports
+// false when the key is locked, its failure budget is already
+// fully reserved by in-flight attempts, or the global cap is
+// reached. The caller must call endLogin exactly once.
+func (g *adminGuard) beginLogin(key, scope string) bool {
+	limit, _ := adminLockLimit(scope)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inflight == nil {
+		g.inflight = make(map[string]int)
+	}
+	f := g.failures[key]
+	if f != nil && time.Now().Before(f.lockedUntil) {
+		return false
+	}
+	recorded := 0
+	if f != nil && time.Since(f.last) <= time.Hour {
+		recorded = f.count
+	}
+	if recorded+g.inflight[key] >= limit {
+		return false
+	}
+	if g.inflightTotal >= adminLoginGlobalCap {
+		return false
+	}
+	g.inflight[key]++
+	g.inflightTotal++
+	return true
+}
+
+func (g *adminGuard) endLogin(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inflight[key] > 0 {
+		g.inflight[key]--
+	}
+	if g.inflightTotal > 0 {
+		g.inflightTotal--
+	}
 }
 
 // Test seam: lockout delay is real in production, zero in tests.
@@ -294,34 +420,110 @@ func (g *adminGuard) clearFailures(key string) {
 // under the canonical key, after which alias rotation in the panel
 // environment could never win again. envOverrides (sealed settings)
 // and compiled defaults do not count: the panel owns those layers.
+// selfPublishedEnv records name=value pairs this process itself
+// wrote into the environ for another runtime's benefit (LOW_MEM
+// tier publish, derived CONN_LIMIT, boot replay of console relay
+// decisions, the tunnel-request preservation). Those writes must
+// not turn into "panel-managed" locks or environ-sourced strips:
+// the console LOW_MEM field locking itself after one restart and
+// the derived CONN_LIMIT shadowing the console value forever were
+// exactly that self-own. A panel value that differs from the
+// recorded publish is still panel-managed.
+var selfPublishedMu sync.Mutex
+var selfPublishedEnv = map[string]string{}
+
+func noteSelfPublishedEnv(key, value string) {
+	selfPublishedMu.Lock()
+	defer selfPublishedMu.Unlock()
+	if strings.TrimSpace(value) == "" {
+		delete(selfPublishedEnv, key)
+		return
+	}
+	selfPublishedEnv[key] = strings.TrimSpace(value)
+}
+
+func isSelfPublishedEnv(key, value string) bool {
+	selfPublishedMu.Lock()
+	defer selfPublishedMu.Unlock()
+	v, ok := selfPublishedEnv[key]
+	return ok && v == strings.TrimSpace(value)
+}
+
+// notifyConsoleKey: the notification family is console-owned on
+// save, like the relay family. Panel variables used to lock these
+// fields outright, so the console could not turn notifications
+// off, change the destination, or clear the credentials --
+// contradicting the documented console behaviour.
+func notifyConsoleKey(key string) bool {
+	switch key {
+	case "NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API", "NOTIFY_NAME":
+		return true
+	}
+	return false
+}
+
+func (s *runtimeState) notifyConsoleOwned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.envOverrides["NOTIFY_CONSOLE"] == "1"
+}
+
+// tombstoneSettingsKey: keys whose explicit empty settings value
+// is a decision (cleared in the console) that must keep winning
+// over a panel variable after restart, instead of the empty line
+// being dropped and the panel value resurrecting.
+func tombstoneSettingsKey(key string) bool {
+	switch key {
+	case "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE",
+		"NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API",
+		"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+		"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN":
+		return true
+	}
+	return false
+}
+
 func (s *runtimeState) envManaged(key string) bool {
+	// Console-owned families are never panel-locked: saving them
+	// in the console takes ownership (marker + tombstones), the
+	// same contract the relay fields already had.
+	if notifyConsoleKey(key) || rotationKey(key) {
+		return false
+	}
 	names := []string{key}
 	names = append(names, envAliases[key]...)
 	for _, name := range names {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" &&
+			!isSelfPublishedEnv(name, v) {
 			return true
 		}
-		if _, ok := envFromLibc(name); ok {
+		if v, ok := envFromLibc(name); ok && !isSelfPublishedEnv(name, v) {
 			return true
 		}
 	}
 	return false
 }
 
+// environValueOf is the live environ value of one exact name
+// (Go copy first, then libc), "" when absent/empty.
+func environValueOf(name string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	if v, ok := envFromLibc(name); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // envManagedViaAlias reports whether the environment carries the
 // key only under an old spelling, for the honest form note.
 func (s *runtimeState) envManagedViaAlias(key string) bool {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return false
-	}
-	if _, ok := envFromLibc(key); ok {
+	if v := environValueOf(key); v != "" && !isSelfPublishedEnv(key, v) {
 		return false
 	}
 	for _, name := range envAliases[key] {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
-			return true
-		}
-		if _, ok := envFromLibc(name); ok {
+		if v := environValueOf(name); v != "" && !isSelfPublishedEnv(name, v) {
 			return true
 		}
 	}
@@ -385,8 +587,10 @@ func publishRelayEnv(values map[string]string) {
 		}
 		if strings.TrimSpace(v) == "" {
 			_ = envUnset(key)
+			noteSelfPublishedEnv(key, "")
 		} else {
 			_ = envSet(key, v)
+			noteSelfPublishedEnv(key, v)
 		}
 	}
 	if _, ok := values["TUNNEL_SECRET"]; ok {
@@ -511,17 +715,26 @@ func (s *runtimeState) syncSimPlayersMarker() {
 	if base == "" {
 		return
 	}
+	cfg := s.simConfig()
 	on := 1
-	switch strings.ToLower(strings.TrimSpace(s.getEnv("SIM_PLAYERS", ""))) {
-	case "0", "false", "no", "off":
+	if !cfg.enabled {
 		on = 0
+	}
+	tz := strings.TrimSpace(s.getEnv("SIM_TZ", ""))
+	if tz == "" {
+		tz = strings.TrimSpace(os.Getenv("TZ"))
 	}
 	dir := filepath.Join(base, ".local", "state")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		operatorWarnf("game settings marker could not be written (%v); the fallback server may not honour the bot toggle", err)
 		return
 	}
-	body := fmt.Sprintf("{\"sim_players\": %d}\n", on)
+	// The fallback reads sim_level/sim_max/sim_tz too; writing
+	// only the toggle left console level/cap/timezone behind
+	// when the engine was down.
+	body := fmt.Sprintf("{\"sim_players\": %d, \"sim_level\": %q, "+
+		"\"sim_max\": %d, \"sim_tz\": %q}\n",
+		on, cfg.level, cfg.maxBots, tz)
 	if err := atomicWrite0600(filepath.Join(dir, simPlayersMarkerName), []byte(body)); err != nil {
 		operatorWarnf("game settings marker could not be written (%v); the fallback server may not honour the bot toggle", err)
 	}
@@ -560,17 +773,40 @@ func settingsKeyNames(key string) []string {
 // covers names published into the live block after boot (the
 // connector's temporary hostname, relay values republished by
 // publishRelayEnv).
-func (s *runtimeState) environSourcedKey(key string) bool {
+// environSourcedAnyKey is environSourcedKey across alias
+// spellings, for display hints only (strip logic stays exact).
+func (s *runtimeState) environSourcedAnyKey(key string) bool {
 	for _, name := range settingsKeyNames(key) {
-		if s.environSnapshotHas(name) {
+		if s.environSourcedKey(name) {
 			return true
 		}
-		if strings.TrimSpace(os.Getenv(name)) != "" {
-			return true
-		}
-		if _, ok := envFromLibc(name); ok {
-			return true
-		}
+	}
+	return false
+}
+
+func (s *runtimeState) environSourcedKey(key string) bool {
+	// Same exact name only. An alias-spelled panel variable
+	// (SUB_TOKEN, CFIP, ...) used to strip the console's
+	// canonical settings entry on an unrelated save, even though
+	// the live precedence already lets the panel alias win while
+	// it exists; the console value must survive for the day the
+	// alias is removed. A canonical copy sealed by an old build
+	// from an alias panel value is indistinguishable from a
+	// genuine console value -- that residue is declared at load
+	// (see loadProfileLocked) rather than silently deleted.
+	if v := environValueOf(key); v != "" && isSelfPublishedEnv(key, v) {
+		return false
+	}
+	if s.environSnapshotHas(key) {
+		// Self-published names are pruned from the registry at
+		// snapshot time, so a registry hit is a panel copy.
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return true
+	}
+	if _, ok := envFromLibc(key); ok {
+		return true
 	}
 	return false
 }
@@ -712,15 +948,22 @@ func readSettingsLayer(path string) map[string]string {
 // entries, and a settings-sourced ADMIN_PASSWORD (an environ one
 // stays live -- it is the operator's current password source, it
 // just never reaches disk).
-func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (kept map[string]string, purgeMemory []string, relayOwned, rotationOwned bool) {
+func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (kept map[string]string, purgeMemory []string, relayOwned, rotationOwned, notifyOwned bool, stripped []string) {
 	relayOwned = layer["RELAY_CONSOLE"] == "1" || updates["RELAY_CONSOLE"] == "1" || s.relayConsoleOwned()
-	rotationOwned = layer["ACCESS_TOKEN_ROTATED"] == "1" || updates["ACCESS_TOKEN_ROTATED"] == "1" || s.rotationOwned()
+	// A genuine fresh-panel-token escape retires the whole
+	// rotated set on this persist; the burned fingerprints stay.
+	escape := s.rotationEscape(layer, updates)
+	rotationOwned = !escape && (layer["ACCESS_TOKEN_ROTATED"] == "1" ||
+		updates["ACCESS_TOKEN_ROTATED"] == "1" || s.rotationOwned())
+	notifyOwned = layer["NOTIFY_CONSOLE"] == "1" || updates["NOTIFY_CONSOLE"] == "1" || s.notifyConsoleOwned()
 	kept = make(map[string]string, len(layer))
 	for k, v := range layer {
 		if _, inUpdates := updates[k]; inUpdates {
 			continue // the caller's update (or deletion) decides
 		}
 		switch {
+		case escape && (rotationKey(k) || k == "ACCESS_TOKEN_ROTATED"):
+			purgeMemory = append(purgeMemory, k)
 		case !validSettingsKey(k) || !validSettingsValue(v):
 			purgeMemory = append(purgeMemory, k)
 		case neverPersistSettingsKey(k):
@@ -732,11 +975,16 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 					purgeMemory = append(purgeMemory, k)
 				}
 			}
-		case v == "" && !relayOwned:
-			// A dead empty line (the loader ignores it outside the
-			// relay tombstones, and those only mean something
-			// under console ownership).
-		case (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED") && v != "1":
+		case v == "" && tombstoneSettingsKey(k):
+			// Explicit cleared-in-console tombstone. This must
+			// survive even without the family ownership marker:
+			// a TUNNEL_MODE="" saved on the variant that has a
+			// mode field but no relay ownership was stripped on
+			// the next save and the panel "off" resurrected.
+			kept[k] = v
+		case v == "":
+			// A dead empty line: the loader ignores it.
+		case (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED" || k == "NOTIFY_CONSOLE") && v != "1":
 			// A dead marker value: ownership is "1" or nothing.
 		case k == "PUBLIC_HOST" && isTempRelayHost(v):
 			// The connector's runtime hostname is not operator
@@ -745,17 +993,26 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 			kept[k] = v
 		case rotationOwned && rotationKey(k):
 			kept[k] = v
-		case k == "ADMIN_PASSWORD_HASH" || k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED":
+		case notifyOwned && notifyConsoleKey(k):
+			kept[k] = v
+		case k == "ADMIN_PASSWORD_HASH" || k == "RELAY_CONSOLE" ||
+			k == "ACCESS_TOKEN_ROTATED" || k == "NOTIFY_CONSOLE" ||
+			k == "ACCESS_TOKEN_BURNED" || k == "ACCESS_TOKEN_PANEL_FP":
 			kept[k] = v
 		case s.environSourcedKey(k):
 			// Environ copy sealed in by an older build: strip it
 			// so the panel variable stays the single source. The
-			// live snapshot in memory is untouched.
+			// live snapshot in memory is untouched. Declared,
+			// not silent: a genuine console value under a name
+			// the panel also carries is indistinguishable from
+			// the copy and is stripped with it (the panel value
+			// wins live either way); persist logs the names.
+			stripped = append(stripped, k)
 		default:
 			kept[k] = v
 		}
 	}
-	return kept, purgeMemory, relayOwned, rotationOwned
+	return kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, stripped
 }
 
 // healSettingsLayer restores the bounded set of settings-owned
@@ -765,14 +1022,28 @@ func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (ke
 // markers, and the values those markers own. Nothing else is
 // healed from the merged view -- environ and profile values are
 // indistinguishable there, and copying them back is the bug.
-func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayOwned, rotationOwned bool) {
-	keys := []string{"ADMIN_PASSWORD_HASH", "RELAY_CONSOLE", "ACCESS_TOKEN_ROTATED"}
+func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayOwned, rotationOwned, notifyOwned bool) {
+	keys := []string{"ADMIN_PASSWORD_HASH"}
+	if relayOwned {
+		keys = append(keys, "RELAY_CONSOLE")
+	}
+	if rotationOwned {
+		keys = append(keys, "ACCESS_TOKEN_ROTATED")
+	}
+	if notifyOwned {
+		keys = append(keys, "NOTIFY_CONSOLE")
+	}
 	if relayOwned {
 		keys = append(keys, "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE")
 	}
 	if rotationOwned {
 		keys = append(keys, "ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
-			"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN")
+			"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN",
+			"ACCESS_TOKEN_BURNED", "ACCESS_TOKEN_PANEL_FP")
+	}
+	if notifyOwned {
+		keys = append(keys, "NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT",
+			"NOTIFY_API", "NOTIFY_NAME")
 	}
 	s.mu.RLock()
 	mem := make(map[string]string, len(keys))
@@ -792,13 +1063,22 @@ func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayO
 		if !validSettingsValue(v) {
 			continue
 		}
-		if (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED") && v != "1" {
+		if (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED" || k == "NOTIFY_CONSOLE") && v != "1" {
+			continue
+		}
+		// Never heal a value that is exactly what the live
+		// environ carries: memory is a merged view, and an
+		// ownership marker alone does not prove the in-memory
+		// copy came from settings rather than the panel
+		// snapshot. Sealing the panel copy is the original bug
+		// arriving through the heal path.
+		if v != "" && environValueOf(k) == v && !isSelfPublishedEnv(k, v) {
 			continue
 		}
 		if k == "PUBLIC_HOST" && isTempRelayHost(v) {
 			continue
 		}
-		if v == "" && !(relayOwned && (k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "TUNNEL_MODE")) {
+		if v == "" && !tombstoneSettingsKey(k) {
 			continue
 		}
 		kept[k] = v
@@ -842,18 +1122,24 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 	}
 	path := filepath.Join(baseDir, "driftline-settings.dat")
 	layer := readSettingsLayer(path)
-	kept, purgeMemory, relayOwned, rotationOwned := s.filterSettingsLayer(layer, updates)
-	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned)
+	kept, purgeMemory, relayOwned, rotationOwned, notifyOwned, stripped :=
+		s.filterSettingsLayer(layer, updates)
+	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned, notifyOwned)
 	for k, v := range updates {
-		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
+		if v == "" && !tombstoneSettingsKey(k) {
 			delete(kept, k)
 		} else {
-			// Relay token/host/mode keep an explicit empty
-			// tombstone: clearing them in the console must keep
-			// winning over a panel variable after a restart, not
+			// Tombstone keys keep an explicit empty value:
+			// clearing them in the console must keep winning
+			// over a panel variable after a restart, not
 			// resurrect it.
 			kept[k] = v
 		}
+	}
+	if len(stripped) > 0 {
+		sort.Strings(stripped)
+		operatorWarnf("settings cleanup: removed panel-environment copies of %s from the settings file (the panel variables remain the live source; console values under those names cannot be told apart from copies)",
+			strings.Join(stripped, ", "))
 	}
 	commit := func() {
 		s.mu.Lock()
@@ -870,7 +1156,7 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 			}
 		}
 		for k, v := range updates {
-			if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
+			if v == "" && !tombstoneSettingsKey(k) {
 				delete(s.envOverrides, k)
 			} else {
 				s.envOverrides[k] = v
@@ -913,7 +1199,12 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 
 // writeRelayWant signals the launcher watcher: on/off/restart plus a
 // generation so a same-state save (new credential) still re-triggers.
+var relayWantMu sync.Mutex
+var relayWantGen uint64
+
 func (s *runtimeState) writeRelayWant(action string) {
+	relayWantMu.Lock()
+	defer relayWantMu.Unlock()
 	dir := s.runtimeDir
 	if dir == "" {
 		base := s.baseDir
@@ -923,8 +1214,10 @@ func (s *runtimeState) writeRelayWant(action string) {
 		dir = filepath.Join(base, s.getEnv("FILE_PATH", ".local/state"))
 	}
 	_ = os.MkdirAll(dir, 0700)
-	gen := strconv.FormatInt(time.Now().UnixNano(), 36)
-	tmp := filepath.Join(dir, relayWantName+".tmp")
+	relayWantGen++
+	gen := strconv.FormatInt(time.Now().UnixNano(), 36) + "-" +
+		strconv.FormatUint(relayWantGen, 36)
+	tmp := filepath.Join(dir, relayWantName+".tmp-"+gen)
 	if err := os.WriteFile(tmp, []byte(action+" "+gen+"\n"), 0600); err == nil {
 		_ = os.Rename(tmp, filepath.Join(dir, relayWantName))
 	}
@@ -932,7 +1225,11 @@ func (s *runtimeState) writeRelayWant(action string) {
 
 // applyRelayToggle flips the core side of the relay and signals the
 // launcher. The connector itself is launcher-owned.
+var relayToggleMu sync.Mutex
+
 func (s *runtimeState) applyRelayToggle(on bool, restart bool) {
+	relayToggleMu.Lock()
+	defer relayToggleMu.Unlock()
 	if on && (s.tunnelIntent().offline || reachTunnelModeOff(s)) {
 		// Hard explicit off (OFFLINE/DISABLE_ARGO, TUNNEL_MODE=off
 		// where that spelling exists) refuses toggle-on and
@@ -1044,18 +1341,23 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 	switch {
 	case rest == "/login" && req.method == "POST":
 		form, _ := url.ParseQuery(string(body.data))
-		if adminState.locked(ipKey, scope) {
+		if !adminState.beginLogin(ipKey, scope) {
 			return s.adminWrite(bw, req, 429, adminPage("登录",
 				"<p class=\"err\">尝试次数过多，请稍后再试。</p>"), nil, keep)
 		}
 		ok := s.checkAdminPassword(form.Get("password"))
 		if !ok {
+			// Record before releasing the slot, so a parallel
+			// attempt cannot slip between the two and exceed
+			// the failure budget.
 			n := adminState.recordFailure(ipKey, scope)
+			adminState.endLogin(ipKey)
 			adminFailDelay(n)
 			return s.adminWrite(bw, req, 401, adminPage("登录",
 				"<p class=\"err\">口令不正确。</p>"+adminLoginForm(base)), nil, keep)
 		}
 		adminState.clearFailures(ipKey)
+		adminState.endLogin(ipKey)
 		id, _ := adminState.newSession(scope)
 		return s.adminWrite(bw, req, 303, adminPage("已登录", "<p>正在进入后台…</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
@@ -1225,10 +1527,12 @@ func adminFields(scope string) []adminField {
 			{"NODE_PREFIX", "节点名称前缀", "text", nil, "订阅里各节点显示名前缀，重启后生效。", true},
 			{"TLS_SNI", "直连入口名称", "text", nil, "直连 TCP 节点借用的握手域名，重启后生效。", true},
 			{"UDP_SNI", "UDP 入口名称", "text", nil, "UDP 节点证书/握手域名，重启后生效。", true},
-			{"CDN_PROTOCOL", "隧道传输方式", "select", []string{"http2", "quic"}, "隧道传输协议 http2/quic，重启后生效。", true},
+			{"CDN_PROTOCOL", "隧道传输方式", "select", []string{"http2", "quic", "auto"}, "隧道传输协议 http2/quic/auto，重启后生效。", true},
 			{"ACCESS_TOKEN", "订阅访问令牌", "secret", nil, "订阅路径访问令牌，设置后订阅地址需带令牌。", false},
 			{"ACCESS_TOKEN_PREV", "订阅令牌轮换宽限（旧令牌）", "secret", nil, "轮换订阅令牌时填旧令牌，宽限期内旧订阅仍可拉取；留空不启用。", false},
 			{"ACCESS_TOKEN_PREV_UNTIL", "旧令牌宽限截止（Unix 秒）", "text", nil, "旧订阅令牌失效时刻（Unix 秒）；过期后仅新令牌有效。", false},
+			{"ACCESS_TOKEN_PREV2", "订阅令牌轮换宽限（更旧令牌）", "secret", nil, "第二次轮换时移入的更旧令牌，宽限期内仍可拉取；可在此查看或清除。", false},
+			{"ACCESS_TOKEN_PREV2_UNTIL", "更旧令牌宽限截止（Unix 秒）", "text", nil, "更旧订阅令牌失效时刻（Unix 秒）；过期后仅新令牌有效。", false},
 			{"HONEYPOT_TOKEN", "诱饵凭据（可选）", "secret", nil, "业务永不使用的诱饵令牌，有人用它拉订阅即判定未授权读取，自动轮换订阅令牌（旧令牌宽限24小时，节点与隧道不动）并告警；留空关闭。", false},
 			{"API_PATH", "订阅路径", "text", nil, "自定义订阅路径（不带斜杠）；留空用默认固定路径。重启后生效，旧订阅地址随之失效。", true},
 			{"API_PATH_SEED", "订阅路径模式", "select", []string{"", "0", "1"}, "空/0=默认固定路径，1=每部署派生不可猜路径（API_PATH 填写时优先）。重启后生效。", true},
@@ -1243,7 +1547,7 @@ func adminFields(scope string) []adminField {
 			{"UDP_MASK", "UDP 报文处理", "toggle", nil, "UDP 报文变换处理；开启后 UDP 游戏回包自动停用。重启后生效，客户端需重新导入订阅。", true},
 			{"UDP_MASK_KEY", "UDP 报文处理口令", "secret", nil, "处理口令，未设置时自动派生，留空不改。重启后生效。", true},
 			{"CONN_LIMIT", "连接数上限", "text", nil, "全局并发连接上限；留空按规格档位。重启后生效。", true},
-			{"DNS_FINAL", "出口 DNS", "text", nil, "节点出口解析用的 DNS（如 1.1.1.1 或 https://…/dns-query）；留空自动。重启后生效。", true},
+			{"DNS_FINAL", "出口 DNS", "text", nil, "节点出口解析用的 DNS（如 1.1.1.1、udp:1.1.1.1 或 https:1.1.1.1）；留空自动。重启后生效。", true},
 			{"AS_TAG", "节点地区标签", "text", nil, "订阅节点名地区标签，填 0 关闭自动探测；留空自动。保存即刷新订阅。", false},
 			{"NOTIFY_API", "通知接口", "text", nil, "通知接口基地址（自建反代时填）；留空官方。保存即生效。", false},
 			{"UUID", "节点身份 UUID", "secret", nil, "全部节点共用身份（v4 UUID）；改动后所有客户端必须重新导入订阅，留空不改。重启后生效，慎改。", true},
@@ -1267,7 +1571,73 @@ func validManualNodeHost(v string) bool {
 }
 
 func (s *runtimeState) adminFieldValue(f adminField) string {
-	return strings.TrimSpace(s.getEnv(f.key, ""))
+	// Console-owned families display the configured value: once
+	// ownership is taken, the settings layer (empty tombstone
+	// included) is the truth, not a panel variable it overrides.
+	if notifyConsoleKey(f.key) && s.notifyConsoleOwned() {
+		s.mu.RLock()
+		v, ok := s.envOverrides[f.key]
+		s.mu.RUnlock()
+		if ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	if rotationKey(f.key) && s.rotationOwned() {
+		s.mu.RLock()
+		v, ok := s.envOverrides[f.key]
+		s.mu.RUnlock()
+		if ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	v := strings.TrimSpace(s.getEnv(f.key, ""))
+	if f.key == "CONN_LIMIT" && v != "" && isSelfPublishedEnv(f.key, v) {
+		// Derived tier value we published ourselves: show the
+		// field as unset (placeholder explains the default)
+		// unless the settings layer really carries a console
+		// value.
+		s.mu.RLock()
+		baseDir := s.baseDir
+		s.mu.RUnlock()
+		if baseDir != "" {
+			layer := readSettingsLayer(filepath.Join(baseDir, "driftline-settings.dat"))
+			if _, ok := layer["CONN_LIMIT"]; !ok {
+				return ""
+			}
+		}
+	}
+	return v
+}
+
+// cleanSettingsIfContaminated rewrites the settings file when a
+// no-change console save finds stock contamination (never-persist
+// keys, environ copies, dead empties) still on disk. Without it,
+// an operator who only opens the console and saves unchanged
+// keeps the contaminated file forever, because change-set saves
+// with zero updates used to skip persistence entirely.
+func (s *runtimeState) cleanSettingsIfContaminated() error {
+	adminPersistMu.Lock()
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		baseDir = s.resolveBaseDir()
+	}
+	layer := readSettingsLayer(filepath.Join(baseDir, "driftline-settings.dat"))
+	kept, purge, _, _, _, stripped := s.filterSettingsLayer(layer, nil)
+	adminPersistMu.Unlock()
+	if len(layer) == len(kept) && len(purge) == 0 && len(stripped) == 0 {
+		same := true
+		for k, v := range layer {
+			if kept[k] != v {
+				same = false
+			}
+		}
+		if same {
+			return nil
+		}
+	}
+	return s.persistAdminSettings(map[string]string{})
 }
 
 // adminSelectDefault is the effective value of a select field when
@@ -1320,9 +1690,23 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 	switch f.kind {
 	case "toggle":
 		switch strings.ToLower(val) {
-		case "1", "true", "yes", "on":
+		case "1", "true", "yes", "on", "enabled":
 			return "1"
-		case "0", "false", "no", "off":
+		case "0", "false", "no", "off", "disabled":
+			return "0"
+		}
+		if val != "" && f.key == "NOTIFY_ON" {
+			// An unrecognised NOTIFY_ON spelling reads as OFF
+			// in tgNotifyEnabled; displaying "on" would lie
+			// and an unchanged save would pin the lie.
+			return "0"
+		}
+		if val == "" && f.key == "UDP_BRUTAL" {
+			// Variant code default (big-mouse on, others off),
+			// invisible to a plain env read.
+			if udpBrutalDefaultOn {
+				return "1"
+			}
 			return "0"
 		}
 		// Empty (or an unrecognised spelling the readers treat
@@ -1333,12 +1717,20 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 		return "0"
 	case "select":
 		v := strings.ToLower(val)
-		if f.key == "TUNNEL_MODE" {
+		switch f.key {
+		case "TUNNEL_MODE":
 			switch v {
 			case "none", "disabled":
 				v = "off"
 			case "on":
 				v = "quick"
+			}
+		case "LOW_MEM", "DEBUG_LOG", "API_PATH_SEED", "SEED_MODE":
+			switch v {
+			case "true", "yes", "on":
+				v = "1"
+			case "false", "no", "off":
+				v = "0"
 			}
 		}
 		for _, opt := range f.options {
@@ -1347,6 +1739,18 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 			}
 		}
 		return adminSelectDefault(f.key)
+	}
+	// Numeric text fields display in canonical decimal so an
+	// env spelling like "0443" or "+443" compares equal to what
+	// the form submits and an unchanged save stays a no-op.
+	switch f.key {
+	case "NODE_PORT", "EDGE_PORT", "TLS_PORT", "UDP_PORT",
+		"UDP_UP_MBPS", "UDP_DOWN_MBPS", "CONN_LIMIT", "SIM_MAX",
+		"MEDIA_MAX_STREAMS", "ACCESS_TOKEN_PREV_UNTIL",
+		"ACCESS_TOKEN_PREV2_UNTIL":
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+			return strconv.FormatInt(n, 10)
+		}
 	}
 	return val
 }
@@ -1405,7 +1809,13 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 		fmt.Fprintf(&b, "<p class=\"note\">在线 %d · 房间 %d · 运行 %d 秒</p>",
 			snap.players, len(snap.rooms), uptime)
 	}
+	if warn := s.adminPathWarning(); warn != "" {
+		b.WriteString("<p class=\"note\">" + html.EscapeString(warn) + "</p>")
+	}
 	if secret {
+		if note := s.notifyHalfSetNote(); note != "" {
+			b.WriteString("<p class=\"note\">" + html.EscapeString(note) + "</p>")
+		}
 		b.WriteString(`<div class="card">`)
 	}
 	b.WriteString("<form method=\"post\" action=\"" + base + "/save\">")
@@ -1522,6 +1932,16 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 			ph := ""
 			if placeholder != "" {
 				ph = " placeholder=\"" + html.EscapeString(placeholder) + "\""
+			} else if val == "" {
+				// Code-default fields show the default as a
+				// hint, never as a filled value an unchanged
+				// save would pin into settings.
+				switch f.key {
+				case "TLS_SNI", "UDP_SNI", "EDGE_HOST", "EDGE_PORT",
+					"MEDIA_MAX_STREAMS", "CONN_LIMIT", "API_PATH",
+					"UDP_UP_MBPS", "UDP_DOWN_MBPS", "DNS_FINAL":
+					ph = " placeholder=\"留空用默认\""
+				}
 			}
 			b.WriteString("<input type=\"text\" name=\"" + f.key + "\" value=\"" +
 				html.EscapeString(val) + "\"" + ph + dis + ">")
@@ -1542,6 +1962,9 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 			b.WriteString("<p class=\"note\">隧道被 OFFLINE/DISABLE_ARGO 硬关闭，此开关压不过它；改面板变量并重启后才恢复。</p>")
 		} else if secret && s.envSourceLayer(f.key) == "default" && val != "" {
 			b.WriteString("<p class=\"note\">当前值来自构建/启动器默认值；改动保存后以控制台为准，清空保存恢复默认值。</p>")
+		} else if (notifyConsoleKey(f.key) || rotationKey(f.key)) &&
+			s.environSourcedAnyKey(f.key) && !s.notifyConsoleOwned() && !s.rotationOwned() {
+			b.WriteString("<p class=\"note\">面板环境变量也有此项；在此填写保存后以控制台为准，清空保存则停用并压过面板变量。</p>")
 		} else if relayConsoleKey(f.key) && s.envManaged(f.key) && f.key != "PUBLIC_HOST" {
 			b.WriteString("<p class=\"note\">面板环境变量也有此项；在此直接填写保存后以控制台为准，重启后仍以控制台保存值为准。</p>")
 			if !secret && f.note != "" {
@@ -1588,7 +2011,227 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 // alias-deployed secrets under their canonical key, stole relay
 // ownership, and (big-mouse) silently turned UDP_BRUTAL off
 // because the toggle displayed the empty env, not the default.
+
+// validHostnameValue is a strict DNS hostname (labels of
+// letters/digits/hyphens, no scheme/port/path/userinfo), used
+// for SNI and edge values that are interpolated into node URIs
+// and handshake parameters: anything with &, =, #, @ or / in it
+// is parameter injection, not a hostname.
+func validHostnameValue(v string) bool {
+	if v == "" || len(v) > 253 || net.ParseIP(v) != nil {
+		return false
+	}
+	for _, label := range strings.Split(v, ".") {
+		if label == "" || len(label) > 63 ||
+			strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validateAdminFieldValue checks one changed console value and
+// returns its normalised form. Illegal values reject the whole
+// save honestly at save time instead of reporting success and
+// exploding (or silently falling back) at the next restart.
+func (s *runtimeState) validateAdminFieldValue(f adminField, v string) (string, error) {
+	if v == "" {
+		return v, nil
+	}
+	// The settings line format cannot round-trip leading/trailing
+	// quotes (the loader trims them); say so plainly instead of
+	// a generic persist failure.
+	if strings.HasPrefix(v, "\"") || strings.HasPrefix(v, "'") ||
+		strings.HasSuffix(v, "\"") || strings.HasSuffix(v, "'") {
+		return "", fmt.Errorf("%s 不能以引号开头或结尾（设置文件无法原样保存），未保存", f.label)
+	}
+	switch f.key {
+	case "PUBLIC_HOST":
+		if isTempRelayHost(v) {
+			return "", fmt.Errorf("临时隧道域名不能填作固定域名（它重启就变）；固定隧道请填自己绑定的域名，临时隧道请把令牌和域名都清空")
+		}
+		if strings.ToLower(normalizeRelayHost(v)) != strings.ToLower(v) {
+			return "", fmt.Errorf("隧道固定域名格式不正确（只填域名，不要带 https://、端口或路径）")
+		}
+		return strings.ToLower(v), nil
+	case "NODE_HOST":
+		if isTempRelayHost(v) {
+			return "", fmt.Errorf("临时隧道域名不能填作手动入口（它重启就变）")
+		}
+		if !validManualNodeHost(v) || normalizeManualNodeHost(v) != v {
+			return "", fmt.Errorf("手动入口 IP/域名格式不正确（只填 IP 或域名，不要带协议、端口或路径）")
+		}
+	case "TLS_SNI", "UDP_SNI":
+		if !validHostnameValue(v) {
+			return "", fmt.Errorf("%s 须为纯域名（如 www.example.com，不要带协议、端口、路径或参数）", f.label)
+		}
+		return strings.ToLower(v), nil
+	case "EDGE_HOST":
+		if isTempRelayHost(v) {
+			return "", fmt.Errorf("临时隧道域名不能填作隧道入口地址")
+		}
+		if normalizeManualNodeHost(v) != v {
+			return "", fmt.Errorf("隧道入口地址格式不正确（只填 IP 或域名，不要带协议、端口、路径或参数）")
+		}
+	case "API_PATH":
+		p := strings.Trim(v, "/")
+		if p == "" || len(p) > 128 || strings.Contains(v, "//") {
+			return "", fmt.Errorf("订阅路径格式不正确")
+		}
+		for _, seg := range strings.Split(p, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("订阅路径格式不正确（不要带 . 或 .. 段）")
+			}
+			for _, r := range seg {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+					r >= '0' && r <= '9' || r == '-' || r == '_' ||
+					r == '.' || r == '~') {
+					return "", fmt.Errorf("订阅路径只能含字母、数字、-、_、.、~ 和 /")
+				}
+			}
+		}
+		first := strings.Split(p, "/")[0]
+		switch first {
+		case "admin", "api", "media", "gallery", "assets", "spectate",
+			"leaderboard", "about", "health", "healthz", "ping", "ws",
+			"favicon.ico", "robots.txt":
+			return "", fmt.Errorf("订阅路径与游戏页面路径冲突，请换一个")
+		}
+		if sp := strings.TrimPrefix(s.adminSecretPath(), "/"); sp != "" &&
+			(p == sp || strings.HasPrefix(p, sp+"/") ||
+				strings.HasPrefix(sp, p+"/")) {
+			return "", fmt.Errorf("订阅路径与后台路径冲突，请换一个")
+		}
+		return p, nil
+	case "DNS_FINAL":
+		if t, srv, ok := parseDNSFinal(v); ok {
+			return t + ":" + srv, nil
+		}
+		// Bare host/IP and https://host/dns-query spellings the
+		// field note used to advertise: normalise to the form
+		// the engine parser actually honours instead of saving
+		// a value that silently does nothing.
+		if strings.HasPrefix(strings.ToLower(v), "https://") {
+			u, err := url.Parse(v)
+			if err == nil && u.Host != "" && u.User == nil && u.Port() == "" &&
+				(u.Path == "" || u.Path == "/dns-query") &&
+				u.RawQuery == "" && u.Fragment == "" {
+				host := u.Hostname()
+				if net.ParseIP(host) != nil || validHostnameValue(host) {
+					return "https:" + host, nil
+				}
+			}
+			return "", fmt.Errorf("出口 DNS 格式不正确（如 1.1.1.1、udp:1.1.1.1 或 https:1.1.1.1）")
+		}
+		if net.ParseIP(v) != nil || validHostnameValue(v) {
+			return "udp:" + v, nil
+		}
+		return "", fmt.Errorf("出口 DNS 格式不正确（如 1.1.1.1、udp:1.1.1.1 或 https:1.1.1.1）")
+	case "NOTIFY_API":
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" || u.User != nil ||
+			u.RawQuery != "" || u.Fragment != "" {
+			return "", fmt.Errorf("通知接口须为完整的 https 基地址（如 https://api.telegram.org）")
+		}
+		host := u.Hostname()
+		loopback := host == "localhost" ||
+			(net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
+		if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+			return "", fmt.Errorf("通知接口须为 https（令牌会发往该地址），仅本机回环可用 http")
+		}
+		if net.ParseIP(host) == nil && !validHostnameValue(host) {
+			return "", fmt.Errorf("通知接口主机名格式不正确")
+		}
+		return strings.TrimRight(v, "/"), nil
+	case "NOTIFY_CHAT":
+		if strings.HasPrefix(v, "@") {
+			name := strings.TrimPrefix(v, "@")
+			ok := len(name) >= 5
+			for _, r := range name {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+					r >= '0' && r <= '9' || r == '_') {
+					ok = false
+				}
+			}
+			if !ok {
+				return "", fmt.Errorf("通知频道格式不正确（填数字会话编号或 @频道名）")
+			}
+			return v, nil
+		}
+		if _, err := strconv.ParseInt(v, 10, 64); err != nil {
+			return "", fmt.Errorf("通知频道格式不正确（填数字会话编号或 @频道名）")
+		}
+	case "ACCESS_TOKEN", "HONEYPOT_TOKEN":
+		if len(v) < 12 {
+			return "", fmt.Errorf("%s 至少 12 位（太短会被猜中），未保存", f.label)
+		}
+	case "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2":
+		if len(v) < 8 {
+			return "", fmt.Errorf("%s 至少 8 位，未保存", f.label)
+		}
+	case "NOTIFY_TOKEN", "UDP_MASK_KEY", "WEBHOOK_SECRET":
+		if len(v) < 8 || strings.ContainsAny(v, " \t") {
+			return "", fmt.Errorf("%s 格式不正确（至少 8 位、无空格），未保存", f.label)
+		}
+	case "MEDIA_MAX_STREAMS":
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 4 {
+			return "", fmt.Errorf("媒体并发路数须为 1-4 的数字")
+		}
+	case "ACCESS_TOKEN_PREV_UNTIL", "ACCESS_TOKEN_PREV2_UNTIL":
+		if n, err := strconv.ParseInt(v, 10, 64); err != nil ||
+			n < 0 || n > 4102444800 {
+			return "", fmt.Errorf("%s 须为 Unix 秒数字", f.label)
+		}
+	case "CONN_LIMIT":
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 4096 {
+			return "", fmt.Errorf("连接数上限须为 1-4096 的数字（留空按规格档位）")
+		}
+	case "UDP_UP_MBPS", "UDP_DOWN_MBPS":
+		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 100000 {
+			return "", fmt.Errorf("%s 须为 1-100000 的数字", f.label)
+		}
+	case "SIM_MAX":
+		if n, err := strconv.Atoi(v); err != nil || n < 0 || n > 1000 {
+			return "", fmt.Errorf("陪练人数上限须为 0-1000 的数字")
+		}
+	case "SIM_TZ":
+		if _, err := time.LoadLocation(v); err != nil {
+			return "", fmt.Errorf("陪练时区不正确（如 Asia/Shanghai）")
+		}
+	case "NODE_PREFIX", "NOTIFY_NAME":
+		if len([]rune(v)) > 64 {
+			return "", fmt.Errorf("%s 太长（最多 64 字）", f.label)
+		}
+	case "AS_TAG":
+		if v != "0" && sanitizeASTag(v) == "" {
+			return "", fmt.Errorf("节点地区标签格式不正确（填 0 关闭自动探测）")
+		}
+	case "WEBHOOK_FORWARD_URL":
+		u, err := url.Parse(v)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") ||
+			u.Host == "" || u.User != nil {
+			return "", fmt.Errorf("Webhook 下游地址须为完整的 http(s) URL")
+		}
+	}
+	return v, nil
+}
+
+// adminSaveMu serialises whole console saves. Persist alone was
+// serialised, but two concurrent saves could still interleave
+// read-current -> persist -> apply-toggle so the persisted
+// tunnel switch and the live connector ended up inverted and
+// never self-healed.
+var adminSaveMu sync.Mutex
+
 func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
+	adminSaveMu.Lock()
+	defer adminSaveMu.Unlock()
 	// Snapshot node keys before the save: only a real change
 	// re-applies the manual form.
 	// 隧道开关/凭据/域名也在内：热开隧道后 form（wantConnector/
@@ -1670,39 +2313,23 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 		if len(v) > limit || strings.ContainsAny(v, "\r\n\x00") {
 			return restart, fmt.Errorf("%s 过长或含非法字符，未保存", f.label)
 		}
-		if f.key == "PUBLIC_HOST" && v != "" && normalizeRelayHost(v) == "" {
-			return restart, fmt.Errorf("隧道固定域名格式不正确（只填域名，不要带 https:// 或路径）")
-		}
-		if f.key == "NODE_PORT" && v != "" {
-			if p, err := strconv.Atoi(v); err != nil || p < 1 || p > 65535 {
-				return restart, fmt.Errorf("手动入口端口须为 1-65535 的数字")
-			}
-		}
-		if f.key == "NODE_HOST" && v != "" && !validManualNodeHost(v) {
-			return restart, fmt.Errorf("手动入口 IP/域名格式不正确")
-		}
 		switch f.key {
-		case "EDGE_PORT", "TLS_PORT", "UDP_PORT":
+		case "NODE_PORT", "EDGE_PORT", "TLS_PORT", "UDP_PORT":
 			if v != "" {
 				if p, err := strconv.Atoi(v); err != nil || p < 1 || p > 65535 {
 					return restart, fmt.Errorf("%s 须为 1-65535 的数字", f.label)
-				}
-			}
-		case "UDP_UP_MBPS", "UDP_DOWN_MBPS", "CONN_LIMIT", "SIM_MAX":
-			if v != "" {
-				if n, err := strconv.Atoi(v); err != nil || n < 0 || n > 100000 {
-					return restart, fmt.Errorf("%s 须为非负数字", f.label)
 				}
 			}
 		case "UUID":
 			if v != "" && !isValidUUIDv4(v) {
 				return restart, fmt.Errorf("节点身份 UUID 须为 v4 UUID 格式")
 			}
-		case "API_PATH":
-			if strings.ContainsAny(v, " \\?#") || strings.Contains(v, "..") {
-				return restart, fmt.Errorf("订阅路径格式不正确（不要带空格、?、# 或 ..）")
-			}
 		}
+		norm, verr := s.validateAdminFieldValue(f, v)
+		if verr != nil {
+			return restart, verr
+		}
+		v = norm
 		updates[f.key] = v
 		if f.restart {
 			restart = true
@@ -1743,39 +2370,98 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			effHost = v
 		}
 		if (effSecret == "") != (effHost == "") {
-			return restart, fmt.Errorf("隧道令牌与固定域名须成对填写（固定隧道两个都填；临时隧道两个都清空）")
+			// Clearing one half clears the pair: the field
+			// hint promises "clear = back to temporary
+			// tunnel", so rejecting the whole save for the
+			// still-filled other half contradicted it.
+			// Filling only one half from empty still rejects.
+			switch {
+			case effSecret == "" && updates["TUNNEL_SECRET"] == "" &&
+				secretChanged && !hostChanged:
+				updates["PUBLIC_HOST"] = ""
+				hostChanged = true
+				relayRestart = true
+				relaySaved = true
+			case effHost == "" && updates["PUBLIC_HOST"] == "" &&
+				hostChanged && !secretChanged:
+				updates["TUNNEL_SECRET"] = ""
+				secretChanged = true
+				relayRestart = true
+				relaySaved = true
+			default:
+				return restart, fmt.Errorf("隧道令牌与固定域名须成对填写（固定隧道两个都填；临时隧道两个都清空）")
+			}
 		}
 	}
 	if relaySaved {
 		updates["RELAY_CONSOLE"] = "1"
+	}
+	// Console ownership for the notification and token families,
+	// taken only on a real change to those fields.
+	for k := range updates {
+		if notifyConsoleKey(k) {
+			updates["NOTIFY_CONSOLE"] = "1"
+		}
+		if rotationKey(k) {
+			updates["ACCESS_TOKEN_ROTATED"] = "1"
+			// Record the panel token this console decision
+			// overrides, so only a genuinely fresh panel
+			// token can later hand ownership back.
+			if panel := panelAccessToken(); panel != "" {
+				updates["ACCESS_TOKEN_PANEL_FP"] = tokenFingerprint(panel)
+			} else {
+				updates["ACCESS_TOKEN_PANEL_FP"] = "-"
+			}
+		}
 	}
 	{
 		eff := func(key string) string {
 			if v, ok := updates[key]; ok {
 				return v
 			}
-			return s.getEnv(key, "")
+			return s.adminFieldValue(adminField{key: key})
 		}
-		if hp, at := eff("HONEYPOT_TOKEN"), eff("ACCESS_TOKEN"); hp != "" && hp == at {
-			return restart, fmt.Errorf("诱饵凭据不能与订阅令牌相同（相同则诱饵永远不触发）")
+		seen := map[string]string{}
+		for _, k := range []string{"ACCESS_TOKEN", "ACCESS_TOKEN_PREV",
+			"ACCESS_TOKEN_PREV2", "HONEYPOT_TOKEN"} {
+			v := eff(k)
+			if v == "" {
+				continue
+			}
+			if other, dup := seen[v]; dup {
+				return restart, fmt.Errorf("诱饵凭据与订阅令牌（含宽限旧令牌）不能相同（%s 与 %s 相同则诱饵不触发或旧令牌复活）", other, k)
+			}
+			seen[v] = k
+			if tokenBurned(s, v) && k == "ACCESS_TOKEN" {
+				if _, changed := updates[k]; changed {
+					return restart, fmt.Errorf("该订阅令牌已被安全轮换烧掉，不能再设回当前令牌，请换一个新令牌")
+				}
+			}
 		}
 	}
 	if len(updates) > 0 {
 		if err := s.persistAdminSettings(updates); err != nil {
 			return restart, err
 		}
+	} else if err := s.cleanSettingsIfContaminated(); err != nil {
+		return restart, err
 	}
-	if _, ok := updates["SIM_PLAYERS"]; ok {
-		s.syncSimPlayersMarker()
+	for _, k := range []string{"SIM_PLAYERS", "SIM_LEVEL", "SIM_MAX", "SIM_TZ"} {
+		if _, ok := updates[k]; ok {
+			s.syncSimPlayersMarker()
+			break
+		}
 	}
-	for _, k := range []string{"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API", "NOTIFY_NAME"} {
+	for _, k := range []string{"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API"} {
 		if _, ok := updates[k]; ok {
 			// Hot enable / credential change: force a fresh card
 			// to the (possibly new) destination and make sure
 			// the watcher is running, instead of waiting for a
-			// restart that may never come.
+			// restart that may never come. A rename alone does
+			// not re-send the full secret card.
 			s.mu.Lock()
 			s.tgForceNotify = true
+			s.tgForceAt = time.Now()
 			s.mu.Unlock()
 			s.startTelegramNotify()
 			break
@@ -1808,9 +2494,13 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 			break
 		}
 	}
-	for _, key := range []string{"NODE_HOST", "NODE_PORT", "UDP_LAX", "AS_TAG"} {
+	for _, key := range []string{"NODE_HOST", "NODE_PORT", "UDP_LAX", "AS_TAG",
+		"CHANNEL_MODE", "CHANNEL_PROTOCOL", "ACCESS_TOKEN"} {
 		if _, ok := updates[key]; ok {
-			go s.refreshSubscription()
+			// Synchronous: the redirect lands back on the
+			// console copy row, which must not show the
+			// pre-save node list while an async refresh runs.
+			s.refreshSubscription()
 			break
 		}
 	}

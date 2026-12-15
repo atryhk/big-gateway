@@ -35,6 +35,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,6 +187,9 @@ type runtimeState struct {
 	tgSent             bool
 	tgSentSig          string
 	tgForceNotify      bool
+	tgForceAt          time.Time
+	tgPartSig          string
+	tgPartDone         int
 	honeypotMu         sync.Mutex
 	portAllocated      bool
 	reachSt            *reachState
@@ -355,14 +359,24 @@ func redact(text string) string {
 	if v := strings.ToLower(strings.TrimSpace(app.getEnv("TUNNEL_DEBUG", ""))); v == "1" || v == "true" || v == "yes" {
 		return text
 	}
-	if secret := strings.TrimSpace(app.getEnv("TUNNEL_SECRET", "")); secret != "" {
-		text = strings.ReplaceAll(text, secret, "<token>")
+	for _, key := range []string{"TUNNEL_SECRET", "NOTIFY_TOKEN",
+		"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2",
+		"HONEYPOT_TOKEN", "UUID", "ADMIN_PASSWORD", "UDP_MASK_KEY",
+		"WEBHOOK_SECRET", "NOTIFY_CHAT"} {
+		if v := strings.TrimSpace(app.getEnv(key, "")); len(v) >= 4 {
+			text = strings.ReplaceAll(text, v, "<token>")
+		}
+	}
+	// Compiled-in notification defaults scrub too.
+	if chat, token := app.tgCreds(); true {
+		for _, v := range []string{chat, token} {
+			if len(v) >= 4 {
+				text = strings.ReplaceAll(text, v, "<token>")
+			}
+		}
 	}
 	if host := strings.TrimSpace(app.getEnv("PUBLIC_HOST", "")); host != "" {
 		text = strings.ReplaceAll(text, host, "<host>")
-	}
-	if token := strings.TrimSpace(app.getEnv("NOTIFY_TOKEN", "")); token != "" {
-		text = strings.ReplaceAll(text, token, "<token>")
 	}
 	text = redactURL.ReplaceAllString(text, "<url>")
 	text = redactIPv4.ReplaceAllString(text, "x.x.x.x")
@@ -437,45 +451,103 @@ var envAliases = map[string][]string{
 // lookupEnv reads key, then each name it replaces, and returns the first with a
 // non-empty value. Empty strings count as absent, which matches how getEnv has
 // always treated a scrubbed entry.
+// ownedSettingsValue returns the settings-layer value for a
+// console-owned family key (relay / notification / token), or an
+// explicit empty tombstone, which outrank the panel environment
+// by design. ok=false means the family is not console-owned or
+// never saved this key, so ordinary precedence applies.
+func (s *runtimeState) ownedSettingsValue(key string) (string, bool) {
+	owned := (rotationKey(key) && s.rotationOwned()) ||
+		(relayConsoleKey(key) && s.relayConsoleOwned()) ||
+		(notifyConsoleKey(key) && s.notifyConsoleOwned())
+	s.mu.RLock()
+	v, present := s.envOverrides[key]
+	s.mu.RUnlock()
+	if !present {
+		return "", false
+	}
+	if owned {
+		return strings.TrimSpace(v), true
+	}
+	if tombstoneSettingsKey(key) && strings.TrimSpace(v) == "" {
+		// Explicit console clear without (or before) the
+		// family marker: still a decision, not an absence.
+		return "", true
+	}
+	return "", false
+}
+
 func (s *runtimeState) lookupEnv(key string) (string, bool) {
 	names := []string{key}
 	if extra, ok := envAliases[key]; ok {
 		names = append(names, extra...)
 	}
+	if v, ok := s.ownedSettingsValue(key); ok {
+		return v, true
+	}
+	// Environment pass across every spelling before the settings
+	// pass: panel variable (canonical or alias) > console
+	// settings. The old per-name order let a canonical settings
+	// entry shadow an alias-spelled panel variable forever, so
+	// rotating SUB_TOKEN/CFIP in the panel never took effect.
+	// Self-published values (our own environ writes) and the
+	// connector's temporary hostname are deferred behind the
+	// settings pass: they are derived/runtime state, not panel
+	// configuration.
+	deferred := ""
 	for _, name := range names {
-		if v, ok := s.readEnv(name); ok {
-			return v, true
+		v := environValueOf(name)
+		if v == "" && s.environSnapshotHas(name) {
+			// Environ value scrubbed from the live block after
+			// the boot snapshot; the snapshot copy is the
+			// environ layer for this name.
+			s.mu.RLock()
+			v = strings.TrimSpace(s.envOverrides[name])
+			s.mu.RUnlock()
 		}
+		if v == "" || strings.IndexByte(v, 0) >= 0 {
+			continue
+		}
+		if isSelfPublishedEnv(name, v) ||
+			((name == "PUBLIC_HOST" || name == "ARGO_DOMAIN") &&
+				isTempRelayHost(v)) {
+			if deferred == "" {
+				deferred = v
+			}
+			continue
+		}
+		return v, true
+	}
+	// Settings pass (sealed settings + profile merged view).
+	for _, name := range names {
+		if s.environSnapshotHas(name) {
+			continue // environ layer, handled above
+		}
+		s.mu.RLock()
+		v, ok := s.envOverrides[name]
+		s.mu.RUnlock()
+		if ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v), true
+		}
+	}
+	if deferred != "" {
+		return deferred, true
 	}
 	return "", false
 }
 
 // readEnv is one name, in the same precedence getEnv documents.
 func (s *runtimeState) readEnv(key string) (string, bool) {
-	// Honeypot-rotated credentials win over the panel environment:
-	// after a hit the panel variable is exactly what the cat read.
-	if rotationKey(key) && s.rotationOwned() {
-		s.mu.RLock()
-		v, ok := s.envOverrides[key]
-		s.mu.RUnlock()
-		if ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v), true
-		}
+	// Console-owned families (rotated credentials, relay,
+	// notification) and explicit empty tombstones win over the
+	// panel environment: after a honeypot hit the panel variable
+	// is exactly what the cat read, and a console clear must not
+	// resurrect it.
+	if v, ok := s.ownedSettingsValue(key); ok {
+		return v, true
 	}
-	// Console-owned relay values win over the panel environment:
-	// the operator saved them from the backend precisely to
-	// override whatever the panel/runtime environ carries (an old
-	// token, or the temporary hostname published at runtime).
-	// An explicit empty tombstone counts as a value here.
-	if relayConsoleKey(key) && s.relayConsoleOwned() {
-		s.mu.RLock()
-		v, ok := s.envOverrides[key]
-		s.mu.RUnlock()
-		if ok {
-			return strings.TrimSpace(v), true
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" && strings.IndexByte(v, 0) < 0 {
+	if v := environValueOf(key); v != "" && strings.IndexByte(v, 0) < 0 &&
+		!isSelfPublishedEnv(key, v) {
 		return v, true
 	}
 	s.mu.RLock()
@@ -850,6 +922,8 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			warnf("settings file %s was damaged or empty and no usable backup exists; %s and defaults will be used", filepath.Base(envFile), quarantineClause(aside))
 			raw = nil
 		}
+		var dropped []string
+		var environCopies []string
 		for _, line := range strings.Split(string(raw), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
@@ -858,14 +932,53 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			parts := strings.SplitN(line, "=", 2)
 			k := strings.TrimSpace(parts[0])
 			v := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+			// Stock contamination filter: a settings file sealed
+			// by an old whole-view persist carries never-settings
+			// names (a plaintext ADMIN_PASSWORD above all). They
+			// must not load at all -- the old password otherwise
+			// overrides the changed hash and blocks password
+			// change -- and the next save (even a no-change one)
+			// rewrites the file without them.
+			if !validSettingsKey(k) || neverPersistSettingsKey(k) {
+				if k != "" {
+					dropped = append(dropped, k)
+				}
+				continue
+			}
+			if v != "" && !validSettingsValue(v) {
+				dropped = append(dropped, k)
+				continue
+			}
+			// Migration declaration for the indistinguishable
+			// residue: a settings entry under a name the panel
+			// environment also carries may be an old environ
+			// copy or a genuine console value. The panel value
+			// wins live; the entry is cleaned on the next save
+			// unless its family is console-owned. Names only,
+			// never values.
+			if v != "" && s.environSourcedKey(k) &&
+				!relayConsoleKey(k) && !notifyConsoleKey(k) &&
+				!rotationKey(k) {
+				environCopies = append(environCopies, k)
+			}
 			// An empty value must not overwrite a value the snapshot (or
 			// an earlier source) already holds: a blank line in the env
-			// file means "not set here", not "clear the setting". (G1:
-			// a `.c7` line like `API_PATH=` used to poison the snapshot
-			// with "" and the core fell back to the derived path.)
-			if k != "" && (v != "" || k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "TUNNEL_MODE" || k == "RELAY_CONSOLE") {
+			// file means "not set here", not "clear the setting" --
+			// except explicit tombstone keys, where empty IS the
+			// console's clear decision.
+			if v != "" || tombstoneSettingsKey(k) || k == "RELAY_CONSOLE" {
 				s.envOverrides[k] = v
 			}
+		}
+		if len(dropped) > 0 {
+			sort.Strings(dropped)
+			warnf("settings cleanup: ignored non-settings entries %s from the settings file; they will be removed on the next console save",
+				strings.Join(dropped, ", "))
+		}
+		if len(environCopies) > 0 {
+			sort.Strings(environCopies)
+			warnf("settings migration: entries %s also exist as panel environment variables; the panel values win and the settings copies will be cleaned on the next console save (re-save them in the console after removing the panel variable if they were console settings)",
+				strings.Join(environCopies, ", "))
 		}
 	}
 
@@ -877,7 +990,8 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 				// JSON-null, which formats as "<nil>") value must not
 				// overwrite a value an earlier source already holds.
 				sv := fmt.Sprintf("%v", v)
-				if k != "" && sv != "" && sv != "<nil>" {
+				if k != "" && sv != "" && sv != "<nil>" &&
+					validSettingsKey(k) && !neverPersistSettingsKey(k) {
 					s.envOverrides[k] = sv
 				}
 			}
@@ -1006,6 +1120,12 @@ func envTruthy(v string) bool {
 	}
 	return false
 }
+
+// udpBrutalDefault is the variant's code default for UDP_BRUTAL
+// when nothing is configured; the console displays the same
+// default so the toggle never lies about the effective state.
+var udpBrutalDefault = "1" // big-mouse default: Brutal on
+var udpBrutalDefaultOn = true
 
 func (s *runtimeState) tunnelRequested() bool {
 	if envTruthy(s.getEnv("OFFLINE_MODE", "")) || envTruthy(s.getEnv("DISABLE_ARGO", "")) {
@@ -1173,7 +1293,7 @@ func (s *runtimeState) initConfig() error {
 	s.hy2SNI = s.getEnv("UDP_SNI", "www.bing.com")
 
 	obfsFlag := strings.ToLower(s.getEnv("UDP_MASK", "false"))
-	s.hy2Obfs = obfsFlag == "1" || obfsFlag == "true" || obfsFlag == "yes"
+	s.hy2Obfs = obfsFlag == "1" || obfsFlag == "true" || obfsFlag == "yes" || obfsFlag == "on"
 	// The salamander password is derived from the REALITY private key, the
 	// way the subscription path is -- not from the UUID. The UUID is
 	// SHA-256("ip|"+public IP), so the old derivation (SHA-256(uuid|obfs))
@@ -1200,7 +1320,7 @@ func (s *runtimeState) initConfig() error {
 	// UDP_DOWN_MBPS caps the phone's upload rate (server receive rate).
 	// With Brutal on and no explicit caps, they default to 100 / 50 so a
 	// client that declares an absurd number cannot flood the link.
-	brutalFlag := strings.ToLower(s.getEnv("UDP_BRUTAL", "1")) // big-mouse default: Brutal on, caps 100/50 below
+	brutalFlag := strings.ToLower(s.getEnv("UDP_BRUTAL", udpBrutalDefault))
 	s.hy2Brutal = brutalFlag == "1" || brutalFlag == "true" || brutalFlag == "yes" || brutalFlag == "on"
 	if n, err := strconv.Atoi(s.getEnv("UDP_UP_MBPS", "")); err == nil && n > 0 {
 		s.hy2UpMbps = n
@@ -1892,6 +2012,10 @@ func parseDNSFinal(raw string) (transport, server string, ok bool) {
 }
 
 func (s *runtimeState) startEmbeddedEngine() error {
+	// The overlay wrap gate reads the process environment at
+	// listener build; publish the effective settings-layer gate
+	// first so console UDP_GAME/UDP_MASK actually decide it.
+	s.publishUDPGameGateEnv()
 	cacheDB := filepath.ToSlash(s.statePath("cache.db"))
 	// The engine creates its cache with the process umask (0660 in
 	// listings); every neighbour in the state directory is 0600.
@@ -2137,23 +2261,74 @@ func (s *runtimeState) startEmbeddedEngine() error {
 // read.
 // ---------------------------------------------------------------------------
 
-// tgCreds resolves the chat id and bot token with the documented precedence:
-// environment > .c7 (already merged into envOverrides) > the compiled defaults.
+// tgCreds resolves the chat id and bot token. Console-owned
+// NOTIFY_* values (marker + tombstones) outrank the panel
+// environment via getEnv precedence. The compiled defaults are
+// a pair: they apply only when NEITHER half is configured.
+// Half-configured credentials used to mix silently -- operator
+// token with the default chat (secrets sent to a stranger's
+// chat) or the default token with the operator chat -- so a
+// half set now disables notifications until completed, and the
+// console says so (notifyHalfSetNote).
 func (s *runtimeState) tgCreds() (string, string) {
 	chat := strings.TrimSpace(s.getEnv("NOTIFY_CHAT", ""))
 	token := strings.TrimSpace(s.getEnv("NOTIFY_TOKEN", ""))
-	if chat == "" {
-		chat = xd(tgDefChatKey, tgDefChatEnc)
+	if chat == "" && token == "" {
+		// Explicit console clear of either half is a decision
+		// to disable, not a request for the defaults.
+		if s.notifyTombstoned() {
+			return "", ""
+		}
+		return xd(tgDefChatKey, tgDefChatEnc), xd(tgDefTokenKey, tgDefTokenEnc)
 	}
-	if token == "" {
-		token = xd(tgDefTokenKey, tgDefTokenEnc)
+	if chat == "" || token == "" {
+		return "", ""
 	}
 	return chat, token
 }
 
+// notifyTombstoned reports an explicit empty NOTIFY_TOKEN or
+// NOTIFY_CHAT in the settings layer.
+func (s *runtimeState) notifyTombstoned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, k := range []string{"NOTIFY_TOKEN", "NOTIFY_CHAT"} {
+		if v, ok := s.envOverrides[k]; ok && strings.TrimSpace(v) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// notifyHalfSetNote is the console/log explanation for a
+// half-configured notification pair ("" when complete or
+// deliberately cleared/off).
+func (s *runtimeState) notifyHalfSetNote() string {
+	chat := strings.TrimSpace(s.getEnv("NOTIFY_CHAT", ""))
+	token := strings.TrimSpace(s.getEnv("NOTIFY_TOKEN", ""))
+	switch {
+	case chat != "" && token == "":
+		return "通知只填了频道、没填令牌：通知已停用，补齐令牌后恢复（不会与内置默认混搭）。"
+	case token != "" && chat == "":
+		return "通知只填了令牌、没填频道：通知已停用，补齐频道后恢复（不会与内置默认混搭）。"
+	}
+	return ""
+}
+
+// notifyOnValue parses NOTIFY_ON strictly: recognised on/off
+// spellings only. An unrecognised spelling (a typo like
+// "flase") used to default ON, sending secret cards the
+// operator thought they had disabled.
+func notifyOnValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on", "enabled":
+		return true
+	}
+	return false
+}
+
 func (s *runtimeState) tgNotifyEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(s.getEnv("NOTIFY_ON", "1"))) {
-	case "0", "false", "no", "off":
+	if !notifyOnValue(s.getEnv("NOTIFY_ON", "1")) {
 		return false
 	}
 	chat, token := s.tgCreds()
@@ -2255,11 +2430,16 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 	if sub != "" {
 		e := s.telegramEntries()
 		chat, token := s.tgCreds()
-		name, form, _ := s.notifyParts()
+		// Signature covers what the card carries and where it
+		// goes: nodes, entrances, destination, API base and
+		// host. Instance name/form are identity decoration --
+		// renaming the mouse must not re-send the full secret
+		// card.
+		_, _, host := s.notifyParts()
 		sum := sha256.Sum256([]byte(strings.Join([]string{
 			sub, e.directEntry, e.directPanel, e.directSub,
 			e.tunnelEntry, e.tunnelPanel, e.tunnelSub,
-			chat, token, name, form,
+			chat, token, s.notifyAPIBase(), host,
 		}, "\x00")))
 		sig = hex.EncodeToString(sum[:])
 	}
@@ -2271,8 +2451,16 @@ type tgWatcherState struct {
 	failures     int
 	pendingSig   string
 	pendingSince time.Time
-	waitingSince time.Time
-	warnedEmpty  bool
+	// Separate grace clocks: waiting for any publishable node
+	// and waiting for the tunnel to complete the card used to
+	// share one timer, so time spent empty consumed the
+	// tunnel-warm grace and a half card went out immediately
+	// (or a stale waiting stamp from an earlier card did).
+	waitingEmptySince time.Time
+	waitingReadySince time.Time
+	readySig          string
+	warnedEmpty       bool
+	warnedHalf        bool
 }
 
 // tgWarmGrace bounds how long the watcher waits for a warming
@@ -2292,42 +2480,74 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	defer s.tgStepMu.Unlock()
 	facts := s.tgNotifyFacts()
 	if !facts.enabled {
-		// Hot-enable is a poll away; nothing else to do.
+		// Hot-enable is a poll away. A force flag must not
+		// survive a disabled period and re-send the full
+		// secret card on some later re-enable.
 		w.pendingSig = ""
-		w.waitingSince = time.Time{}
+		w.waitingEmptySince = time.Time{}
+		w.waitingReadySince = time.Time{}
+		w.readySig = ""
+		s.mu.Lock()
+		s.tgForceNotify = false
+		s.tgForceAt = time.Time{}
+		s.mu.Unlock()
+		if note := s.notifyHalfSetNote(); note != "" && !w.warnedHalf {
+			w.warnedHalf = true
+			operatorWarnf("%s", note)
+		}
 		return 5 * time.Second
 	}
+	w.warnedHalf = false
+	// Flush a honeypot alert queued while notifications were off.
+	s.flushPendingHoneypotAlert()
 	s.mu.RLock()
-	sentSig, force := s.tgSentSig, s.tgForceNotify
+	sentSig, force, forceAt := s.tgSentSig, s.tgForceNotify, s.tgForceAt
 	s.mu.RUnlock()
+	if force && !forceAt.IsZero() && now.Sub(forceAt) > 10*time.Minute {
+		// Stale force (card never became sendable): expire it
+		// instead of ambushing a later poll with a full card.
+		force = false
+		s.mu.Lock()
+		s.tgForceNotify = false
+		s.tgForceAt = time.Time{}
+		s.mu.Unlock()
+	}
 	if facts.sub == "" || facts.sig == "" {
-		if w.waitingSince.IsZero() {
-			w.waitingSince = now
+		if w.waitingEmptySince.IsZero() {
+			w.waitingEmptySince = now
 		}
-		if now.Sub(w.waitingSince) >= tgWarmGrace && !w.warnedEmpty {
+		w.waitingReadySince = time.Time{}
+		w.readySig = ""
+		if now.Sub(w.waitingEmptySince) >= tgWarmGrace && !w.warnedEmpty {
 			w.warnedEmpty = true
 			operatorWarnf("telegram notification waiting: no publishable nodes yet; will send when nodes appear")
 		}
 		return 2 * time.Second
 	}
 	w.warnedEmpty = false
+	w.waitingEmptySince = time.Time{}
 	if !force && facts.sig == sentSig {
 		w.pendingSig = ""
-		w.waitingSince = time.Time{}
+		w.waitingReadySince = time.Time{}
+		w.readySig = ""
 		w.failures = 0
 		return 30 * time.Second
 	}
 	if !facts.ready {
-		if w.waitingSince.IsZero() {
-			w.waitingSince = now
+		if w.readySig != facts.sig || w.waitingReadySince.IsZero() {
+			// A new card shape gets its own warm grace; a
+			// stamp left by an earlier card must not cut it.
+			w.readySig = facts.sig
+			w.waitingReadySince = now
 		}
-		if now.Sub(w.waitingSince) < tgWarmGrace {
+		if now.Sub(w.waitingReadySince) < tgWarmGrace {
 			return 2 * time.Second
 		}
 		// Grace expired: send what exists now; the tunnel entry
 		// landing later is a signature change and re-notifies.
 	} else {
-		w.waitingSince = time.Time{}
+		w.waitingReadySince = time.Time{}
+		w.readySig = ""
 	}
 	if sentSig != "" && !force {
 		// A changed card must be stable across one poll before it
@@ -2361,15 +2581,24 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 		if delay > 5*time.Minute {
 			delay = 5 * time.Minute
 		}
+		if ra := tgRetryAfter(err); ra > delay {
+			delay = ra
+		}
+		if delay > 10*time.Minute {
+			delay = 10 * time.Minute
+		}
 		return delay
 	}
 	w.failures = 0
 	w.pendingSig = ""
-	w.waitingSince = time.Time{}
+	w.waitingEmptySince = time.Time{}
+	w.waitingReadySince = time.Time{}
+	w.readySig = ""
 	s.mu.Lock()
 	s.tgSent = true
 	s.tgSentSig = facts.sig
 	s.tgForceNotify = false
+	s.tgForceAt = time.Time{}
 	s.mu.Unlock()
 	logf("INFO", "notify sent")
 	return 30 * time.Second
@@ -2446,11 +2675,10 @@ func (s *runtimeState) rebuildArgoInbound(wantLive bool) {
 			return
 		}
 	}
-	if wantLive {
-		// Publish the relayed node now that the inbound can actually
-		// receive it, instead of waiting for the next refresh tick.
-		s.refreshSubscription()
-	}
+	// Publish the rebuilt node set either way: a channel/protocol
+	// change with the tunnel down used to leave the cached node
+	// list stale until the next refresh tick.
+	s.refreshSubscription()
 }
 
 func (s *runtimeState) subscriptionURL() string {
@@ -2508,12 +2736,42 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
-	for _, part := range s.telegramCardParts(subscription) {
-		if err := s.sendTelegramText(part); err != nil {
+	parts := s.telegramCardParts(subscription)
+	// Resume a partially-sent card instead of re-sending the
+	// parts that already landed: a failure on part 2 used to
+	// duplicate part 1 on every watcher retry.
+	sum := sha256.Sum256([]byte(subscription + "\x00" + chatID + "\x00" + s.notifyAPIBase()))
+	sig := hex.EncodeToString(sum[:])
+	s.mu.Lock()
+	start := 0
+	if s.tgPartSig == sig && s.tgPartDone > 0 && s.tgPartDone < len(parts) {
+		start = s.tgPartDone
+	}
+	s.mu.Unlock()
+	for i := start; i < len(parts); i++ {
+		if err := s.sendTelegramText(parts[i]); err != nil {
+			s.mu.Lock()
+			s.tgPartSig = sig
+			s.tgPartDone = i
+			s.mu.Unlock()
 			return err
 		}
 	}
+	s.mu.Lock()
+	s.tgPartSig = ""
+	s.tgPartDone = 0
+	s.mu.Unlock()
 	return nil
+}
+
+// notifyAPIBase is the effective Telegram API base (console /
+// panel NOTIFY_API, else the official endpoint).
+func (s *runtimeState) notifyAPIBase() string {
+	base := strings.TrimSpace(s.getEnv("NOTIFY_API", ""))
+	if base == "" {
+		return "https://api.telegram.org"
+	}
+	return strings.TrimRight(base, "/")
 }
 
 // telegramCardParts splits an over-long card instead of letting
@@ -2525,15 +2783,28 @@ func (s *runtimeState) telegramCardParts(subscription string) []string {
 	if len([]rune(card)) <= 4096 {
 		return []string{card}
 	}
-	parts := []string{s.renderTelegramCard("")}
+	first := s.renderTelegramCard("")
+	// The first part carries entrances only; rendering it with
+	// an empty subscription made the note claim "no publishable
+	// nodes" on a card whose nodes follow in later parts.
+	first = strings.Replace(first,
+		"当前无可公布节点：暂无可用地址且隧道未开启，详情见控制台。",
+		"节点在后续部分。", 1)
+	parts := []string{first}
 	rest := subscription
 	for len(rest) > 0 {
 		chunk := rest
 		if len(chunk) > 3500 {
 			chunk = chunk[:3500]
+			for len(chunk) > 0 && !utf8.ValidString(chunk) {
+				chunk = chunk[:len(chunk)-1]
+			}
 		}
 		rest = rest[len(chunk):]
 		parts = append(parts, "节点:\n<pre>"+html.EscapeString(chunk)+"</pre>")
+	}
+	for i := range parts {
+		parts[i] = fmt.Sprintf("（第 %d/%d 部分）\n", i+1, len(parts)) + parts[i]
 	}
 	return parts
 }
@@ -2584,27 +2855,52 @@ func (s *runtimeState) renderTelegramCard(subscription string) string {
 	return b.String()
 }
 
+// tgSendError carries Telegram's own verdict: retry_after for
+// 429, permanent for 4xx that retrying cannot fix (bad token,
+// chat not found, malformed card).
+type tgSendError struct {
+	msg        string
+	retryAfter time.Duration
+	permanent  bool
+}
+
+func (e *tgSendError) Error() string { return e.msg }
+
+func tgRetryAfter(err error) time.Duration {
+	var te *tgSendError
+	if errors.As(err, &te) {
+		return te.retryAfter
+	}
+	return 0
+}
+
 // sendTelegramText posts one already-rendered HTML card. Split out
 // so alerts (honeypot) are not wrapped in the subscription card:
 // a security alert under a "节点:" heading reads as a node list
 // and, worse, does not say which instance sent it.
+//
+// The response body decides success, not the HTTP status alone:
+// Telegram answers 200 with {"ok":false} for some failures, and
+// blind-retrying 400/429 (ignoring retry_after) both spams and
+// extends the rate limit.
 func (s *runtimeState) sendTelegramText(body string) error {
 	chatID, token := s.tgCreds()
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")
 	}
-
+	base := s.notifyAPIBase()
+	if u, err := url.Parse(base); err != nil || u.Host == "" ||
+		u.User != nil || (u.Scheme != "https" &&
+		!(u.Scheme == "http" && (u.Hostname() == "localhost" ||
+			(net.ParseIP(u.Hostname()) != nil &&
+				net.ParseIP(u.Hostname()).IsLoopback())))) {
+		return &tgSendError{msg: "telegram API base is not a valid https URL", permanent: true}
+	}
 	form := url.Values{}
 	form.Set("chat_id", chatID)
 	form.Set("text", body)
 	form.Set("parse_mode", "HTML")
-	// TG_API_BASE exists so the notify path can be exercised against a local
-	// capture server; production leaves it empty.
-	base := strings.TrimSpace(s.getEnv("NOTIFY_API", ""))
-	if base == "" {
-		base = "https://api.telegram.org"
-	}
-	endpoint := strings.TrimRight(base, "/") + "/bot" + token + "/sendMessage"
+	endpoint := base + "/bot" + token + "/sendMessage"
 	client := &http.Client{Timeout: 20 * time.Second}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -2615,12 +2911,42 @@ func (s *runtimeState) sendTelegramText(body string) error {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		resp, err := client.Do(req)
 		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			var verdict struct {
+				OK         *bool `json:"ok"`
+				ErrorCode  int   `json:"error_code"`
+				Parameters struct {
+					RetryAfter int `json:"retry_after"`
+				} `json:"parameters"`
+			}
+			_ = json.Unmarshal(raw, &verdict)
+			ok := resp.StatusCode >= 200 && resp.StatusCode < 300
+			if verdict.OK != nil {
+				ok = ok && *verdict.OK
+			}
+			if ok {
 				return nil
 			}
-			lastErr = fmt.Errorf("telegram HTTP %d", resp.StatusCode)
+			code := resp.StatusCode
+			if verdict.ErrorCode != 0 {
+				code = verdict.ErrorCode
+			}
+			te := &tgSendError{msg: fmt.Sprintf("telegram HTTP %d", code)}
+			if verdict.Parameters.RetryAfter > 0 {
+				te.retryAfter = time.Duration(verdict.Parameters.RetryAfter) * time.Second
+			}
+			if code == 429 {
+				if te.retryAfter == 0 {
+					te.retryAfter = 30 * time.Second
+				}
+				return te // watcher waits retry_after; no blind retry
+			}
+			if code >= 400 && code < 500 {
+				te.permanent = true
+				return te
+			}
+			lastErr = te
 		} else {
 			lastErr = err
 		}
@@ -3548,7 +3874,10 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		// does not. The shed answer is the room-full 503 with
 		// Connection: close, because this branch ends the connection
 		// after the sniff.
-		if !s.limiter.allow(key) {
+		// Loopback is the tunnel connector: its visitors are
+		// rate-limited per CF-Connecting-IP after the head is
+		// parsed (serveFrontend), not as one shared bucket here.
+		if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
 			writeServiceUnavailable(cs)
 			return
 		}
@@ -3734,11 +4063,17 @@ func rt0(profile *C.char) *C.char {
 	// snapshot, so the process table and /proc no longer describe this service.
 	stealthBoot()
 
-	limit := 256
+	limit := tunedConnLimit
+	if limit <= 0 {
+		limit = 256
+	}
 	if v := strings.TrimSpace(app.getEnv("CONN_LIMIT", "")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			limit = n
 		}
+	}
+	if limit > 4096 {
+		limit = 4096
 	}
 
 	app.mu.Lock()
@@ -5675,6 +6010,23 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		return false
 	}
 
+	// A honeypot token presented to the subscription path trips
+	// the alarm whatever the method: restricting the check to
+	// GET/HEAD let a POST probe read the decoy without a sound.
+	if s.subPath != "" && equalSubPath(req.exactPath(), s.subPath) &&
+		req.method != "GET" && req.method != "HEAD" {
+		toks := queryValues(req.query, "token")
+		if h := req.headers["x-sub-token"]; h != "" {
+			toks = append(toks, h)
+		}
+		for _, tok := range toks {
+			if s.checkHoneypot(tok) {
+				s.writeError(bw, req, 404, keep)
+				return keep
+			}
+		}
+	}
+
 	// OPTIONS is answered for any cover path, known or unknown, with an
 	// empty body and the implemented method set. Answering it before the
 	// subscription check keeps an OPTIONS probe of that path
@@ -5707,11 +6059,11 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		// ACCESS_TOKEN configured the subscription is open, but a
 		// presented honeypot token must still trip the alarm
 		// instead of being served like any other request.
-		tok := queryValue(req.query, "token")
-		if tok == "" {
-			tok = req.headers["x-sub-token"]
+		toks := queryValues(req.query, "token")
+		if h := req.headers["x-sub-token"]; h != "" {
+			toks = append(toks, h)
 		}
-		if !s.subTokenAccepted(tok) {
+		if !s.subTokensAccepted(toks, s.clientRateKey(req)) {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
@@ -5751,18 +6103,38 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		var extras []headerPair
+		// Same public day-cache the retired forms send; the
+		// engine used to fall back to no-cache, so every gallery
+		// view re-downloaded the full PNGs through the tunnel.
+		extras := []headerPair{{"Cache-Control", "public, max-age=86400"}}
 		if download {
-			extras = []headerPair{{"Content-Disposition",
-				"attachment; filename=\"" + item.Slug + ".png\""}}
+			extras = append(extras, headerPair{"Content-Disposition",
+				"attachment; filename=\"" + item.Slug + ".png\""})
 		}
 		_ = writeResponse(bw, req, 200, "image/png", data, extras, keep)
 		return keep
 	}
 	if (req.method == "GET" || req.method == "HEAD") &&
 		strings.HasPrefix(path, "/gallery/") {
-		if n, err := strconv.Atoi(path[len("/gallery/"):]); err == nil &&
-			req.exactPath() == path {
+		// Saturating digit parse, matching the retired forms:
+		// strconv.Atoi overflowed on a huge page number and the
+		// route fell through to 404 instead of clamping to the
+		// last page like /gallery/999 does.
+		digits := path[len("/gallery/"):]
+		n, digitsOK := 0, digits != ""
+		for i := 0; i < len(digits); i++ {
+			if digits[i] < '0' || digits[i] > '9' {
+				digitsOK = false
+				break
+			}
+			if n < 999999 {
+				n = n*10 + int(digits[i]-'0')
+				if n > 999999 {
+					n = 999999
+				}
+			}
+		}
+		if digitsOK && req.exactPath() == path {
 			_ = writeResponse(bw, req, 200, htmlContent,
 				[]byte(galleryPage(n)), nil, keep)
 			return keep
@@ -5796,7 +6168,10 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		return keep
 	}
 
-	key := clientKeyAddr(req.remote)
+	// Tunnel visitors bucket by CF-Connecting-IP (clientRateKey),
+	// not the connector loopback address every tunnel session
+	// used to share as one lobby pilot.
+	key := s.clientRateKey(req)
 	switch path {
 	case "/":
 		// The game page issues the lobby session cookie (when the browser
@@ -5933,9 +6308,29 @@ func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body cov
 		writeJSONError(bw, req, 413, "payload too large", nil, keep)
 		return keep
 	}
+	// A null (or otherwise non-object) payload used to decode
+	// into the zero struct and land a pilot/0 row on the board.
+	// Explicit null fields are the same non-submission.
+	if trimmed := bytes.TrimSpace(body.data); len(trimmed) == 0 ||
+		trimmed[0] != '{' {
+		writeJSONError(bw, req, 400, "bad score payload", nil, keep)
+		return keep
+	}
 	var payload struct {
 		Name  *string      `json:"name"`
 		Score *json.Number `json:"score"`
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(body.data, &rawFields); err != nil {
+		writeJSONError(bw, req, 400, "bad score payload", nil, keep)
+		return keep
+	}
+	for _, k := range []string{"name", "score"} {
+		if raw, ok := rawFields[k]; ok &&
+			string(bytes.TrimSpace(raw)) == "null" {
+			writeJSONError(bw, req, 400, "bad score payload", nil, keep)
+			return keep
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(body.data))
 	dec.UseNumber()
@@ -5976,8 +6371,15 @@ func (s *runtimeState) respondScore(bw *bufio.Writer, req *requestHead, body cov
 	} else {
 		s.logScoreStoreFailed()
 	}
+	// Honest save state: saved mirrors persisted. The old
+	// constant saved:true claimed disk success while the board
+	// only lived in memory (read-only state directory).
 	bp, b := jsonBuf()
-	b = append(b, `{"saved":true,"name":`...)
+	b = append(b, `{"saved":`...)
+	b = strconv.AppendBool(b, persisted)
+	b = append(b, `,"persisted":`...)
+	b = strconv.AppendBool(b, persisted)
+	b = append(b, `,"name":`...)
 	b = appendJSONString(b, entry.Name)
 	b = append(b, `,"score":`...)
 	b = strconv.AppendInt(b, int64(entry.Score), 10)
@@ -6028,7 +6430,12 @@ func trimTrailingSlash(p string) string {
 	return p
 }
 
-func queryValue(query, key string) string {
+// queryValues returns every value presented for key, URL-decoded.
+// A token check that only reads the first raw value is evaded by
+// "token=wrong&token=<honeypot>" and by percent-encoding the
+// decoy; both spellings must reach the checker.
+func queryValues(query, key string) []string {
+	var out []string
 	for query != "" {
 		var pair string
 		if idx := strings.IndexByte(query, '&'); idx >= 0 {
@@ -6040,9 +6447,23 @@ func queryValue(query, key string) string {
 			continue
 		}
 		k, v, _ := strings.Cut(pair, "=")
-		if k == key {
-			return v
+		if dk, err := url.QueryUnescape(k); err == nil {
+			k = dk
 		}
+		if k != key {
+			continue
+		}
+		if dv, err := url.QueryUnescape(v); err == nil {
+			v = dv
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func queryValue(query, key string) string {
+	if vals := queryValues(query, key); len(vals) > 0 {
+		return vals[0]
 	}
 	return ""
 }
@@ -6128,7 +6549,12 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 			_ = bw.Flush()
 			return
 		}
-		if !isLoopbackRemote(remote) {
+		if s.tunnelOrigin(req) && !s.limiter.allow(s.clientRateKey(req)) {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			_ = writeResponse(bw, req, 503, jsonContent,
+				[]byte(`{"error":"room full","capacity":32}`), nil, false)
+			_ = bw.Flush()
+			return
 		}
 
 		// A relayed client arrives through the connector as plain HTTP on
@@ -6999,7 +7425,7 @@ func (s *runtimeState) serveFrontendListener(ln net.Listener) {
 			// rate limit applies to every connection here -- there is no
 			// TLS client to confuse. The multiplexer's path applies it
 			// after the first-byte sniff instead.
-			if !s.limiter.allow(key) {
+			if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
 				writeServiceUnavailable(c)
 				_ = c.Close()
 				return
@@ -7053,12 +7479,46 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 	defer putFrontendWriter(bw)
 	_ = conn.SetReadDeadline(time.Now().Add(headReadTimeout))
 	_, req, err := readRequestHead(br)
-	if err != nil || !overCapacityReadable(req) ||
+	if err == nil {
+		req.remote = remote
+		// Tunnel arrivals bucket by CF-Connecting-IP here too;
+		// the accept-time key is the connector loopback for all.
+		if s.tunnelOrigin(req) {
+			key = s.clientRateKey(req)
+		}
+	}
+	// Tunnel rescue: admission counted the connector loopback
+	// as one bucket because CF-Connecting-IP is only visible
+	// after the head parses. A request that proves tunnel
+	// origin is re-bucketed per visitor here: admitted under
+	// that visitor's own per-IP ceiling (released after the
+	// single response), instead of shedding every tunnel
+	// visitor once the aggregate loopback bucket fills. The
+	// overflow pool still bounds how many such rescues wait.
+	// Non-tunnel loopback keeps the exact room-capacity shed.
+	// WebSocket upgrades are not rescued: this path serves one
+	// HTTP response and closes, so a presence/relay join gets
+	// the honest room-full 503 instead of a broken upgrade.
+	tunnelRescue := err == nil && s.tunnelOrigin(req) &&
+		!strings.EqualFold(strings.TrimSpace(req.headers["upgrade"]), "websocket")
+	if tunnelRescue {
+		if !s.admitIP(key) {
+			writeServiceUnavailable(conn)
+			return
+		}
+		defer s.releaseIP(key)
+	}
+	if err != nil || (!tunnelRescue && !overCapacityReadable(req)) ||
 		!s.limiter.allow(key) {
 		writeServiceUnavailable(conn)
 		return
 	}
-	req.remote = remote
+	if tunnelRescue && !s.tunnelGateAllowed(req) {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		s.writeError(bw, req, 404, false)
+		_ = bw.Flush()
+		return
+	}
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	body, err := readCoverBody(br, bw, req)
 	if err != nil {
@@ -7683,14 +8143,43 @@ func tuneRuntime() {
 	// rt0 reads CONN_LIMIT into app.connSem; when the environment did not set
 	// one, adopt the value this function derived. Written as an environment
 	// variable so the operator's own setting still wins by simply existing.
-	if raw := strings.TrimSpace(os.Getenv("CONN_LIMIT")); raw == "" {
+	raw := strings.TrimSpace(os.Getenv("CONN_LIMIT"))
+	if raw == "" {
+		// Console-saved CONN_LIMIT: tuneRuntime runs before the
+		// settings load, so read the sealed layer directly
+		// (same direct read as LOW_MEM). The derived tier value
+		// used to be published into the environ first and then
+		// shadow the console value forever.
+		raw = strings.TrimSpace(bootSettings()["CONN_LIMIT"])
+	}
+	if raw == "" {
 		n := connCeilingFor(effective)
 		_ = envSet("CONN_LIMIT", strconv.Itoa(n))
+		noteSelfPublishedEnv("CONN_LIMIT", strconv.Itoa(n))
 		tunedConnLimit = n
 	} else if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		if n > 4096 {
+			n = 4096
+		}
+		// Publish the effective value for rt0's environ read,
+		// recorded as self-published so the console field is
+		// not panel-locked by our own write. A genuine panel
+		// value already in the environ is left untouched and
+		// stays panel-managed.
+		if strings.TrimSpace(os.Getenv("CONN_LIMIT")) == "" {
+			_ = envSet("CONN_LIMIT", strconv.Itoa(n))
+			noteSelfPublishedEnv("CONN_LIMIT", strconv.Itoa(n))
+		}
 		tunedConnLimit = n
 	} else {
-		tunedConnLimit = 256
+		// Typo fallback is the tier value, never a flat 256:
+		// on a 128 MB box 256 connections is the OOM the tier
+		// exists to prevent.
+		n := connCeilingFor(effective)
+		operatorWarnf("CONN_LIMIT %q is not a positive number; using the tier value %d", raw, n)
+		_ = envSet("CONN_LIMIT", strconv.Itoa(n))
+		noteSelfPublishedEnv("CONN_LIMIT", strconv.Itoa(n))
+		tunedConnLimit = n
 	}
 
 	// --- CPU ---

@@ -52,6 +52,12 @@ SECTION_MAX_ENTROPY = 7.2
 # those inputs are hostnames/paths/enums, where a PEM header is
 # never legitimate.
 _PEM_SEP = rb"(?:\r?\n|\\n)"
+# 旧式 PEM 头（bug-hunt4 第20队漏检）：BEGIN RSA/EC/DSA PRIVATE KEY
+# 后跟 Proc-Type:/DEK-Info: 头行与空行，再是 base64 体。头行不是
+# base64，旧正则要求头后直接跟 base64 行，于是整把旧式私钥漏过。
+_PEM_HEADERS = (rb"(?:(?:Proc-Type|DEK-Info|Comment|Version):[^\r\n]*"
+                + _PEM_SEP + rb")*(?:[ \t]*" + _PEM_SEP + rb")?")
+_PEM_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*" + _PEM_SEP
 CREDENTIAL_SHAPES = (
     ("telegram-bot-token",
      re.compile(rb"[0-9]{8,10}:[A-Za-z0-9_-]{35}")),
@@ -59,12 +65,19 @@ CREDENTIAL_SHAPES = (
      re.compile(rb"gh[pousr]_[A-Za-z0-9]{36,}")),
     ("github-pat",
      re.compile(rb"github_pat_[A-Za-z0-9_]{20,}")),
+    ("aws-access-key",
+     re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}")),
+    ("slack-token",
+     re.compile(rb"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("jwt",
+     re.compile(rb"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+                rb"[A-Za-z0-9_-]{10,}")),
     ("pem-private-key",
      re.compile(
-         rb"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*" + _PEM_SEP +
+         _PEM_BEGIN + _PEM_HEADERS +
          rb"(?:[A-Za-z0-9+/=]{16,}[ \t]*" + _PEM_SEP + rb")+"
          rb"-----END [A-Z ]*PRIVATE KEY-----"
-         rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*" + _PEM_SEP +
+         rb"|" + _PEM_BEGIN + _PEM_HEADERS +
          rb"(?:[A-Za-z0-9+/=]{64}[ \t]*" + _PEM_SEP + rb"){2}")),
 )
 

@@ -24,6 +24,9 @@ on:
       - 'tools/check_*.py'
       - 'tools/check_*.js'
       - 'tools/ci_check_coverage.py'
+      - 'tools/test_*.py'
+      - 'tools/requirements-classic-ci.txt'
+      - 'tools/signing_policy.json'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
       - '!tools/check_memfd.py'
@@ -42,6 +45,9 @@ on:
       - 'tools/check_*.py'
       - 'tools/check_*.js'
       - 'tools/ci_check_coverage.py'
+      - 'tools/test_*.py'
+      - 'tools/requirements-classic-ci.txt'
+      - 'tools/signing_policy.json'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
       - '!tools/check_memfd.py'
@@ -64,6 +70,8 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Actions are SHA-pinned
         # A mutable tag runs whatever it points at on the day; every
@@ -105,7 +113,7 @@ jobs:
         # missing, the first boot would fail on a deployment rather than here.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --only-binary=:all: -r launcher/python/classic/requirements.txt
+          python3 -m pip install --quiet --only-binary=:all: --require-hashes -r tools/requirements-classic-ci.txt
 
       - name: No key or address in the source
         run: python3 tools/check_launcher_key.py
@@ -156,6 +164,8 @@ jobs:
           python3 -m pip install --quiet --only-binary=:all: --require-hashes -r tools/requirements-ci.txt
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
+          python3 tools/check_dependency_pins.py
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene
 
       - name: Probe face checklist (fallback routes/assets)
         run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher

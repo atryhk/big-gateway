@@ -73,7 +73,19 @@ const (
 	// a real client pings a few times a second at most.
 	udpGameRateWindow = time.Second
 	udpGameRateMax    = 20
-	udpGameRateTable  = 4096
+	udpGameRateTable  = 1024
+	// udpGameRateGlobal caps total replies per window across
+	// all sources: per-source limits alone allowed
+	// table*max replies a second, and every diverted packet
+	// is handled inside the QUIC socket's read loop, so a
+	// DLG1 flood directly delayed QUIC reads. A real lobby
+	// is a handful of clients pinging a few times a second;
+	// 500/s is far above legitimate use and bounds the
+	// diverted-packet work per second. Checking the global
+	// cap before allocating a per-source slot also keeps a
+	// many-source flood from filling the table and locking
+	// legitimate new sources out for the window.
+	udpGameRateGlobal = 500
 )
 
 // udpGameEnabled reports whether the responder may answer at all:
@@ -82,9 +94,51 @@ const (
 // see the file comment. The overlay applies the same gate from
 // the process environment before wrapping the socket; this check
 // is the authoritative one because it sees the merged settings.
+// publishUDPGameGateEnv mirrors the effective UDP_GAME /
+// UDP_MASK gate (panel env > console settings > defaults, alias
+// HY2_OBFS included via getEnv) into the live environ the
+// overlay-generated wrap gate reads. Values are non-secret
+// toggles; noteSelfPublishedEnv keeps lookupEnv treating them
+// as derived state deferred behind settings, and
+// environSourcedKey excludes them, so the console fields do
+// not become env-managed by our own write.
+func (s *runtimeState) publishUDPGameGateEnv() {
+	mask := "0"
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_MASK", ""))) {
+	case "1", "true", "yes", "on":
+		mask = "1"
+	}
+	game := "1"
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_GAME", ""))) {
+	case "0", "false", "no", "off":
+		game = "0"
+	}
+	for key, v := range map[string]string{
+		"UDP_MASK": mask, "HY2_OBFS": mask, "UDP_GAME": game,
+	} {
+		if err := envSet(key, v); err == nil {
+			noteSelfPublishedEnv(key, v)
+		}
+	}
+}
+
 func (s *runtimeState) udpGameEnabled() bool {
 	if s.hy2Obfs {
 		return false
+	}
+	// Settings口径, not just the boot snapshot: UDP_MASK /
+	// HY2_OBFS saved in the console must silence the shared-
+	// socket responder even if hy2Obfs was derived before
+	// the save. The overlay wrap decision reads the process
+	// environment at listener build, so startEmbeddedEngine
+	// publishes this effective gate there first
+	// (publishUDPGameGateEnv); this handler gate stays the
+	// authoritative check between rebuilds.
+	for _, k := range []string{"UDP_MASK", "HY2_OBFS"} {
+		switch strings.ToLower(strings.TrimSpace(s.getEnv(k, ""))) {
+		case "1", "true", "yes", "on":
+			return false
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_GAME", ""))) {
 	case "0", "false", "no", "off":
@@ -155,6 +209,7 @@ type udpGameRateLimiter struct {
 	mu     sync.Mutex
 	window time.Time
 	counts map[string]int
+	total  int
 }
 
 func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
@@ -163,6 +218,10 @@ func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
 	if now.Sub(r.window) >= udpGameRateWindow {
 		r.window = now
 		r.counts = make(map[string]int)
+		r.total = 0
+	}
+	if r.total >= udpGameRateGlobal {
+		return false
 	}
 	key := addr.String()
 	if r.counts[key] >= udpGameRateMax {
@@ -172,6 +231,7 @@ func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
 		return false
 	}
 	r.counts[key]++
+	r.total++
 	return true
 }
 

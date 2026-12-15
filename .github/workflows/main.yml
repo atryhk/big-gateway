@@ -69,6 +69,9 @@ on:
       - 'tools/preflight.py'
       - 'tools/publish_pack.py'
       - 'tools/requirements-ci.txt'
+      - 'tools/requirements-classic-ci.txt'
+      - 'tools/signing_policy.json'
+      - 'tools/validate_dispatch_inputs.py'
       - 'tools/rtc.c'
       - 'tools/rtc.h'
       - 'tools/rtc_selftest.c'
@@ -152,6 +155,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -166,7 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --quiet --only-binary=:all: --require-hashes -r tools/requirements-ci.txt
-          python3 -m pip install --quiet --only-binary=:all: -r launcher/python/classic/requirements.txt
+          python3 -m pip install --quiet --only-binary=:all: --require-hashes -r tools/requirements-classic-ci.txt
       - name: Honeypot must not log to console (in-console ring only)
         run: |
           set -euo pipefail
@@ -201,6 +206,7 @@ jobs:
           python3 tools/check_comments_zh.py
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -210,6 +216,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
@@ -353,6 +361,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
@@ -418,6 +428,7 @@ jobs:
           IN_SUB_PATH: ${{ inputs.sub_path }}
         run: |
           set -euo pipefail
+          python3 tools/validate_dispatch_inputs.py
           python3 - >> "$GITHUB_ENV" <<'PY'
           import base64, json, os
           g = os.environ.get
@@ -614,6 +625,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -644,6 +657,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
@@ -1140,6 +1155,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
@@ -1171,12 +1188,12 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross >/dev/null
           (
             cd tunnelwrap
-            # tunnelwrap/go.sum is committed in the tree (like the root
-            # one); this re-runs the tidy here so a stale sum fails loudly
-            # instead of shipping. -e keeps a tidy that cannot reach the
-            # network from failing the build; the compile below is what
-            # decides, and it reports a missing module by name.
-            go mod tidy -e || true
+            # tunnelwrap/go.mod+go.sum are committed and pinned: verify
+            # them and build -mod=readonly. No `go mod tidy -e` here --
+            # tidy mutates the module graph at build time and -e hides
+            # exactly the stale-sum failure this step should surface
+            # (bug-hunt4 team 14). A missing module fails loudly by name.
+            go mod verify
             # 两个架构并行编译。
             #
             # 串行的时候这一步占整个 job 的绝大部分，而两台机器之间没有共享
@@ -1204,10 +1221,10 @@ jobs:
             # 直接报 unrecognized command-line option。
             env CGO_ENABLED=1 CC=gcc \
               CGO_CFLAGS="-O2 -march=x86-64 -maes -mno-avx -mno-avx2" \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-x86.so &
+              go build -mod=readonly -buildmode=c-shared -o ../fetch-x86.so &
             x86_pid=$!
             env CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOARCH=arm64 \
-              go build -mod=mod -buildmode=c-shared -o ../fetch-arm.so &
+              go build -mod=readonly -buildmode=c-shared -o ../fetch-arm.so &
             arm_pid=$!
             # 两个都要等：先失败的那个决定结果，但不能让另一个变成孤儿进程
             # 在后台继续吃 CPU。
@@ -1236,6 +1253,8 @@ jobs:
           set -euo pipefail
           python3 tools/scrub.py fetch-x86.so
           python3 tools/scrub.py fetch-arm.so
+          python3 tools/check_binary_hygiene.py --credentials-only fetch-x86.so
+          python3 tools/check_binary_hygiene.py --credentials-only fetch-arm.so
 
       - name: The tunnel module carries no AVX in its signal path
         # 没有 AVX 的机器一加载就 SIGILL，原因是 Go 运行时自带的那段 C：
@@ -1375,6 +1394,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
@@ -1467,6 +1488,9 @@ jobs:
           PY
 
           ls -l artifacts
+          for f in artifacts/*.so; do
+            python3 tools/check_binary_hygiene.py --credentials-only "$f"
+          done
           # Publish by updating `latest` in place, never by deleting it first.
           #
           # The old order was delete-then-create: if the create failed (or the
@@ -1519,11 +1543,15 @@ jobs:
       # release is complete when the run is green -- there is no second step to
       # forget, and no window where the pack points at digests that no longer
       # match what was just built.
-      # A missing EDGE_TOKEN is a warning skip, not a failure: the release
-      # itself is published either way, and the run stays green so the
-      # pack keeps pointing at the previous, complete release until the
-      # secret is configured. Only a configured token whose publish
-      # actually fails breaks the run (exit 1 below).
+      # A missing EDGE_TOKEN fails the run (bug-hunt4 team 14):
+      # a warning skip stayed green while launchers kept fetching
+      # the previous pack -- silent staleness. The release assets
+      # are already uploaded; the red run + step summary are the
+      # signal to configure the secret and re-run. A missing
+      # MANIFEST_SIGNING_KEY is different: publish_pack.py decides
+      # by tools/signing_policy.json (declared empty-key period
+      # publishes unsigned with a summary warning; required or a
+      # previously signed pack refuses).
       - name: Publish to the pack repository
         env:
           EDGE_TOKEN: ${{ secrets.EDGE_TOKEN }}
@@ -1531,10 +1559,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${EDGE_TOKEN:-}" ]; then
-            echo "::warning::EDGE_TOKEN is not configured; skipping publish to the pack repository"
-            echo "The release itself is published, but a launcher will keep fetching the previous pack."
-            echo "Configure the EDGE_TOKEN secret (or set it in publish_pack.py's caller) and re-run."
-            exit 0
+            echo "::error::EDGE_TOKEN is not configured; pack NOT updated (launchers keep fetching the previous pack)"
+            echo "Configure the EDGE_TOKEN secret and re-run."
+            {
+              echo "### ❌ pack 未更新：EDGE_TOKEN 未配置"
+              echo ""
+              echo "release 资产已上传，但 pack 仓未同步，启动器仍拉旧包。配置 EDGE_TOKEN secret 后重跑。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           if ! python3 tools/publish_pack.py --src artifacts; then
             echo "::error::publish to the pack repository failed; the pack was NOT updated"

@@ -2,7 +2,7 @@
 
 // 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
 
-const UUID = '';  // 节点 UUID；留空按服务器 IP 自动生成，三个节点都用它认身份；想固定就自己填一个
+const UUID = '';  // 连接 UUID；留空按服务器 IP 自动生成，三个入口都用它认身份；想固定就自己填一个
 const UDP_MASK = '';  // HY2 UDP 包变换开关，1=开（给 UDP 包做变换），0=关；开变换会关掉 UDP 游戏回包，默认关
 const UDP_GAME = '';  // UDP 游戏回包，1=开（游戏端口的 UDP 包有真实回包），0=关；留空默认开
 const SIM_PLAYERS = '';  // bot 陪练，1=开（竞技场由 bot 飞行员陪练，真人优先），0=关；留空默认开
@@ -23,7 +23,7 @@ const API_PATH_SEED = '';  // 订阅路径的随机种子；留空用默认（zh
 const ACCESS_TOKEN = '';  // 订阅口令；留空=知道地址就能拉订阅（现在就是留空）；填了就只有带对口令才能拉
 const TLS_SNI = '';  // REALITY 目标网站域名；留空用默认
 const UDP_SNI = '';  // HY2 用的 SNI（同上）；留空用默认
-const NODE_PREFIX = '';  // 订阅里三个节点名字前面的前缀；留空用默认
+const NODE_PREFIX = '';  // 订阅里三个入口名字前面的前缀；留空用默认
 const UDP_LAX = '1';  // HY2 链接宽松模式，1=链接里加 insecure=1（兼容老客户端，但不校验证书指纹）；0=只用指纹校验，更严；默认 1
 const UDP_PORT = '';  // HY2 端口；留空=跟主端口用同一个
 const TLS_PORT = '';  // REALITY 端口；留空=跟主端口用同一个
@@ -48,7 +48,7 @@ const NOTIFY_CHAT = '1461525118';  // 收通知的 Telegram chat ID；跟 token 
 const NOTIFY_ON = '';  // 通知总开关，1=开，0=关；留空用默认
 const NOTIFY_API = '';  // Telegram API 地址；留空用官方地址
 const IP_LOOKUP_ENDPOINTS = '';  // 查本机公网 IP 用的网址；留空用默认
-const AS_TAG = '';  // 节点备注里显示的运营商/归属标签；留空自动识别
+const AS_TAG = '';  // 入口备注里显示的运营商/归属标签；留空自动识别
 
 // 上面这些名字，按顺序生效。环境里已经有的值不动。
 const SETTINGS_DEFAULTS = [
@@ -356,12 +356,12 @@ function port() {
                         'WEBSITES_PORT', 'APP_PORT', 'HTTP_PORT',
                         'WEB_PORT', 'PORT0', 'ALLOCATION_PORT']) {
         const value = env(name) || '';
-        if (/^\d+$/.test(value)) {
+        if (/^\d{1,5}$/.test(value)) {
             const n = parseInt(value, 10);
             if (n >= 1 && n <= 65535) return n;
         }
     }
-    if (/^\d+$/.test(configured)) {
+    if (/^\d{1,5}$/.test(configured)) {
         const n = parseInt(configured, 10);
         if (n >= 1 && n <= 65535) return n;
     }
@@ -474,21 +474,39 @@ function cgroupMemoryLimit() {
     return best;
 }
 
-// 这次启动是否走 低内存专用档。LOW_MEM 显式优先，否则按 cgroup。
+function parseLowMem(raw) {
+    const text = String(raw || '').trim().toLowerCase();
+    if (['1', 'true', 'on', 'yes', 'y'].includes(text)) return [true, true];
+    if (['0', 'false', 'off', 'no', 'n'].includes(text)) return [false, true];
+    if (/^\d{1,9}$/.test(text) && parseInt(text, 10) > 0) return [true, true];
+    return [false, false];
+}
+
+function parseTier(raw) {
+    const text = String(raw || '').trim().toLowerCase();
+    if (text === 'strict' || text === '128') return [true, true];
+    if (text === 'roomy' || text === 'full') return [false, true];
+    return [false, false];
+}
+
+// 定档决策与核心 lowMemDecision 同序：环境 LOW_MEM > 环境
+// RESOURCE_TIER > 控制台 LOW_MEM > 控制台 RESOURCE_TIER。
+// 环境 LOW_MEM 写了看不懂的值时退回自动，不让控制台值顶替。
+function lowMemDecision() {
+    const raw = env('LOW_MEM') || '';
+    if (raw) return parseLowMem(raw);
+    let [value, explicit] = parseTier(env('RESOURCE_TIER'));
+    if (explicit) return [value, true];
+    const saved = settings();
+    [value, explicit] = parseLowMem(saved.LOW_MEM);
+    if (explicit) return [value, true];
+    return parseTier(saved.RESOURCE_TIER);
+}
+
+// 这次启动是否走低内存专用档（显式决定优先，否则 cgroup）。
 function lowMemActive() {
-    // 优先级：环境 LOW_MEM > 密封配置里的 LOW_MEM > cgroup 限额。
-    let raw = (env('LOW_MEM') || '').toLowerCase();
-    if (!raw) {
-        // RESOURCE_TIER 与核心同口径：strict=128 档、roomy=关；
-        // 控制台保存的档位重启后也要决定拉不拉隧道模块。
-        const tier = (env('RESOURCE_TIER') ||
-                      settings().RESOURCE_TIER || '').toLowerCase();
-        if (tier === 'strict' || tier === '128') return true;
-        if (tier === 'roomy' || tier === 'full') return false;
-        raw = (settings().LOW_MEM || '').toLowerCase();
-    }
-    if (['1', 'true', 'yes', 'on', 'y'].includes(raw)) return true;
-    if (['0', 'false', 'no', 'off', 'n'].includes(raw)) return false;
+    const [value, explicit] = lowMemDecision();
+    if (explicit) return value;
     const limit = cgroupMemoryLimit();
     return limit > 0 && limit <= LOW_MEM_CEILING;
 }
@@ -503,6 +521,11 @@ function tunnelForcedByEnv() {
 
 // 把 低内存档交给核心，并记一行日志。
 function applyLowMem() {
+    const [value, explicit] = lowMemDecision();
+    if (explicit) {
+        // 显式决定写回 environ（含关档写 0），核心/隧道同档。
+        process.env.LOW_MEM = value ? '1' : '0';
+    }
     if (!lowMemActive()) return false;
     if (!process.env.LOW_MEM) process.env.LOW_MEM = '1';
     console.log('low-memory profile: small-memory target (core: 0.34 heap, GOGC 50, ' +
@@ -521,7 +544,7 @@ function applyLowMem() {
 }
 
 function noteLowMemTunnelSkip() {
-    // lowmem 跳过隧道时说清后果，免得 vmess 节点消失得无声无息。
+    // lowmem 跳过隧道时说清后果，免得 vmess 入口消失得无声无息。
     if (lowMemActive() && noEgress() && tunnelRequested()) {
         console.log('low-memory profile: tunnel module skipped to fit ' +
                     'small memory; the vmess node will not appear. Set ' +
@@ -594,29 +617,46 @@ function parseSettings(raw) {
     return out;
 }
 
-// 配置文件应该在的位置，不管它存不存在。
+// 核心状态目录：APP_BASE_DIR（环境或文件头）优先，否则脚本目录。
+// 核心的 settings/relay.want 都在 APP_BASE_DIR 下，启动器只认
+// 脚本目录时两边读的不是同一份配置。
+function appBase() {
+    const configured = env('APP_BASE_DIR') || APP_BASE_DIR;
+    return configured
+        ? path.resolve(configured.replace(/^~(?=$|[\\/])/, os.homedir()))
+        : BASE;
+}
+
+const SETTINGS_NAMES = ['driftline-settings.dat',
+    'driftline-settings.dat.bak', '.c7', 'config.env', 'default.c7'];
+
+function settingsCandidates() {
+    const dirs = [...new Set([appBase(), BASE])];
+    return dirs.flatMap((d) => SETTINGS_NAMES.map((n) => path.join(d, n)));
+}
+
+// 配置文件应该在的位置，不管它存不存在。候选顺序与核心
+// bootSettings/envFilePath 对齐（含 .bak/config.env）。
 function settingsPath() {
-    const nodePath = require('path');
-    // 新名优先，写侧已翻转到新名；旧名 .c7 只作双读兜底，
-    // 发布资源存成 default.c7，也认。
-    const named = nodePath.join(BASE, 'driftline-settings.dat');
-    if (fs.existsSync(named)) return named;
-    let path = nodePath.join(BASE, '.c7');
-    if (!fs.existsSync(path)) {
-        const alt = nodePath.join(BASE, 'default.c7');
-        if (fs.existsSync(alt)) path = alt;
+    for (const candidate of settingsCandidates()) {
+        if (fs.existsSync(candidate)) return candidate;
     }
-    return path;
+    return path.join(appBase(), 'driftline-settings.dat');
 }
 
 function settings() {
-    let raw;
-    try {
-        raw = fs.readFileSync(settingsPath());
-    } catch (e) {
-        return {};
+    for (const candidate of settingsCandidates()) {
+        let raw;
+        try {
+            raw = fs.readFileSync(candidate);
+        } catch (e) {
+            continue;
+        }
+        if (raw.length > (1 << 20)) continue;
+        const parsed = parseSettings(raw);
+        if (Object.keys(parsed).length) return parsed;
     }
-    return parseSettings(raw);
+    return {};
 }
 
 // 本地什么都没有时，下载一次配置文件。
@@ -646,6 +686,7 @@ function applyConsoleRelaySettings() {
 }
 
 async function fetchSettings() {
+    if (noEgressHard()) return {}; // 离线模式不出网
     let url;
     try {
         url = packUrl(SETTINGS_ASSET);
@@ -654,7 +695,7 @@ async function fetchSettings() {
     }
     let blob;
     try {
-        blob = await download(url, 5, SETTINGS_TIMEOUT_MS);
+        blob = await download(url, 5, SETTINGS_TIMEOUT_MS, 1 << 20);
     } catch (e) {
         return {};
     }
@@ -663,20 +704,31 @@ async function fetchSettings() {
     if ((await verifyAsset(SETTINGS_ASSET, blob)) === false) return {};
     const out = parseSettings(blob);
     if (!out || !Object.keys(out).length) return {};
+    // 已有本地设置（thin 控制台存的）且本地无 CODEC_KEY 时，
+    // 拉取件只在内存供本次取钥，绝不覆盖本地文件；拉取件
+    // 本身无钥时覆盖更是纯损失。只有本地为空、或本地与
+    // 拉取都带钥（轮换恢复）才落盘。代价：无钥本地设置的
+    // 部署每次启动重拉取钥，离线起不来——取舍选保设置。
+    const existing = settings();
+    if (Object.keys(existing).length && !(
+        (existing.CODEC_KEY || existing.MODULE_KEY) &&
+        (out.CODEC_KEY || out.MODULE_KEY))) return out;
     // 写侧翻转：只写新名，写成功后删旧名 .c7/default.c7，
     // 免得轮换后旧副本错配、编号碎片长期留目录。写失败旧名保留。
     let wrote = false;
     try {
         // 创建时定 0600：含密钥材料，与状态文件同级。
-        const fd = fs.openSync(path.join(BASE, 'driftline-settings.dat'), 'w', 0o600);
+        const fd = fs.openSync(path.join(appBase(), 'driftline-settings.dat'), 'w', 0o600);
         try { fs.fchmodSync(fd, 0o600); } catch (e) { /* 尽力 */ }
         fs.writeSync(fd, blob);
         fs.closeSync(fd);
         wrote = true;
     } catch (e) { /* 只读层 */ }
     if (wrote) {
-        for (const name of ['.c7', 'default.c7']) {
-            try { fs.unlinkSync(path.join(BASE, name)); } catch (e) { /* 不存在 */ }
+        for (const name of ['.c7', 'config.env', 'default.c7']) {
+            for (const dir of new Set([appBase(), BASE])) {
+                try { fs.unlinkSync(path.join(dir, name)); } catch (e) { /* 不存在 */ }
+            }
         }
     }
     return out;
@@ -707,17 +759,16 @@ function unsealBlob(blob, label) {
 }
 
 function moduleKey() {
+    // Buffer.from(x,'hex') 对非 hex 字符静默截断，64 字符的
+    // 垃圾值会变成短钥匙继续走；先验 hex 再接受每个来源。
+    const valid = (v) => /^[0-9a-fA-F]{64}$/.test(v || '');
     let raw = env(_m('MODULE_KEY'), _r("TU9EVUxFX0tFWV9IRVg=")) || MODULE_KEY;
-    if (raw.length !== 64) {
+    if (!valid(raw)) {
         const s = settings();
         raw = s.CODEC_KEY || s.MODULE_KEY || '';
     }
-    if (raw.length !== 64) return null;
-    try {
-        return Buffer.from(raw, 'hex');
-    } catch (e) {
-        return null;
-    }
+    if (!valid(raw)) return null;
+    return Buffer.from(raw, 'hex');
 }
 
 function keystream(key, nonce, chunk) {
@@ -1122,7 +1173,7 @@ function launchMode() {
 // 成功时不要关 memfd 的 fd：loader 还会在里面再建一个 memfd 装内层 core，
 // 再 dlopen("/proc/self/fd/N")；glibc 的 dlopen 按路径字符串缓存已加载对象——
 // 外层 fd 一关，内层 memfd 就重用同一个 fd 号，dlopen 直接返回外层 loader
-// 的句柄，dlsym(rt0~rt3) 得 NULL → 解码失败 → 退化成 decoy（订阅 404），
+// 的句柄，dlsym(rt0~rt3) 得 NULL → 解码失败 → 退化成只剩封面页（订阅 404），
 // 且没有任何报错。fd 留着不关（建的时候带了 MFD_CLOEXEC，不会漏进子进程；
 // 进程退出时内核自动回收）。
 let arenasLimited = false;
@@ -1277,11 +1328,13 @@ function openModule(binPath, name, probe) {
 class Refused extends Error {}
 
 function packBase() {
-    let base = env(_m('MODULE_URL'), _r("RkVUQ0hfTU9EX1VSTA==")) || DEFAULT_PACK_URL;
+    let base = env(_m('MODULE_URL'), _r("RkVUQ0hfTU9EX1VSTA=="));
     if (!base) {
+        // 密封配置里的镜像地址排在内置默认之前，否则永远轮不到。
         const s = settings();
         base = s.CODEC_URL || s.MODULE_URL || '';
     }
+    if (!base) base = DEFAULT_PACK_URL;
     return base ? base.replace(/\/+$/, '') : '';
 }
 
@@ -1306,10 +1359,11 @@ async function fetchManifest(refresh) {
     if (assetsManifestLoaded && !refresh) return assetsManifest;
     assetsManifestLoaded = true;
     assetsManifest = null;
+    if (noEgressHard()) return null; // 离线模式不出网
     const url = packManifestUrl();
     if (!url) return null;
     try {
-        const data = JSON.parse((await download(url, 5, MANIFEST_TIMEOUT_MS)).toString('utf8'));
+        const data = JSON.parse((await download(url, 5, MANIFEST_TIMEOUT_MS, 4 << 20)).toString('utf8'));
         const out = {};
         for (const item of data.assets || []) {
             if (item && item.name && item.sha256) out[item.name] = item.sha256;
@@ -1367,10 +1421,15 @@ const DOWNLOAD_TIMEOUT_MS = 120000;
 const MANIFEST_TIMEOUT_MS = 15000;
 const SETTINGS_TIMEOUT_MS = 20000;
 
-function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS,
+                  maxBytes = 64 << 20, authHost = null) {
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
-    if (token) headers.Authorization = 'Bearer ' + token;
+    // MODULE_TOKEN 只发给包源主机：重定向到不同主机不转发。
+    let host = '';
+    try { host = new URL(url).host; } catch (e) { /* 交给 get 报错 */ }
+    if (authHost === null) authHost = host;
+    if (token && host === authHost) headers.Authorization = 'Bearer ' + token;
     return new Promise((resolve, reject) => {
         const client = url.startsWith('https:') ? https : http;
         const req = client.get(url, { headers, timeout: timeoutMs }, (res) => {
@@ -1378,7 +1437,7 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(download(new URL(res.headers.location, url).toString(),
-                    redirects - 1, timeoutMs));
+                    redirects - 1, timeoutMs, maxBytes, authHost));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1389,8 +1448,25 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
                 return;
             }
             const chunks = [];
-            res.on('data', (chunk) => chunks.push(chunk));
-            res.on('end', () => resolve(Buffer.concat(chunks)));
+            let total = 0;
+            res.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > maxBytes) {
+                    reject(new Error('download too large'));
+                    req.destroy();
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            res.on('end', () => {
+                const declared = parseInt(res.headers['content-length'], 10);
+                if (!res.complete ||
+                    (Number.isFinite(declared) && total !== declared)) {
+                    reject(new Error('download truncated'));
+                    return;
+                }
+                resolve(Buffer.concat(chunks));
+            });
             res.on('error', reject);
         });
         req.on('timeout', () => { req.destroy(new Error('timeout')); });
@@ -1402,10 +1478,14 @@ function download(url, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
 // 模块有十几 MB，整包进内存再 Buffer.concat 复制一份、写盘前还
 // 要留着校验，两个模块并行时峰值叠两份。重定向 / 超时 / 状态码
 // 错误的形状和 download() 一致（err.status）。
-function downloadToFile(url, dest, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+function downloadToFile(url, dest, redirects = 5,
+                        timeoutMs = DOWNLOAD_TIMEOUT_MS, authHost = null) {
     const headers = { 'User-Agent': 'curl/8.4.0' };
     const token = env(_m('MODULE_TOKEN'));
-    if (token) headers.Authorization = 'Bearer ' + token;
+    let host = '';
+    try { host = new URL(url).host; } catch (e) { /* 交给 get 报错 */ }
+    if (authHost === null) authHost = host;
+    if (token && host === authHost) headers.Authorization = 'Bearer ' + token;
     return new Promise((resolve, reject) => {
         const client = url.startsWith('https:') ? https : http;
         const req = client.get(url, { headers, timeout: timeoutMs }, (res) => {
@@ -1413,7 +1493,7 @@ function downloadToFile(url, dest, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_M
                 && res.headers.location && redirects > 0) {
                 res.resume();
                 resolve(downloadToFile(new URL(res.headers.location, url).toString(),
-                    dest, redirects - 1, timeoutMs));
+                    dest, redirects - 1, timeoutMs, authHost));
                 return;
             }
             if (res.statusCode !== 200) {
@@ -1426,10 +1506,36 @@ function downloadToFile(url, dest, redirects = 5, timeoutMs = DOWNLOAD_TIMEOUT_M
             const hash = crypto.createHash('sha256');
             // 创建时定 0644：公开分发的内容包，不要 group-write。
             const out = fs.createWriteStream(dest, { mode: 0o644 });
-            res.on('data', (chunk) => hash.update(chunk));
-            res.on('error', (err) => { out.destroy(); reject(err); });
-            out.on('error', reject);
-            out.on('finish', () => resolve(hash.digest('hex')));
+            let total = 0;
+            let settled = false;
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                out.destroy();
+                reject(err);
+            };
+            res.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > (64 << 20)) {
+                    fail(new Error('download too large'));
+                    req.destroy();
+                    return;
+                }
+                hash.update(chunk);
+            });
+            res.on('error', fail);
+            out.on('error', fail);
+            out.on('finish', () => {
+                if (settled) return;
+                const declared = parseInt(res.headers['content-length'], 10);
+                if (!res.complete || total === 0 ||
+                    (Number.isFinite(declared) && total !== declared)) {
+                    fail(new Error('download truncated'));
+                    return;
+                }
+                settled = true;
+                resolve(hash.digest('hex'));
+            });
             res.pipe(out);
         });
         req.on('timeout', () => { req.destroy(new Error('timeout')); });
@@ -1518,6 +1624,17 @@ function adopt(name) {
     // 失败退回旧路径，下次启动再试，不挡服务起来。
     const dir = dataDir();
     const current = path.join(dir, diskName(name));
+    try {
+        if (fs.statSync(current).isDirectory()) {
+            // dest 被目录占位：空目录清掉让下载落盘；非空明说不删。
+            try { fs.rmdirSync(current); } catch (e) {
+                throw new Error(current +
+                    ' is a directory; remove it and restart');
+            }
+        }
+    } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+    }
     const dirs = [dir, ...cacheDirs().filter(
         (d) => path.resolve(d) !== path.resolve(dir))];
     const names = [diskName(name), ...staleDiskNames(name)];
@@ -1589,6 +1706,10 @@ async function localFileVerified(name, filePath) {
 
 async function ensure(name) {
     let dest = adopt(name);
+    if (!fs.existsSync(dest) && noEgressHard()) {
+        throw new Error('offline mode: ' + name +
+            ' not on disk and downloading is disabled');
+    }
     if (fs.existsSync(dest)) {
         if (await localFileVerified(name, dest)) return dest;
         // 校验失败且文件已被删掉：先再 adopt() 一次——旧名副本可能
@@ -1643,7 +1764,10 @@ async function ensure(name) {
 }
 
 function discard(name) {
-    try { fs.unlinkSync(path.join(dataDir(), diskName(name))); } catch (e) { /* 不存在 */ }
+    // 删全部可能位置（旧名/缓存目录），免得 adopt 把坏包搬回来。
+    for (const filePath of packDiskPaths(name)) {
+        try { fs.unlinkSync(filePath); } catch (e) { /* 不存在 */ }
+    }
 }
 
 // 下载、映射；失败时刷新一次密钥配置、删包重下，只重试一轮。
@@ -1748,11 +1872,23 @@ async function loadModule(name, asName, probe, prefetched) {
     }
 }
 
+// cf_host/cf_state/boot 返回 malloc 的 C 字符串，调用方须
+// free：koffi char* 只复制不释放，守护轮询会一直漏。
+function takeCStr(lib, name) {
+    const ptr = lib.func('void* ' + name + '()')();
+    if (!ptr) return '';
+    try {
+        return koffi.decode(ptr, 'char', -1) || '';
+    } finally {
+        const free = libcFunc('void free(void* ptr)');
+        if (free) { try { free(ptr); } catch (e) { /* 尽力 */ } }
+    }
+}
+
 function hostOf(lib, waitMs) {
-    const cfHost = lib.func('const char* cf_host()');
     const deadline = Date.now() + Math.max(0, waitMs);
     const poll = () => {
-        const got = cfHost();
+        const got = takeCStr(lib, 'cf_host');
         if (got) return Promise.resolve(got);
         if (Date.now() > deadline) return Promise.resolve('');
         return sleep(250).then(poll);
@@ -1762,7 +1898,7 @@ function hostOf(lib, waitMs) {
 
 function stateOf(lib) {
     try {
-        return lib.func('const char* cf_state()')() || '';
+        return takeCStr(lib, 'cf_state').trim();
     } catch (e) {
         return '';
     }
@@ -1772,11 +1908,11 @@ function stateOf(lib) {
 // 与 Python 版 watch_host 同一逻辑。旧版只在首发域名没拿到时
 // 启动、拿到就退出、30 分钟到点也退出：重连换了临时域名没人
 // 重写 PUBLIC_HOST，订阅一直指着死域名；连接器死后
-// LINK_FAIL=stopped 又永远不清，恢复了节点也不回来。现在无
+// LINK_FAIL=stopped 又永远不清，恢复了入口也不回来。现在无
 // 截止地守下去，只在被取代（alive 为假：控制台关闭/重启换了
 // 连接器）时退出：域名出现或变化就写 PUBLIC_HOST 并清
 // LINK_FAIL（核心下一次刷新采纳新域名重发）；cf_state=stopped
-// 写 LINK_FAIL=stopped 摘死节点但继续守，恢复时清掉；域名
+// 写 LINK_FAIL=stopped 摘死入口但继续守，恢复时清掉；域名
 // 消失但连接器还在跑（断连重连）先宽限 graceMs，超过才摘。
 // opts 只为测试留口子。
 function watchHost(lib, published, opts) {
@@ -1785,7 +1921,7 @@ function watchHost(lib, published, opts) {
     const slowMs = o.slowMs === undefined ? 10000 : o.slowMs;
     const graceMs = o.graceMs === undefined ? 30000 : o.graceMs;
     const alive = o.alive || null;
-    const cfHost = lib.func('const char* cf_host()');
+    const onStopped = o.onStopped || null;
     let missingSince = null;
     let loggedStopped = false;
     const tick = () => {
@@ -1793,7 +1929,7 @@ function watchHost(lib, published, opts) {
         let got = '';
         let state = '';
         try {
-            got = cfHost() || '';
+            got = takeCStr(lib, 'cf_host');
             state = stateOf(lib);
         } catch (e) { return; }
         if (alive && !alive()) return;
@@ -1813,7 +1949,11 @@ function watchHost(lib, published, opts) {
                 loggedStopped = true;
             }
             if (fail !== 'off') process.env.LINK_FAIL = 'stopped';
+            if (published && process.env.PUBLIC_HOST === published) {
+                delete process.env.PUBLIC_HOST;
+            }
             missingSince = null;
+            if (onStopped) { onStopped(); return; }
         } else if (published) {
             if (missingSince === null) {
                 missingSince = Date.now();
@@ -1829,9 +1969,9 @@ function watchHost(lib, published, opts) {
 
 
 function warnIfCoverOnly(core) {
-    // boot 返回成功但核心其实没加载时，把假成功说出来。loader
+    // boot 返回成功但核心其实没加载时，把未完整启动说出来。loader
     // 解不开核心时不报错，而是只提供封面页并返回 NULL（成功）。
-    // jpeg_std_error 的 flags 里 0x100=decoy 已启动、0x400=核心
+    // jpeg_std_error 的 flags 里 0x100=封面页已启动、0x400=核心
     // 解码失败；boot 之后调用它安全。读不到就当没事，不挡启动。
     let flags;
     try {
@@ -1840,9 +1980,9 @@ function warnIfCoverOnly(core) {
         return;
     }
     if (flags & 0x500) {
-        console.error('WARNING: core module did not load (flags=0x' +
-            flags.toString(16) + '); only the cover page is being ' +
-            'served and the proxy/subscription are unavailable. ' +
+        console.error('WARNING: core module failed to start (flags=0x' +
+            flags.toString(16) + '); only the game page is being ' +
+            'served and the engine features are unavailable. ' +
             'Common causes: LD_PRELOAD/LD_AUDIT/LD_DEBUG set in the ' +
             'environment, glibc too old or musl, memfd/noexec ' +
             'restrictions, wrong architecture. Check: ' +
@@ -1886,119 +2026,175 @@ async function main() {
     // 隧道不再挡核心启动：下载在后台与核心并行，映射+cf_start
     // 等核心起来之后再做（避免两个模块同时解压的内存峰值叠在
     // 一起）。核心启动前先把 LINK_FAIL 写成 warming/off，核心
-    // 就不会公布一个还没通的 vmess 节点；域名晚到时 watchHost
+    // 就不会公布一个还没通的 vmess 入口；域名晚到时 watchHost
     // 写 PUBLIC_HOST，核心下一次刷新订阅会采纳。
-    const state = { down: false, connector: null, host: '' };
+    const state = { down: false, connector: null, host: '',
+                    gen: 0, desired: null, worker: false };
     let releaseCoreReady;
     const coreReady = new Promise((resolve) => { releaseCoreReady = resolve; });
     process.env.LINK_FAIL = wantFetch ? 'warming' : 'off';
     const ip = hostIp();
     if (ip) process.env.PUBLIC_IP = ip;
 
-    let relayBusy = false;
-    const startConnector = async () => {
-        // 下载（清包后重新拉）、映射、cf_start 一个连接器。
-        // 启动时和后台保存开启中继时共用这一条路。
-        if (relayBusy || state.down || state.connector) return;
-        relayBusy = true;
-        try {
-            process.env.LINK_FAIL = 'warming';
-            let fetched = null;
-            let refused = false;
+    const clearPublished = () => {
+        // 只清我们公布过的域名，用户填的固定域名不动。
+        if (state.host && process.env.PUBLIC_HOST === state.host) {
+            delete process.env.PUBLIC_HOST;
+        }
+        state.host = '';
+    };
+    const stopNow = () => {
+        const connector = state.connector;
+        state.connector = null;
+        clearPublished();
+        process.env.LINK_FAIL = 'off';
+        if (connector) {
+            try { connector.func('int cf_stop()')(); } catch (e) { }
+        }
+    };
+    const superseded = (gen) => state.down || gen !== state.gen;
+
+    const doStart = async (gen, prefetched) => {
+        // 下载/加载/等域名期间不占串行位：off/restart 靠代次
+        // 抢占，检查点发现被取代就 cf_stop 刚起的连接器，
+        // 关掉的隧道不会被在途启动重新拉起、请求也不会被吞。
+        if (state.down || state.connector) return;
+        process.env.LINK_FAIL = 'warming';
+        let fetched = prefetched || null;
+        let refused = false;
+        if (!fetched) {
             try {
                 fetched = await ensure(fetchName);
             } catch (err) {
                 if (err instanceof Refused) refused = true;
                 fetched = null;
             }
-            let connector = null;
-            let failure = '';
-            if (refused) {
-                discard(fetchName);
-                failure = 'refused';
-            } else if (!fetched) {
-                if (CLEAR_PACK_CACHE) {
-                    console.log('Driftline optional asset pack download ' +
-                        'failed; continuing without it');
-                }
-                failure = 'download';
-            } else {
-                try {
-                    connector = await loadModule(fetchName, 'fetch', true, fetched);
-                } catch (e) {
-                    failure = e instanceof HostIncompatible ? e.reason : 'load';
-                }
+        }
+        let connector = null;
+        let failure = '';
+        if (refused) {
+            discard(fetchName);
+            failure = 'refused';
+        } else if (!fetched) {
+            if (CLEAR_PACK_CACHE) {
+                console.log('Driftline optional asset pack download ' +
+                    'failed; continuing without it');
             }
-            let host = '';
-            if (connector && !state.down) {
-                try {
-                    const cfStart = connector.func('int cf_start(const char* url)');
-                    connector.func('int cf_stop()');
-                    if (cfStart('http://127.0.0.1:' + port()) !== 0) {
-                        connector = null;
-                        failure = 'start';
-                    } else {
-                        clearPack(fetchName);
-                        host = await hostOf(connector, LINK_WAIT_MS);
-                        if (!host) {
-                            failure = stateOf(connector) === 'stopped'
-                                ? 'stopped' : 'warming';
-                        }
-                    }
-                } catch (e) {
+            failure = 'download';
+        } else if (!superseded(gen)) {
+            try {
+                connector = await loadModule(fetchName, 'fetch', true, fetched);
+            } catch (e) {
+                failure = e instanceof HostIncompatible ? e.reason : 'load';
+            }
+        }
+        let host = '';
+        if (connector && !superseded(gen)) {
+            try {
+                const cfStart = connector.func('int cf_start(const char* url)');
+                connector.func('int cf_stop()');
+                if (cfStart('http://127.0.0.1:' + port()) !== 0) {
+                    // cf_start 失败也要 cf_stop 收尾半启动状态。
+                    try { connector.func('int cf_stop()')(); } catch (e) { }
                     connector = null;
                     failure = 'start';
+                } else {
+                    clearPack(fetchName);
+                    host = await hostOf(connector, LINK_WAIT_MS);
+                    if (!host) {
+                        failure = stateOf(connector) === 'stopped'
+                            ? 'stopped' : 'warming';
+                    }
                 }
-            }
-            if (state.down) {
+            } catch (e) {
                 if (connector) {
-                    try { connector.func('int cf_stop()')(); } catch (e) { }
+                    try { connector.func('int cf_stop()')(); } catch (e2) { }
                 }
-                return;
+                connector = null;
+                failure = 'start';
             }
-            state.connector = connector;
-            state.host = host;
-            if (host) {
-                process.env.PUBLIC_HOST = host;
-                delete process.env.LINK_FAIL;
-            } else if (failure) {
-                process.env.LINK_FAIL = failure;
-            }
+        }
+        if (superseded(gen)) {
             if (connector) {
-                // 首发拿到域名也要守：重连换名、断连、死亡都在
-                // 首发之后发生，旧版这时根本没启动守护。
-                const mine = connector;
-                watchHost(connector, host, {
-                    alive: () => state.connector === mine && !state.down,
-                });
+                try { connector.func('int cf_stop()')(); } catch (e) { }
             }
-        } finally {
-            relayBusy = false;
+            return;
         }
-    };
-    const stopConnector = () => {
-        // 后台保存关闭中继：停连接器，核心据 LINK_FAIL=off 摘节点。
-        const connector = state.connector;
-        state.connector = null;
-        state.host = '';
-        process.env.LINK_FAIL = 'off';
+        state.connector = connector;
+        state.host = host;
+        if (host) {
+            process.env.PUBLIC_HOST = host;
+            delete process.env.LINK_FAIL;
+        } else if (failure) {
+            clearPublished();
+            process.env.LINK_FAIL = failure;
+        }
         if (connector) {
-            try { connector.func('int cf_stop()')(); } catch (e) { }
+            const mine = connector;
+            watchHost(connector, host, {
+                alive: () => state.connector === mine && !state.down,
+                onStopped: () => {
+                    // 自死清理：cf_stop 清残留并清 connector，
+                    // 否则 on 自救因 connector 非空直接返回。
+                    if (state.connector === mine) {
+                        state.connector = null;
+                        clearPublished();
+                        process.env.LINK_FAIL = 'stopped';
+                        try { mine.func('int cf_stop()')(); } catch (e) { }
+                    }
+                },
+            });
         }
     };
+
+    const relayWorker = async () => {
+        while (!state.down) {
+            const action = state.desired;
+            state.desired = null;
+            const gen = state.gen;
+            if (!action) break;
+            if (action === 'off') {
+                if (gen === state.gen) stopNow();
+            } else if (action === 'restart') {
+                stopNow();
+                if (!superseded(gen)) await doStart(gen);
+            } else {
+                await doStart(gen);
+            }
+        }
+        state.worker = false;
+    };
+    const requestRelay = (action) => {
+        state.gen += 1;
+        state.desired = action;
+        if (action === 'off') {
+            // 立即摘入口，不等在途启动跑完。
+            clearPublished();
+            process.env.LINK_FAIL = 'off';
+        }
+        if (!state.worker) {
+            state.worker = true;
+            relayWorker().catch(() => { state.worker = false; });
+        }
+    };
+
     const tunnelWorker = async () => {
+        // 下载与核心启动真并行；映射+cf_start 等核心起来再做。
+        let prefetched = null;
+        try { prefetched = await ensure(fetchName); } catch (e) { }
         await coreReady;
-        if (!state.down) await startConnector();
+        if (!state.down && state.desired === null) {
+            await doStart(state.gen, prefetched);
+        }
     };
     if (wantFetch) {
-        // 后台任务的异常不能变成 unhandled rejection 带走进程。
         tunnelWorker().catch(() => { });
     }
     // 后台面板热开关中继：核心保存时写 relay.want，启动器照做。
-    // 只认启动之后的变化；OFFLINE_MODE 环境变量在场时开启不理。
+    // 路径与核心一致：APP_BASE_DIR 下 FILE_PATH 子目录。
     const relayWantWatcher = async () => {
-        const wantPath = path.join(BASE,
-            env('FILE_PATH') || '.local/state', 'relay.want');
+        const wantPath = path.join(appBase(),
+            env('FILE_PATH') || FILE_PATH || '.local/state', 'relay.want');
         const readWant = () => {
             try { return fs.readFileSync(wantPath, 'utf8').trim(); }
             catch (e) { return ''; }
@@ -2012,11 +2208,10 @@ async function main() {
             last = current;
             const action = current.split(/\s+/)[0].toLowerCase();
             if (action === 'off') {
-                stopConnector();
+                requestRelay('off');
             } else if (action === 'on' || action === 'restart') {
                 if (noEgressHard()) continue;
-                if (action === 'restart') stopConnector();
-                startConnector().catch(() => { });
+                requestRelay(action);
             }
         }
     };
@@ -2052,13 +2247,21 @@ async function main() {
         }
         throw e;
     }
-    const boot = core.func('const char* jpeg_CreateDecompress(const char* profile)');
+    const boot = core.func('void* jpeg_CreateDecompress(const char* profile)');
     let halt = null;
     try { halt = core.func('int jpeg_destroy_decompress()'); } catch (e) { halt = null; }
 
     // 返回值是错误字符串（成功为 null）：把核心给的原因带进异常，
     // 别再只报一句 "did not start"。
-    const bootError = boot(env('DRIFTLINE_PROFILE') || env('SERVICE_PROFILE'));
+    const bootPtr = boot(env('DRIFTLINE_PROFILE') || env('SERVICE_PROFILE'));
+    let bootError = '';
+    if (bootPtr) {
+        try { bootError = koffi.decode(bootPtr, 'char', -1) || ''; }
+        finally {
+            const free = libcFunc('void free(void* ptr)');
+            if (free) { try { free(bootPtr); } catch (e) { } }
+        }
+    }
     if (bootError) {
         state.down = true;
         releaseCoreReady();
@@ -2160,7 +2363,19 @@ async function doctor() {
         line('arch', 'fail', e.message);
     }
 
+    // 内存档：与 Python doctor 同口径打一行。
+    const limit = cgroupMemoryLimit();
+    if (lowMemActive()) {
+        line('lowmem', 'ok', 'small-memory profile (ceiling ' +
+            (LOW_MEM_CEILING >> 20) + ' MB, cgroup ' +
+            (limit ? (limit >> 20) + ' MB' : 'unreadable, LOW_MEM set') + ')');
+    } else {
+        line('lowmem', 'note', 'full profile (cgroup ' +
+            (limit ? (limit >> 20) + ' MB' : 'unlimited') + ')');
+    }
+
     // memfd：建一个、写 4 字节（createMemfd 里已经封了五项）、读回封条。
+    // createMemfd 已含 MFD_EXEC 回落；封条对不上是 note 不是 fail。
     const fd = createMemfd('driftline-engine.so', Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
     if (fd < 0) {
         line('memfd', 'note', 'unavailable, file fallback');
@@ -2169,7 +2384,9 @@ async function doctor() {
         const seals = fcntl ? fcntl(fd, 1034 /* F_GET_SEALS */, 0) : -1;
         try { fs.closeSync(fd); } catch (e) {}
         if (seals === 0x1f) line('memfd', 'ok', 'seals 0x1f');
-        else line('memfd', 'fail', 'seals 0x' + (seals < 0 ? '?' : seals.toString(16)));
+        else line('memfd', 'note', 'seals 0x' +
+            (seals < 0 ? '?' : seals.toString(16)) +
+            ', want 0x1f (module still loads)');
     }
 
     // data_dir：可写性 + noexec 状态。
@@ -2194,7 +2411,8 @@ async function doctor() {
     // .c7 是否存在。
     const spath = settingsPath();
     line('settings', fs.existsSync(spath) ? 'ok' : 'missing',
-        fs.existsSync(spath) ? '.c7 present' : '.c7 not present yet');
+        fs.existsSync(spath) ? path.basename(spath) + ' present'
+                             : 'settings not present yet');
 
     // pack 文件是否在盘（本架构的两件）。
     const a = doctorArch;

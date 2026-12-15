@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Browser presence socket (/api/presence), its own route: the
@@ -38,12 +39,16 @@ const presenceWSPing = 30 * time.Second
 // refreshing that session is what makes the online count a union
 // instead of max(sessions, sockets): a socket-only browser is in
 // the session set, a page+socket browser is in it once.
-func presenceSessionKey(req *requestHead) string {
+func (s *runtimeState) presenceSessionKey(req *requestHead) string {
 	if id := sessionCookieFromRequest(req); id != "" {
 		return "c:" + id
 	}
+	// clientRateKey buckets tunnel arrivals by CF-Connecting-IP
+	// (only when the request really came through the tunnel):
+	// keying on req.remote alone put every tunnel visitor in
+	// one loopback bucket.
 	if req.remote != "" {
-		return clientKeyAddr(req.remote)
+		return s.clientRateKey(req)
 	}
 	return ""
 }
@@ -73,17 +78,91 @@ func presenceOriginOK(req *requestHead) bool {
 	return strings.EqualFold(rest, host)
 }
 
-// presenceReserve atomically checks capacity and counts the
-// socket. The old check-then-join let a concurrent burst all
-// pass the gate before any of them was counted.
+// presenceReserve is the keyless form (each socket its own
+// pilot), kept for callers without a session key.
 func (st *driftlineState) presenceReserve() bool {
+	return st.presenceReserveKey("", "")
+}
+
+const (
+	presenceMaxPerKey  = 8   // tabs per browser
+	presenceMaxPerIP   = 64  // sockets per client address (NAT-safe)
+	presenceMaxSockets = 256 // global presence socket budget
+)
+
+// presenceReserveKey atomically checks capacity and counts the
+// socket under its lobby session key. A browser already counted
+// (another tab) is admitted even when the room is full -- it
+// adds no pilot -- subject to per-key/per-IP socket caps so one
+// source cannot spend the whole socket budget. A new key is
+// admitted only below capacity. Presence never blocks the
+// relay gate (see relayReserve), so unauthenticated presence
+// cannot 503 the tunnel node.
+func (st *driftlineState) presenceReserveKey(key, ipKey string) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.playersOnlineLocked(time.Now()) >= driftlineCapacity {
+	if st.presenceKeys == nil {
+		st.presenceKeys = map[string]int{}
+	}
+	if st.presenceIPs == nil {
+		st.presenceIPs = map[string]int{}
+	}
+	if key != "" && st.presenceKeys[key] >= presenceMaxPerKey {
+		return false
+	}
+	if ipKey != "" && st.presenceIPs[ipKey] >= presenceMaxPerIP {
+		return false
+	}
+	if st.joinedSockets-st.relaySockets >= presenceMaxSockets {
+		return false
+	}
+	already := key != "" && st.presenceKeys[key] > 0
+	if !already && key != "" {
+		// Own lobby session already occupies a pilot slot; the
+		// socket adds none, so a full room must not refuse it.
+		if seen, ok := st.sessions[key]; ok &&
+			time.Since(seen) <= driftlineSessionTTL {
+			already = true
+		}
+	}
+	if !already && st.countLocked(time.Now(), true) >= driftlineCapacity {
 		return false
 	}
 	st.joinedSockets++
+	if key == "" {
+		st.presenceAnon++
+	} else {
+		st.presenceKeys[key]++
+	}
+	if ipKey != "" {
+		st.presenceIPs[ipKey]++
+	}
 	return true
+}
+
+// presenceLeft releases one presenceReserveKey admission.
+func (st *driftlineState) presenceLeft(key, ipKey string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.joinedSockets > 0 {
+		st.joinedSockets--
+	}
+	if key == "" {
+		if st.presenceAnon > 0 {
+			st.presenceAnon--
+		}
+	} else if st.presenceKeys[key] <= 1 {
+		delete(st.presenceKeys, key)
+	} else {
+		st.presenceKeys[key]--
+	}
+	if ipKey != "" {
+		if st.presenceIPs[ipKey] <= 1 {
+			delete(st.presenceIPs, ipKey)
+		} else {
+			st.presenceIPs[ipKey]--
+		}
+	}
 }
 
 // isPresenceUpgrade reports whether req is a WebSocket upgrade aimed
@@ -143,7 +222,12 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		return
 	}
 	st := s.driftState()
-	if !st.presenceReserve() {
+	skey := s.presenceSessionKey(req)
+	ipKey := ""
+	if req.remote != "" {
+		ipKey = s.clientRateKey(req)
+	}
+	if !st.presenceReserveKey(skey, ipKey) {
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = writeResponse(bw, req, 503, jsonContent,
 			[]byte(`{"error":"room full","capacity":`+
@@ -154,7 +238,7 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		return
 	}
 	// The reservation is the join count; release it on every exit.
-	defer st.socketLeft()
+	defer st.presenceLeft(skey, ipKey)
 
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	head := "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -187,10 +271,15 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	// presenceSessionKey). A cookie socket retires the address
 	// entry its first cookieless page load created, exactly like
 	// the game-page route, so one browser is never two pilots.
-	skey := presenceSessionKey(req)
 	if skey != "" {
-		if strings.HasPrefix(skey, "c:") && req.remote != "" {
+		if req.remote != "" {
+			// Retire the address-keyed entry the first cookieless
+			// page load created (loopback bucket behind the
+			// tunnel included), so one browser is one pilot.
 			st.forgetSession(clientKeyAddr(req.remote))
+			if ipKey != "" && ipKey != skey {
+				st.forgetSession(ipKey)
+			}
 		}
 		st.touchSession(skey, true)
 	}
@@ -231,11 +320,27 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", 101)
 	}
 
+	fragmenting := false
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(presenceWSIdle))
-		opcode, payload, err := readWSFrame(br)
+		opcode, payload, fin, err := readWSFrameFin(br)
 		if err != nil {
 			return
+		}
+		// Fragmentation state machine: a continuation without a
+		// start, or a new data frame mid-message, ends the
+		// socket (control frames may interleave legally).
+		switch {
+		case opcode == 0 && !fragmenting:
+			return
+		case (opcode == 1 || opcode == 2) && fragmenting:
+			return
+		case opcode == 1 && fin && !utf8.Valid(payload):
+			return // text messages must be valid UTF-8
+		case opcode == 1 || opcode == 2:
+			fragmenting = !fin
+		case opcode == 0 && fin:
+			fragmenting = false
 		}
 		switch opcode {
 		case 8: // close: echo once, then end
@@ -259,13 +364,22 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	}
 }
 
-// readWSFrame reads one client frame (masked, per RFC 6455) and
-// returns its opcode and unmasked payload. Payloads are capped; an
-// oversized or unmasked frame ends the socket.
+// readWSFrame reads one client frame; see readWSFrameFin.
 func readWSFrame(br *bufio.Reader) (int, []byte, error) {
+	opcode, payload, _, err := readWSFrameFin(br)
+	return opcode, payload, err
+}
+
+// readWSFrameFin reads one client frame (masked, per RFC 6455)
+// and returns its opcode, unmasked payload and FIN bit.
+// Payloads are capped; a malformed frame ends the socket:
+// unmasked, RSV bits, non-minimal length encoding, fragmented
+// or oversized control frames, 1-byte close payloads and
+// reserved close codes are all rejected.
+func readWSFrameFin(br *bufio.Reader) (int, []byte, bool, error) {
 	var head [2]byte
 	if _, err := io.ReadFull(br, head[:]); err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	fin := head[0]&0x80 != 0
 	rsv := head[0] & 0x70
@@ -276,41 +390,63 @@ func readWSFrame(br *bufio.Reader) (int, []byte, error) {
 	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(br, ext[:]); err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
 		}
 		length = int64(binary.BigEndian.Uint16(ext[:]))
+		if length < 126 {
+			return 0, nil, false, io.ErrUnexpectedEOF // non-minimal
+		}
 	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(br, ext[:]); err != nil {
-			return 0, nil, err
+			return 0, nil, false, err
+		}
+		if ext[0]&0x80 != 0 {
+			return 0, nil, false, io.ErrUnexpectedEOF // MSB must be 0
 		}
 		length = int64(binary.BigEndian.Uint64(ext[:]))
+		if length < 65536 {
+			return 0, nil, false, io.ErrUnexpectedEOF // non-minimal
+		}
 	}
 	switch opcode {
 	case 0, 1, 2, 8, 9, 10:
 	default:
-		return 0, nil, io.ErrUnexpectedEOF
+		return 0, nil, false, io.ErrUnexpectedEOF
 	}
 	// Control frames are never fragmented and carry at most
-	// 125 bytes (RFC 6455 §5.5); RSV bits need a negotiated
+	// 125 bytes (RFC 6455 \u00a75.5); RSV bits need a negotiated
 	// extension, which this socket never negotiates.
 	if !masked || rsv != 0 || length < 0 || length > 64<<10 ||
 		(opcode >= 8 && (!fin || length > 125)) ||
 		(opcode == 8 && length == 1) {
-		return 0, nil, io.ErrUnexpectedEOF
+		return 0, nil, false, io.ErrUnexpectedEOF
 	}
 	var mask [4]byte
 	if _, err := io.ReadFull(br, mask[:]); err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(br, payload); err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 	for i := range payload {
 		payload[i] ^= mask[i%4]
 	}
-	return opcode, payload, nil
+	if opcode == 8 && length >= 2 {
+		code := int(binary.BigEndian.Uint16(payload[:2]))
+		// Reserved/invalid close codes (1004, 1005, 1006, 1015,
+		// <1000, 1016-2999 unassigned ranges we do not accept).
+		if code < 1000 || code == 1004 || code == 1005 ||
+			code == 1006 || code == 1015 ||
+			(code >= 1016 && code < 3000) || code >= 5000 {
+			return 0, nil, false, io.ErrUnexpectedEOF
+		}
+		if !utf8.Valid(payload[2:]) {
+			return 0, nil, false, io.ErrUnexpectedEOF
+		}
+	}
+	return opcode, payload, fin, nil
 }
 
 // writeWSFrame writes one unmasked server frame with a short payload

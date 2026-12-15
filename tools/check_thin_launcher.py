@@ -22,7 +22,21 @@ SENSITIVE = ("unseal", "mallopt", "LD_PRELOAD",
              "机密", "节点", "classic", "干净引擎", "接管", "掩护",
              "隐藏核心", "核心解码", "假成功", "jpeg_", "ENGINE_THIN",
              # 双层话语门禁（巡逻猫图鉴第一局）：内部形态词不进启动器。
-             "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板")
+             "骨架", "实服", "薄形", "双运行时", "128MB 面板", "128 MB 面板",
+             # 控制台朴素化裁定（2026-12-15）点名及同族自报词：
+             # thin/offline 全禁，classic 走下方 SELF_REPORT 同表。
+             "多路复用", "伪装", "猫鼠", "站长台", "源站不暴露",
+             "直连回潮", "隧道隧道")
+
+# classic 自报词表（bug-hunt4 第16队）：classic 合法持有机密变量与
+# 完整逻辑，SENSITIVE 全表不适用；但注释/文案里的掩护层自述
+# （decoy/假成功/复活/站长台/多路复用等）同样不许出现——启动器
+# 文件玩家与巡查都能读。jpeg_ 是 classic 合法 ABI 符号名，不入表。
+SELF_REPORT = ("狸猫换太子", "复活", "decoy", "cover only",
+               "did not load", "机密", "干净引擎", "掩护", "隐藏核心",
+               "核心解码", "假成功", "骨架", "实服", "薄形", "双运行时",
+               "多路复用", "伪装", "猫鼠", "站长台", "源站不暴露",
+               "直连回潮", "隧道隧道")
 
 
 # 行数上限按实测+余量定（2026-12-14 裁定）：python thin 三仓实测
@@ -45,10 +59,14 @@ THIN_LINE_LIMIT = {"python": 880, "node": 820}
 # <=162；offline py <=16557 B/1 行/1407，node <=13568 B/0 行/
 # 117。上限按基线加小额余量定（py thin 字节 32KB 为天花板），
 # 再涨须重新归因，不许只改数字放行。
+# 2026-12-15 集成交接归因：thin/offline 状态路径与引擎
+# APP_BASE_DIR 对齐（STATE_BASE 定义+写回 environ+路径替换，
+# 每文件约 +200B），node thin 34816->35328、offline py
+# 26624->27136；防膨胀意图不变，再涨仍须重新归因。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
     ("thin", "python"): (40960, 2, 1748),
-    ("thin", "node"): (34816, 2, 256),
-    ("offline", "python"): (26624, 2, 1748),
+    ("thin", "node"): (35328, 2, 256),
+    ("offline", "python"): (27136, 2, 1748),
     ("offline", "node"): (24576, 2, 256),
 }
 
@@ -204,6 +222,9 @@ def main():
               "%d lines" % lines)
         check_size("thin", lang, thin)
         check("%s thin differs from classic" % lang, thin != classic)
+        for word in SELF_REPORT:
+            check("%s classic has no self-report %s" % (lang, word),
+                  word not in classic)
         # memfd whitelist: exactly the engine content-pack load
         # form (one create call naming the plugin), nothing else.
         n_memfd = thin.count("memfd_create")

@@ -212,6 +212,11 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	if reachWebhookActive(s) {
 		b.WriteString(`<p class="muted">接收服务：运行中</p>`)
 	}
+	// Heartbeat status line: previously computed but never
+	// rendered (dead code), so a bind failure or UDP_GAME=0
+	// was invisible in the console.
+	fmt.Fprintf(&b, `<p class="muted">%s</p>`,
+		html.EscapeString(s.udpHeartbeatStatus()))
 	b.WriteString(`</div>`)
 
 	// --- header badges ---
@@ -426,6 +431,13 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 	resultTitle, resultBody, resultLoc := "已应用", "正在返回…", base+"?saved=1"
 	switch action {
 	case "node":
+		// Serialise with whole-form adminSave (adminSaveMu):
+		// persist alone was serialised, but node persist ->
+		// applyForm could interleave a form save's
+		// read-current -> persist -> apply and invert the
+		// persisted switch against the live form.
+		adminSaveMu.Lock()
+		defer adminSaveMu.Unlock()
 		key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 		if key == "" || s.envManaged(key) {
 			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
@@ -514,6 +526,8 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			return reject(400, "重启对象不合法，未执行。")
 		}
 	case "confirm-egress":
+		adminSaveMu.Lock()
+		defer adminSaveMu.Unlock()
 		if s.envManaged("NODE_HOST") {
 			return reject(409, "NODE_HOST 由环境变量接管，控制台改不动，未保存。")
 		}

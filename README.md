@@ -448,7 +448,7 @@ python3 app.py
 | 隧道模块 | `fetch-x86.bin` / `fetch-arm.bin` | 同一套封法；`PYKIT_NO_EGRESS=1` 时完全不拉取 |
 
 **启动器只认识一个外部地址**：`atryhk/edge-kit-xl` 的 `pykit/assets/lib/`。
-产物存在那里，由 release job 的 `tools/publish_pack.py` 从构建仓库同步过去：它把四个产物与 `default.c7` 推到 `pykit/assets/lib/`，并把每份文件的 sha256 写进 `pykit/assets/assets.json`（`tools/publish_pack.py:55、92`，由 `main.yml:1202-1213` 的 Publish 步骤调用；`EDGE_TOKEN` 为空时 Publish 步骤直接失败退出（M7），不会静默跳过、启动器也不会悄悄继续拉旧包——失败本身就是信号）。
+产物存在那里，由 release job 的 `tools/publish_pack.py` 从构建仓库同步过去：产物与 `default.c7` 推到 `pykit/assets/lib/`，每份文件的 sha256 写进 `pykit/assets/assets.json`。`EDGE_TOKEN` 为空时 Publish 步骤直接失败退出并写 CI summary，不会静默跳过让启动器悄悄继续拉旧包——失败本身就是信号。清单签名口径见 `tools/signing_policy.json`：当前为声明式空钥期（`unsigned-declared`，未签名发布会在 summary 明示）；设 `MANIFEST_SIGNING_KEY` 时须同批把策略改为 `required` 并把公钥填进启动器 `UPDATE_KEYS`，pack 一旦已签、钥再缺失即拒发，绝不静默降级，陈旧 `.sig` 随未签名发布一并删除。
 启动器下载时按 `assets.json` 校验 sha256：每次启动最多拉一次 `assets.json`（与模块同一仓库），对刚下载到的包算 sha256 比对；对不上就丢弃、刷新一次元数据再重下一遍，两次都不对就失败，不把可疑的包写进磁盘；密封配置（`.c7`）对不上则当没拿到。元数据拉不到、或里面没有这一项时按旧行为继续（只在 DEBUG 下记录）。能防的是传输损坏、CDN 新旧包混着、下载了一半的文件；防不住发布仓库本身被改——能换包的人也能换 `assets.json`，校验只是第二道关，不是信任根。
 启动器永远不会知道构建它的仓库叫什么——名字一旦写进启动器，那东西就是
 上传上去、谁都能 `strings` 的。

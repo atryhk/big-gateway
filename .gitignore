@@ -21,7 +21,6 @@ cache.db
 
 # node
 node_modules/
-package-lock.json
 
 # misc
 __pycache__/
@@ -65,3 +64,7 @@ module-master.c7
 tools/manifest_signing_key*.b64
 .env
 *.pem
+# 签名种子/私钥文件永不入仓（gen_release_key.py 产物只进 CI secret）
+release-seed*.txt
+*signing-seed*
+*.p12

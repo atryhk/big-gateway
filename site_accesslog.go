@@ -49,12 +49,32 @@ const (
 var driftlineKnownPaths = map[string]bool{
 	"/": true, "/leaderboard": true, "/about": true,
 	"/media": true, "/spectate": true, "/api/spectate": true,
-	"/gallery": true,
+	"/gallery":    true,
 	"/api/status": true, "/api/rooms": true, "/api/leaderboard": true,
 	"/api/assets": true,
 	"/api/score":  true, "/health": true, "/healthz": true, "/ping": true,
 	"/favicon.ico": true, "/robots.txt": true, "/ws": true,
-	"/api/presence": true,
+	"/api/presence":     true,
+	"/assets/arena.css": true, "/assets/arena.js": true,
+	"/assets/game.css": true, "/assets/game.js": true,
+	"/assets/arena.json": true,
+}
+
+// driftlineLogPath normalises a cover subpath to the known route
+// it belongs to, so gallery pages/pictures and media subpaths
+// appear in the access log (as their parent route only -- the
+// slug, item id and query never reach the console). Unknown
+// paths stay unlogged.
+func driftlineLogPath(path string) string {
+	if driftlineKnownPaths[path] {
+		return path
+	}
+	for _, prefix := range []string{"/gallery/", "/media/"} {
+		if strings.HasPrefix(path, prefix) {
+			return strings.TrimSuffix(prefix, "/")
+		}
+	}
+	return ""
 }
 
 // driftlineKnownMethods is the access-log method allowlist.
@@ -233,7 +253,8 @@ func (l *coverLogger) budgeted(budget *logBudget, msg []byte) {
 // <status>" -- when every field is allowlisted, under the access
 // budget. Anything else (an unknown route above all) is never logged.
 func (s *runtimeState) logAccessLine(ip, method, path string, status int) {
-	if !driftlineKnownMethods[method] || !driftlineKnownPaths[path] ||
+	path = driftlineLogPath(path)
+	if !driftlineKnownMethods[method] || path == "" ||
 		!driftlineKnownStatuses[status] {
 		return
 	}
@@ -258,7 +279,8 @@ func (s *runtimeState) logAccessLine(ip, method, path string, status int) {
 // logAccessLineQuad is logAccessLine for a peer already known to be
 // a canonical dotted quad, allowlists included.
 func (s *runtimeState) logAccessLineQuad(quad, method, path string, status int) {
-	if !driftlineKnownMethods[method] || !driftlineKnownPaths[path] ||
+	path = driftlineLogPath(path)
+	if !driftlineKnownMethods[method] || path == "" ||
 		!driftlineKnownStatuses[status] {
 		return
 	}

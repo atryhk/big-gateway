@@ -194,6 +194,19 @@ func (st *driftlineState) allowScore(key string) bool {
 	now := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if _, known := st.scoreHits[key]; !known && len(st.scoreHits) >= 4096 {
+		// Hard cap: pruning only expired entries let a flood of
+		// fresh keys inside one window grow the table without
+		// bound. New keys are refused until entries expire.
+		for k, v := range st.scoreHits {
+			if len(v) == 0 || now.Sub(v[len(v)-1]) >= driftlineScoreWindow {
+				delete(st.scoreHits, k)
+			}
+		}
+		if len(st.scoreHits) >= 4096 {
+			return false
+		}
+	}
 	hits := st.scoreHits[key][:0]
 	for _, at := range st.scoreHits[key] {
 		if now.Sub(at) < driftlineScoreWindow {

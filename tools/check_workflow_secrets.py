@@ -1,61 +1,227 @@
 #!/usr/bin/env python3
-"""构建流水线秘密门禁（bug-hunt P0-1）。
+"""构建流水线秘密门禁（YAML 解析 + 白名单，bug-hunt4 第14队）。
 
-workflow_dispatch 输入会编译进产物、随公开 pack 发布、且在 run
-页面可见，所以秘密（隧道凭据、TG token、订阅 token、任意高级
-JSON）绝不许做 dispatch 输入；release job 只许 push 事件发布，
-手动定制构建只留 artifact。顶层权限只读，写权限只给 release。
+旧版是正则扫 main.yml 一份文件：引号键、流式映射、换个同义名、
+把输入挪到 launcher.yml、write-all、secrets: inherit 等七路都能
+绕过，等于假保证。本版把两个 workflow 都按 YAML 解析，只放行
+白名单内的形态，其余一律拒绝：
+
+  * workflow_dispatch 输入：只许白名单名字+类型（自由文本只许
+    argo_domain/sub_path，且运行时由 validate_dispatch_inputs.py
+    做凭据形校验）；多一个输入、改类型、给默认值塞凭据形值都拒。
+  * secrets 引用：只许 EDGE_TOKEN/MANIFEST_SIGNING_KEY 出现在
+    release/publish job、GH_TOKEN/GITHUB_TOKEN 出现在 release；
+    secrets: inherit 与复用 workflow（jobs.*.uses）全拒。
+  * 权限：顶层只许 contents: read（或更严的空）；contents: write
+    只许 release/publish job；write-all 与其他 write 权限全拒。
+  * release/publish job 必须限定 push 事件（手动构建只留
+    artifact，绝不覆盖公开 pack）。
+  * checkout 必须 persist-credentials: false（令牌不落 .git/config
+    给后续步骤/产物捡）。
+  * pull_request_target 全拒；actions 引用必须 SHA 钉版。
 
 Run: python3 tools/check_workflow_secrets.py
+自测: python3 -m unittest tools.test_check_workflow_secrets
 """
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MAIN = os.path.join(ROOT, ".github", "workflows", "main.yml")
+WORKFLOWS = ("main.yml", "launcher.yml")
 
-# 名字里带这些词的 dispatch 输入一律拒绝（宁可误拦改名，不可泄密）。
-SECRET_WORDS = ("token", "secret", "auth", "password", "passwd",
-                "credential", "chat_id", "advanced", "api_key", "apikey")
+# dispatch 输入白名单：名字 -> 允许的 type。自由文本（string）只许
+# 这两个非秘密项；其余必须是 boolean/choice 这类选不进凭据的形态。
+ALLOWED_INPUTS = {
+    "enable_argo": {"boolean"},
+    "argo_domain": {"string"},
+    "argo_protocol": {"choice"},
+    "sub_path": {"string"},
+    "hard_literals": {"boolean"},
+}
+# secrets 白名单：名字 -> 允许出现的 job 名集合。
+ALLOWED_SECRETS = {
+    "EDGE_TOKEN": {"release", "publish"},
+    "MANIFEST_SIGNING_KEY": {"release", "publish"},
+    "GH_TOKEN": {"release"},
+    "GITHUB_TOKEN": {"release"},
+}
+PUBLISH_JOBS = {"release", "publish"}
+# 只认 GitHub 表达式形态：secrets.NAME（大写名），不误伤
+# check_workflow_secrets.py 文件名、Python secrets 模块、
+# steps.secrets.outputs 这类同名片段。
+SECRET_REF = re.compile(r"(?<![\w.])secrets\.([A-Z][A-Z0-9_]*)")
+INPUT_REF = re.compile(
+    r"(?<![\w.])(?:github\.event\.)?inputs\.([A-Za-z0-9_]+)")
+# 默认值/自由文本里的凭据形：与 check_binary_hygiene 同族，宁误拦。
+CREDENTIAL_SHAPES = (
+    re.compile(r"[0-9]{8,10}:[A-Za-z0-9_-]{35}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+)
 
 
-def dispatch_inputs(text):
-    m = re.search(r"^  workflow_dispatch:\n(.*?)^\S", text,
-                  re.M | re.S)
-    if not m:
-        return []
-    return re.findall(r"^      ([A-Za-z0-9_]+):\s*$", m.group(1), re.M)
+def _strings(node):
+    """递归产出 YAML 树里的所有字符串（键和值）。"""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from _strings(key)
+            yield from _strings(value)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _strings(item)
+
+
+def _triggers(doc):
+    # PyYAML 把裸键 on 解析成 True。
+    trig = doc.get("on", doc.get(True)) if isinstance(doc, dict) else None
+    if isinstance(trig, str):
+        return {trig: None}
+    if isinstance(trig, list):
+        return {name: None for name in trig}
+    return trig or {}
+
+
+def check_doc(name, doc):
+    """一份 workflow 的违规清单（空=过）。"""
+    fails = []
+    if not isinstance(doc, dict):
+        return ["%s: 顶层不是映射" % name]
+    trig = _triggers(doc)
+    if "pull_request_target" in trig:
+        fails.append("%s: pull_request_target 禁止（秘密上下文跑外部代码）"
+                     % name)
+    # dispatch 输入白名单。
+    dispatch = trig.get("workflow_dispatch") or {}
+    inputs = dispatch.get("inputs") or {} if isinstance(dispatch, dict) else {}
+    if not isinstance(inputs, dict):
+        fails.append("%s: workflow_dispatch.inputs 不是映射" % name)
+        inputs = {}
+    for iname, spec in inputs.items():
+        spec = spec or {}
+        if iname not in ALLOWED_INPUTS:
+            fails.append("%s: dispatch 输入 %s 不在白名单（秘密只许面板"
+                         "环境变量/控制台，绝不编译进公开产物）"
+                         % (name, iname))
+            continue
+        itype = spec.get("type", "string")
+        if itype not in ALLOWED_INPUTS[iname]:
+            fails.append("%s: dispatch 输入 %s 类型 %s 不在白名单 %s"
+                         % (name, iname, itype, sorted(ALLOWED_INPUTS[iname])))
+        default = spec.get("default")
+        if isinstance(default, str) and any(
+                shape.search(default) for shape in CREDENTIAL_SHAPES):
+            fails.append("%s: dispatch 输入 %s 的默认值是凭据形" % (name, iname))
+        for option in spec.get("options") or []:
+            if isinstance(option, str) and any(
+                    shape.search(option) for shape in CREDENTIAL_SHAPES):
+                fails.append("%s: dispatch 输入 %s 的选项是凭据形"
+                             % (name, iname))
+    # 顶层权限只读。
+    top_perm = doc.get("permissions")
+    if top_perm is not None and top_perm != {"contents": "read"} \
+            and top_perm != {} and top_perm != "read-all":
+        fails.append("%s: 顶层 permissions 必须是 contents: read，实际 %r"
+                     % (name, top_perm))
+    jobs = doc.get("jobs") or {}
+    if not isinstance(jobs, dict) or not jobs:
+        fails.append("%s: 没有 jobs" % name)
+        return fails
+    for job_name, job in jobs.items():
+        job = job or {}
+        if "uses" in job:
+            fails.append("%s: job %s 是复用 workflow（uses），不在白名单"
+                         % (name, job_name))
+        if job.get("secrets") == "inherit" or isinstance(
+                job.get("secrets"), dict):
+            fails.append("%s: job %s 传 secrets 给复用 workflow，禁止"
+                         % (name, job_name))
+        perm = job.get("permissions")
+        if perm == "write-all":
+            fails.append("%s: job %s permissions: write-all 禁止"
+                         % (name, job_name))
+        elif isinstance(perm, dict):
+            for scope, level in perm.items():
+                if level != "write":
+                    continue
+                if not (scope == "contents" and job_name in PUBLISH_JOBS):
+                    fails.append("%s: job %s 的 %s: write 不在白名单"
+                                 % (name, job_name, scope))
+        elif perm is not None and perm != "read-all":
+            fails.append("%s: job %s permissions 形态 %r 不在白名单"
+                         % (name, job_name, perm))
+        if job_name in PUBLISH_JOBS:
+            cond = str(job.get("if") or "")
+            if "github.event_name == 'push'" not in cond \
+                    and 'github.event_name == "push"' not in cond:
+                fails.append("%s: %s job 未限定 push 事件：手动构建会"
+                             "覆盖公开 pack" % (name, job_name))
+        # secrets / inputs 引用白名单（扫 job 全树字符串）。
+        for text in _strings(job):
+            for secret in SECRET_REF.findall(text):
+                allowed = ALLOWED_SECRETS.get(secret)
+                if allowed is None:
+                    fails.append("%s: job %s 引用未白名单 secret %s"
+                                 % (name, job_name, secret))
+                elif job_name not in allowed:
+                    fails.append("%s: secret %s 只许出现在 %s，实际在 %s"
+                                 % (name, secret, sorted(allowed), job_name))
+            for iname in INPUT_REF.findall(text):
+                if iname not in ALLOWED_INPUTS:
+                    fails.append("%s: job %s 引用未白名单输入 inputs.%s"
+                                 % (name, job_name, iname))
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "")
+            if uses:
+                if not re.search(r"@[0-9a-f]{40}$", uses):
+                    fails.append("%s: job %s 的 uses %s 未 SHA 钉版"
+                                 % (name, job_name, uses))
+                if "actions/checkout@" in uses:
+                    with_ = step.get("with") or {}
+                    if with_.get("persist-credentials") is not False:
+                        fails.append(
+                            "%s: job %s 的 checkout 缺 "
+                            "persist-credentials: false" % (name, job_name))
+    # workflow 级 env/默认里也不许藏 secret 引用。
+    for key in ("env", "defaults", "concurrency"):
+        for text in _strings(doc.get(key)):
+            for secret in SECRET_REF.findall(text):
+                fails.append("%s: 顶层 %s 引用 secret %s，禁止"
+                             % (name, key, secret))
+    return fails
+
+
+def load_docs(root=ROOT):
+    import yaml
+    docs = {}
+    for name in WORKFLOWS:
+        with open(os.path.join(root, ".github", "workflows", name),
+                  encoding="utf-8") as fh:
+            docs[name] = yaml.safe_load(fh)
+    return docs
 
 
 def main():
-    text = open(MAIN, encoding="utf-8").read()
     fails = []
-    for name in dispatch_inputs(text):
-        low = name.lower()
-        if any(w in low for w in SECRET_WORDS):
-            fails.append("dispatch 输入 %s 疑似秘密：秘密只许面板环境"
-                         "变量/控制台，绝不编译进公开产物" % name)
-    # release/publish job 必须认 push 事件。
-    idx = max(text.find("\n  release:"), text.find("\n  publish:"))
-    if idx < 0:
-        fails.append("找不到 release/publish job")
-        rel = ""
-    else:
-        rel = text[idx:]
-    if "github.event_name == 'push'" not in rel:
-        fails.append("release job 未限定 push 事件：手动构建会覆盖公开 pack")
-    # 顶层权限只读；contents: write 只许出现在 release job 段内。
-    head = text[:text.index("\njobs:")]
-    if re.search(r"^permissions:\n  contents: write", head, re.M):
-        fails.append("顶层 permissions 是 contents: write，应为 read")
-    if text.count("contents: write") != rel.count("contents: write"):
-        fails.append("contents: write 出现在 release job 之外")
-    for f in fails:
-        print("FAIL:", f)
+    for name, doc in load_docs().items():
+        fails += check_doc(name, doc)
+    # main.yml 必须有发布 job 且认 push（check_doc 已查条件，这里查存在）。
+    main_jobs = (load_docs()["main.yml"] or {}).get("jobs") or {}
+    if not (PUBLISH_JOBS & set(main_jobs)):
+        fails.append("main.yml: 找不到 release/publish job")
+    for fail in fails:
+        print("FAIL:", fail)
     if fails:
         return 1
-    print("PASS: dispatch 无秘密输入、release 只认 push、写权限只在 release")
+    print("PASS: dispatch 输入/secrets/权限白名单、release 只认 push、"
+          "checkout 不留凭据、actions SHA 钉版")
     return 0
 
 
