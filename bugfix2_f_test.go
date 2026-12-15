@@ -83,19 +83,31 @@ func TestRotationEscapeHatchFreshPanelToken(t *testing.T) {
 	}
 }
 
-// A failed alert send releases the debounce stamp so the next hit
-// re-alerts; a newer stamp is never clobbered.
-func TestHoneypotAlertFailureReleasesDebounce(t *testing.T) {
+// A failed alert send keeps the debounce stamp: rolling it back
+// let the next hit re-alert immediately and duplicate a card
+// whose delivery was merely ambiguous. The failed alert retries
+// from the pending queue after a backoff instead.
+func TestHoneypotAlertFailureKeepsDebounce(t *testing.T) {
+	resetHoneypotAlertGate()
+	t.Cleanup(resetHoneypotAlertGate)
 	s := &runtimeState{}
 	stamp := time.Now()
 	s.lastHoneypotAlert = stamp
-	s.honeypotAlertFailed(stamp.Add(-time.Minute))
+	honeypotAlertGate.Lock()
+	honeypotAlertGate.last = stamp
+	honeypotAlertGate.inFlight = true
+	honeypotAlertGate.Unlock()
+	s.honeypotAlertFailed(stamp, 2)
 	if !s.lastHoneypotAlert.Equal(stamp) {
-		t.Fatal("stale failure clobbered a newer alert stamp")
+		t.Fatal("failed send clobbered the alert stamp")
 	}
-	s.honeypotAlertFailed(stamp)
-	if !s.lastHoneypotAlert.IsZero() {
-		t.Fatal("failed send kept the debounce stamp: alarm lost")
+	honeypotAlertGate.Lock()
+	defer honeypotAlertGate.Unlock()
+	if !honeypotAlertGate.last.Equal(stamp) {
+		t.Fatal("failed send released the shared debounce stamp")
+	}
+	if honeypotAlertGate.inFlight {
+		t.Fatal("failed send left the alert slot in flight")
 	}
 }
 

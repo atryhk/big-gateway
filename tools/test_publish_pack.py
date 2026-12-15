@@ -89,5 +89,63 @@ class PublishPackTest(unittest.TestCase):
             self.assertTrue(pp.previously_signed(work))
 
 
+class MissingTokenPolicyTest(unittest.TestCase):
+    """缺 EDGE_TOKEN 口径门禁（小/大/合三仓同一文件）。
+
+    小/大：workflow ::warning:: + ❌ summary 声明 pack 未更新需手动
+    同步，步骤 exit 0 不拖红 Build；有 token 发布失败仍 exit 1。
+    合影：fail-closed 警告跳过保持（ready=false / exit 0、不发布）。
+    publish 脚本直跑缺 token 三仓都拒发 exit 2，不假装成功。
+    """
+
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        for key in ("MANIFEST_SIGNING_KEY", "REQUIRE_SIGNING",
+                    "EDGE_TOKEN", "GITHUB_STEP_SUMMARY"):
+            os.environ.pop(key, None)
+
+    def tearDown(self):
+        self.env.stop()
+
+    def _workflow(self):
+        root = Path(__file__).resolve().parent.parent
+        return (root / ".github" / "workflows" / "main.yml").read_text(
+            encoding="utf-8")
+
+    def test_script_direct_missing_token_refuses(self):
+        with mock.patch.object(pp.sys, "argv",
+                               ["publish_pack.py", "--src", "artifacts"]):
+            self.assertEqual(pp.main(), 2)
+
+    def test_workflow_missing_token_policy(self):
+        wf = self._workflow()
+        self.assertNotIn("::error::EDGE_TOKEN", wf)
+        if "Publish to edge-kit-heying" in wf:
+            # 合影 fail-closed 跳过保持。
+            self.assertIn("::warning::EDGE_TOKEN", wf)
+            self.assertIn("❌ 合影 pack 未发布（fail-closed 跳过）", wf)
+            self.assertIn('echo "ready=false"', wf)
+            self.assertIn("steps.secrets.outputs.ready == 'true'", wf)
+            return
+        step = wf[wf.index("Publish to the pack repository"):]
+        missing, _, publish = step.partition(
+            "if ! python3 tools/publish_pack.py")
+        # 缺 token：warning + 醒目 ❌ + 手动同步声明 + exit 0。
+        self.assertIn("::warning::EDGE_TOKEN is not configured", missing)
+        self.assertIn("pack NOT updated", missing)
+        self.assertIn("manual pack sync required", missing)
+        self.assertIn("### ❌ pack 未更新：EDGE_TOKEN 未配置，需手动同步",
+                      missing)
+        self.assertIn("release 资产已上传", missing)
+        self.assertIn("exit 0", missing)
+        self.assertNotIn("exit 1", missing)
+        self.assertNotIn("::error::", missing)
+        # 有 token：发布失败仍真失败。
+        self.assertIn(
+            "::error::publish to the pack repository failed", publish)
+        self.assertIn("exit 1", publish)
+
+
 if __name__ == "__main__":
     unittest.main()

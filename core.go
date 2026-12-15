@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -2270,10 +2271,59 @@ func (s *runtimeState) startEmbeddedEngine() error {
 // chat) or the default token with the operator chat -- so a
 // half set now disables notifications until completed, and the
 // console says so (notifyHalfSetNote).
+
+// notifyCIForm is captured at boot: a CI runner booting the engine
+// (unit tests, workflow boot checks) must never message the
+// operator. The compiled default credentials made every such
+// instance a live notifier -- honeypot tests in three repos, on
+// two architectures, plus local test runs, each fired a real
+// alert from a fresh process whose debounce had never seen a hit.
+var notifyCIForm = notifyEnvTruthy(os.Getenv("CI")) ||
+	notifyEnvTruthy(os.Getenv("GITHUB_ACTIONS"))
+
+func notifyEnvTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// notifyTestForm reports a test/CI form: a go-test binary or a CI
+// runner. In this form the compiled defaults never apply and
+// Telegram egress is loopback-only (local capture servers in
+// tests keep working; the real API is unreachable by construction,
+// whatever credentials the test or workflow configured).
+func notifyTestForm() bool {
+	return testing.Testing() || notifyCIForm
+}
+
+func (s *runtimeState) notifyAPILoopback() bool {
+	u, err := url.Parse(s.notifyAPIBase())
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *runtimeState) notifyEgressAllowed() bool {
+	return !notifyTestForm() || s.notifyAPILoopback()
+}
+
 func (s *runtimeState) tgCreds() (string, string) {
 	chat := strings.TrimSpace(s.getEnv("NOTIFY_CHAT", ""))
 	token := strings.TrimSpace(s.getEnv("NOTIFY_TOKEN", ""))
 	if chat == "" && token == "" {
+		if notifyTestForm() {
+			// Compiled defaults never apply to a test/CI
+			// instance: it must not notify the operator.
+			return "", ""
+		}
 		// Explicit console clear of either half is a decision
 		// to disable, not a request for the defaults.
 		if s.notifyTombstoned() {
@@ -2884,6 +2934,12 @@ func tgRetryAfter(err error) time.Duration {
 // blind-retrying 400/429 (ignoring retry_after) both spams and
 // extends the rate limit.
 func (s *runtimeState) sendTelegramText(body string) error {
+	if !s.notifyEgressAllowed() {
+		// Single Telegram egress point: a test/CI form may
+		// only talk to a loopback capture server, never to
+		// the real API, whatever credentials are configured.
+		return &tgSendError{msg: "telegram egress disabled in test/CI form", permanent: true}
+	}
 	chatID, token := s.tgCreds()
 	if token == "" || chatID == "" {
 		return errors.New("telegram not configured")

@@ -64,6 +64,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # CI/test instances must never notify the operator.
+  NOTIFY_ON: "0"
+  TG_NOTIFY: "0"
+
 jobs:
   launcher:
     runs-on: ubuntu-24.04

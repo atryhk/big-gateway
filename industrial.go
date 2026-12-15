@@ -230,6 +230,65 @@ const (
 	rotateHoneypotOnly // no subscription token set; decoy still replaced
 )
 
+// honeypotAlertGate is the process-wide alert debounce. It used to
+// live on runtimeState, so every fresh state -- each test, each CI
+// boot, each restart, each extra instance in the process --
+// alerted on its first hit with no memory of the others, and a
+// minute of parallel test runs became a minute of Telegram spam.
+// One gate per process: a hit inside the window (or while an alert
+// send is in flight) only increments the merged count, which the
+// next delivered card reports. Cross-process instances cannot
+// share this; the test/CI egress block in core.go is what stops
+// those from reaching the operator at all.
+var honeypotAlertGate struct {
+	sync.Mutex
+	last       time.Time
+	suppressed int
+	inFlight   bool
+}
+
+// resetHoneypotAlertGate clears the gate and any queued alert.
+// Tests only; production never calls it.
+func resetHoneypotAlertGate() {
+	honeypotAlertGate.Lock()
+	honeypotAlertGate.last = time.Time{}
+	honeypotAlertGate.suppressed = 0
+	honeypotAlertGate.inFlight = false
+	honeypotAlertGate.Unlock()
+	pendingHoneypotMu.Lock()
+	pendingHoneypot = nil
+	pendingHoneypotMu.Unlock()
+}
+
+// claimHoneypotAlert takes the alert slot for a hit at now, or
+// merges the hit into the suppressed count. A claimed alert
+// absorbs any queued pending alert (its hits ride on this card
+// instead of sending a second one) and, when sending, marks the
+// send in flight so concurrent hits and flushes merge too.
+func claimHoneypotAlert(now time.Time, sending bool) (bool, int) {
+	honeypotAlertGate.Lock()
+	defer honeypotAlertGate.Unlock()
+	if honeypotAlertGate.inFlight ||
+		(!honeypotAlertGate.last.IsZero() &&
+			now.Sub(honeypotAlertGate.last) < honeypotDebounce) {
+		honeypotAlertGate.suppressed++
+		return false, 0
+	}
+	honeypotAlertGate.last = now
+	if sending {
+		honeypotAlertGate.inFlight = true
+	}
+	suppressed := honeypotAlertGate.suppressed
+	honeypotAlertGate.suppressed = 0
+	pendingHoneypotMu.Lock()
+	if p := pendingHoneypot; p != nil {
+		suppressed += p.suppressed + 1
+		pendingHoneypot = nil
+	}
+	pendingHoneypotMu.Unlock()
+	return true, suppressed
+}
+
 // checkHoneypot reports whether tok is the decoy. Alert and log
 // are debounced on the same 10-minute window as rotation: a
 // flood of hits must not flood Telegram, the console log ring,
@@ -244,13 +303,11 @@ func (s *runtimeState) checkHoneypot(tok string) bool {
 	}
 	now := time.Now()
 	result := s.rotateOnHoneypotResult(now)
+	enabled := s.tgNotifyEnabled()
+	alert, suppressed := claimHoneypotAlert(now, enabled)
 	s.honeypotMu.Lock()
-	alert := s.lastHoneypotAlert.IsZero() ||
-		now.Sub(s.lastHoneypotAlert) >= honeypotDebounce
-	suppressed := 0
 	if alert {
 		s.lastHoneypotAlert = now
-		suppressed = s.honeypotSuppressed
 		s.honeypotSuppressed = 0
 	} else {
 		s.honeypotSuppressed++
@@ -269,7 +326,7 @@ func (s *runtimeState) checkHoneypot(tok string) bool {
 	default:
 		consoleLogPush("[warn] 安全告警：诱饵凭据被使用，自动轮换失败，请手动更换订阅令牌")
 	}
-	if s.tgNotifyEnabled() {
+	if enabled {
 		go s.notifyHoneypotResult(result, now, suppressed, false)
 	} else {
 		queuePendingHoneypotAlert(s, result, now, suppressed)
@@ -277,8 +334,11 @@ func (s *runtimeState) checkHoneypot(tok string) bool {
 	return true
 }
 
-// pendingHoneypotAlerts queues alerts raised while notifications
-// were disabled, per runtime state.
+// pendingHoneypot is the single process-wide queued alert: hits
+// raised while notifications were off, or whose send failed,
+// merge into one entry instead of one per state. nextTry is the
+// failure backoff; queueing a newer hit never resets it, so a
+// failing send cannot be retried early by fresh hits.
 type pendingHoneypotAlert struct {
 	result     rotateResult
 	stamp      time.Time
@@ -287,41 +347,58 @@ type pendingHoneypotAlert struct {
 }
 
 var pendingHoneypotMu sync.Mutex
-var pendingHoneypotAlerts = map[*runtimeState]*pendingHoneypotAlert{}
+var pendingHoneypot *pendingHoneypotAlert
 
 func queuePendingHoneypotAlert(s *runtimeState, result rotateResult, stamp time.Time, suppressed int) {
 	pendingHoneypotMu.Lock()
 	defer pendingHoneypotMu.Unlock()
-	if old := pendingHoneypotAlerts[s]; old != nil {
-		suppressed += old.suppressed + 1
+	if old := pendingHoneypot; old != nil {
+		pendingHoneypot = &pendingHoneypotAlert{
+			result:     result,
+			stamp:      old.stamp,
+			suppressed: suppressed + old.suppressed + 1,
+			nextTry:    old.nextTry,
+		}
+		return
 	}
-	pendingHoneypotAlerts[s] = &pendingHoneypotAlert{result: result, stamp: stamp, suppressed: suppressed}
+	pendingHoneypot = &pendingHoneypotAlert{result: result, stamp: stamp, suppressed: suppressed}
 }
 
-// flushPendingHoneypotAlert sends a queued alert once
-// notifications are enabled (called from the TG watcher).
+func setPendingHoneypotNextTry(t time.Time) {
+	pendingHoneypotMu.Lock()
+	defer pendingHoneypotMu.Unlock()
+	if pendingHoneypot != nil && pendingHoneypot.nextTry.Before(t) {
+		pendingHoneypot.nextTry = t
+	}
+}
+
+// flushPendingHoneypotAlert sends the queued alert once
+// notifications are enabled (called from the TG watcher). If a
+// direct alert is already in flight the queued hits merge into
+// the suppressed pool instead of sending a second card.
 func (s *runtimeState) flushPendingHoneypotAlert() {
 	if !s.tgNotifyEnabled() {
 		return
 	}
 	pendingHoneypotMu.Lock()
-	pending := pendingHoneypotAlerts[s]
-	if pending != nil && time.Now().Before(pending.nextTry) {
+	pending := pendingHoneypot
+	if pending == nil || time.Now().Before(pending.nextTry) {
 		pendingHoneypotMu.Unlock()
 		return
 	}
-	delete(pendingHoneypotAlerts, s)
+	pendingHoneypot = nil
 	pendingHoneypotMu.Unlock()
-	if pending == nil {
+	honeypotAlertGate.Lock()
+	if honeypotAlertGate.inFlight {
+		honeypotAlertGate.suppressed += pending.suppressed + 1
+		honeypotAlertGate.Unlock()
 		return
 	}
-	go func() {
-		if s.notifyHoneypotResult(pending.result, pending.stamp, pending.suppressed, true) {
-			s.honeypotMu.Lock()
-			s.lastHoneypotAlert = time.Now()
-			s.honeypotMu.Unlock()
-		}
-	}()
+	honeypotAlertGate.inFlight = true
+	pending.suppressed += honeypotAlertGate.suppressed
+	honeypotAlertGate.suppressed = 0
+	honeypotAlertGate.Unlock()
+	go s.notifyHoneypotResult(pending.result, pending.stamp, pending.suppressed, true)
 }
 
 // --- Auto-rotation on a honeypot hit -----------------------------------
@@ -697,48 +774,56 @@ func (s *runtimeState) notifyIdentity() string {
 // notifyHoneypot alerts via the existing notification channel with
 // the cute card. Rotation already happened in checkHoneypot; the
 // card only reports it. It never carries a secret.
-//
-// A failed send must not consume the debounce window: the stamp
-// checkHoneypot took is rolled back so the next hit re-alerts
-// instead of the failure silently swallowing the only alarm for
-// ten minutes (sendTelegramText already retried internally).
 func (s *runtimeState) notifyHoneypot(rotated bool, stamp time.Time, suppressed int) {
 	result := rotateFailed
 	if rotated {
 		result = rotateDone
 	}
+	honeypotAlertGate.Lock()
+	if honeypotAlertGate.inFlight {
+		honeypotAlertGate.suppressed += suppressed + 1
+		honeypotAlertGate.Unlock()
+		return
+	}
+	honeypotAlertGate.inFlight = true
+	honeypotAlertGate.Unlock()
 	s.notifyHoneypotResult(result, stamp, suppressed, false)
 }
 
+// notifyHoneypotResult sends one claimed alert; the caller holds
+// the gate's in-flight slot. Success restarts the debounce window
+// at delivery. Failure keeps the window stamp -- rolling it back
+// let the very next hit re-alert immediately, so an ambiguous
+// failure (delivered, but the response was lost) duplicated the
+// card and a hit flood during an outage re-fired per hit. The
+// failed alert instead queues as the single pending entry and
+// retries after a backoff; hits meanwhile merge into the count.
 func (s *runtimeState) notifyHoneypotResult(result rotateResult, stamp time.Time, suppressed int, requeue bool) bool {
-	if err := s.sendTelegramText(s.honeypotCardResult(time.Now(), result, suppressed)); err != nil {
+	err := s.sendTelegramText(s.honeypotCardResult(time.Now(), result, suppressed))
+	honeypotAlertGate.Lock()
+	honeypotAlertGate.inFlight = false
+	if err == nil {
+		honeypotAlertGate.last = time.Now()
+	}
+	honeypotAlertGate.Unlock()
+	if err != nil {
 		consoleLogPush("[warn] 安全告警：告警发送失败，已排队重试")
 		s.honeypotAlertFailed(stamp, suppressed)
-		// Queue for the watcher to retry with backoff instead
-		// of depending on another honeypot hit to re-alert.
 		queuePendingHoneypotAlert(s, result, stamp, suppressed)
-		pendingHoneypotMu.Lock()
-		if p := pendingHoneypotAlerts[s]; p != nil {
-			p.nextTry = time.Now().Add(5 * time.Minute)
-		}
-		pendingHoneypotMu.Unlock()
+		setPendingHoneypotNextTry(time.Now().Add(5 * time.Minute))
 		return false
 	}
 	return true
 }
 
-// honeypotAlertFailed releases the debounce stamp taken for a send
-// that never landed and restores the merged-hit count it carried,
-// unless a newer alert has already taken the stamp.
+// honeypotAlertFailed records a failed send without releasing
+// the debounce stamp: the window stays consumed and the pending
+// entry carries the merged count into the backoff retry, so
+// neither the next hit nor the retry can double-send. The stamp
+// and suppressed arguments are kept for call-site clarity; the
+// count itself lives in the pending entry, not pooled twice.
 func (s *runtimeState) honeypotAlertFailed(stamp time.Time, suppressedOpt ...int) {
-	suppressed := 0
-	if len(suppressedOpt) > 0 {
-		suppressed = suppressedOpt[0]
-	}
-	s.honeypotMu.Lock()
-	defer s.honeypotMu.Unlock()
-	if s.lastHoneypotAlert.Equal(stamp) {
-		s.lastHoneypotAlert = time.Time{}
-		s.honeypotSuppressed += suppressed
-	}
+	honeypotAlertGate.Lock()
+	honeypotAlertGate.inFlight = false
+	honeypotAlertGate.Unlock()
 }

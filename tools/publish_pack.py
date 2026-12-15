@@ -16,7 +16,13 @@ The commit is skipped when the digests already match. A release that produced an
 identical build -- a workflow re-run, a revert of a revert -- should not create a
 commit in the pack repository that changes nothing but the timestamp.
 
-Authentication is a token in EDGE_TOKEN. It needs write access to the pack
+Authentication is a token in EDGE_TOKEN. In CI the workflow pre-checks
+it: missing means ::warning:: + ❌ summary (pack NOT updated, manual sync
+required) and a green step, since the release assets are already up and
+manual sync is the established workaround; a token that is present but
+fails to publish still fails the run. Run directly without a token this
+script still refuses (exit 2) rather than fake a successful publish.
+The token needs write access to the pack
 repository only, which is the reason the two are separate repositories in the
 first place: the build project does not get to push to itself, and this runs in
 the build project's CI with a token scoped to one repository. The token is
@@ -282,9 +288,10 @@ def main() -> int:
     src = Path(args.src).resolve()
     token = os.environ.get("EDGE_TOKEN", "").strip()
     if not token and not args.dry_run:
-        # Exit 2, not 0: a missing credential is a misconfiguration, and a
-        # silent success here used to let CI go green while the pack kept
-        # serving the previous build. --dry-run still succeeds without a
+        # Exit 2, not 0, when run directly: never fake a successful
+        # publish. CI never reaches here without a token -- the
+        # workflow pre-check warning-skips with a ❌ summary declaring
+        # manual sync required. --dry-run still succeeds without a
         # token: it only builds the manifest and never pushes.
         print("EDGE_TOKEN is not set; refusing to publish the pack "
               "(exit 2: missing credential, not a successful no-op)",

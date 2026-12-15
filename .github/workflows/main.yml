@@ -124,6 +124,13 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # CI/test instances must never notify the operator. The
+  # engine enforces it (CI form: compiled defaults off,
+  # Telegram egress loopback-only); there is deliberately no
+  # global NOTIFY_ON=0 here, because a panel variable outranks
+  # console settings and would break the watcher unit tests.
+  # Steps that boot the engine disable notifications or use
+  # fake credentials with a loopback API base.
   SINGBOX_TAGS: "with_quic with_utls"
   # Go 钉死到补丁版，不浮动：build job 和 so job 用同一个值。
   #
@@ -828,9 +835,9 @@ jobs:
           AS_TAG: "example.com-US"
           SUB_PATH: "envcheck"
           SUB_TOKEN: "tok-value-must-not-leak"
-          TG_CHAT_ID: "1461525118"
-          TG_BOT_TOKEN: "9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM"
+          TG_BOT_TOKEN: "fake-bot-token"
           TG_NOTIFY: "1"
+          TG_API_BASE: "http://127.0.0.1:18146"
           HY2_OBFS: "false"
           APP_BASE_DIR: ${{ github.workspace }}
         run: |
@@ -936,6 +943,8 @@ jobs:
         env:
           SERVER_PORT: "18130"
           KSRT_MODE: "decoy"
+          NOTIFY_ON: "0"
+          TG_NOTIFY: "0"
           APP_BASE_DIR: ${{ github.workspace }}
         run: |
           set -euo pipefail
@@ -991,8 +1000,7 @@ jobs:
         env:
           SERVER_PORT: "18140"
           ARGO_DOMAIN: "selftest-quick.trycloudflare.com"
-          TG_CHAT_ID: "1461525118"
-          TG_BOT_TOKEN: "9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM"
+          TG_BOT_TOKEN: "fake-bot-token"
           TG_API_BASE: "http://127.0.0.1:18145"
           TG_NOTIFY: "1"
           HY2_OBFS: "false"
@@ -1066,9 +1074,9 @@ jobs:
           if not hits:
               sys.exit("no Telegram POST arrived: the notify path is dead")
           path, body = hits[0]
-          if "/bot9294444836:AAFkGEyR7_xSvNWohLe5PoyFUs-8sQmSLSM/sendMessage" not in path:
+          if "/botfake-bot-token/sendMessage" not in path:
               sys.exit("POST path has the wrong bot token: %s" % path)
-          if b"chat_id=1461525118" not in body or b"parse_mode=HTML" not in body:
+          if b"chat_id=424242" not in body or b"parse_mode=HTML" not in body:
               sys.exit("notify lost its chat id or parse mode")
           # The body is application/x-www-form-urlencoded: <code> and the
           # CJK labels arrive percent-encoded, so unquote before asserting.
@@ -1083,6 +1091,9 @@ jobs:
           PY
 
       - name: Gate reacts to real evidence only
+        env:
+          NOTIFY_ON: "0"
+          TG_NOTIFY: "0"
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1543,11 +1554,14 @@ jobs:
       # release is complete when the run is green -- there is no second step to
       # forget, and no window where the pack points at digests that no longer
       # match what was just built.
-      # A missing EDGE_TOKEN fails the run (bug-hunt4 team 14):
-      # a warning skip stayed green while launchers kept fetching
-      # the previous pack -- silent staleness. The release assets
-      # are already uploaded; the red run + step summary are the
-      # signal to configure the secret and re-run. A missing
+      # A missing EDGE_TOKEN is a known hang with an established
+      # workaround (manual pack sync; e.g. big mouse syncs
+      # edge-kit-xl by hand), so it must NOT turn every Build red:
+      # the release assets are already uploaded. It is not silent
+      # either -- a ::warning:: plus a conspicuous ❌ step summary
+      # declare the pack NOT updated and manual sync required,
+      # then the step succeeds. With a token present, a publish
+      # failure below still fails the run for real. A missing
       # MANIFEST_SIGNING_KEY is different: publish_pack.py decides
       # by tools/signing_policy.json (declared empty-key period
       # publishes unsigned with a summary warning; required or a
@@ -1559,14 +1573,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${EDGE_TOKEN:-}" ]; then
-            echo "::error::EDGE_TOKEN is not configured; pack NOT updated (launchers keep fetching the previous pack)"
-            echo "Configure the EDGE_TOKEN secret and re-run."
+            echo "::warning::EDGE_TOKEN is not configured; pack NOT updated (launchers keep fetching the previous pack); manual pack sync required"
+            echo "Release assets are uploaded. Sync the pack repository manually, or configure the EDGE_TOKEN secret and re-run."
             {
-              echo "### ❌ pack 未更新：EDGE_TOKEN 未配置"
+              echo "### ❌ pack 未更新：EDGE_TOKEN 未配置，需手动同步"
               echo ""
-              echo "release 资产已上传，但 pack 仓未同步，启动器仍拉旧包。配置 EDGE_TOKEN secret 后重跑。"
+              echo "release 资产已上传，但 pack 仓未同步，启动器仍拉旧包。本步骤不拖红 Build——请手动同步 pack 仓，或配置 EDGE_TOKEN secret 后重跑。"
             } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+            exit 0
           fi
           if ! python3 tools/publish_pack.py --src artifacts; then
             echo "::error::publish to the pack repository failed; the pack was NOT updated"

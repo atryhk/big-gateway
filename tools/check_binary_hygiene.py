@@ -24,6 +24,7 @@ import math
 import re
 import subprocess
 import sys
+import zlib
 
 BANNED = (
     b"github.com/sagernet", b"sing-box", b"sagernet",
@@ -64,11 +65,81 @@ _PEM_SEP = rb"(?:\r?\n|\\n)"
 _PEM_HEADERS = (rb"(?:(?:Proc-Type|DEK-Info|Comment|Version):[^\r\n]*"
                 + _PEM_SEP + rb")*(?:[ \t]*" + _PEM_SEP + rb")?")
 _PEM_BEGIN = rb"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*" + _PEM_SEP
+# GitHub classic tokens (ghp_/gho_/ghu_/ghs_/ghr_) are NOT a plain
+# shape below: shape alone false-positives on aarch64 plain-arm.so
+# (CI, 2026-12-15). No gh[pousr]_ literal exists in this repo or its
+# linked dependencies, and a locally built x86 plain engine contains
+# zero gh[pousr]_ occurrences -- but it does contain hundreds of
+# [A-Za-z]{3}_<36+ alnum> runs, because Go packs string literals
+# into .rodata with no separator and long base64/identifier runs are
+# everywhere. A different arch/garble-seed layout eventually parks a
+# gh[pousr]_-shaped adjacency in front of such a run. GitHub's 2021
+# token format carries its own discriminator: the last 6 of the 36
+# body characters are a CRC32 (IEEE) of the first 30, base62-encoded
+# and zero-padded (engineering blog, "Behind GitHub's new
+# authentication token formats"). A layout coincidence fails that
+# checksum with probability ~1-62**-6; an issued token always
+# passes, including when rodata concatenation extends the alnum run
+# past the token's own 36 characters, so only the first 36 are
+# checked. Long refresh-token bodies are checked the same way at
+# their end. The stateless ghs_<appid>_<JWT> form has no such
+# checksum and stays shape-matched. github_pat_ (fine-grained) has
+# no published checksum either and stays shape-matched, strict.
+# The text-input scans (build.sh build-defaults, workflow secrets,
+# dispatch inputs) keep the plain shape: their inputs are short
+# operator-typed strings, where no concatenation coincidence exists
+# and strictness costs nothing.
+_GITHUB_CANDIDATE = re.compile(rb"(gh[pousr]_)([A-Za-z0-9]{36,})")
+_GITHUB_STATELESS = re.compile(
+    rb"ghs_[0-9]+_[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}"
+    rb"\.[A-Za-z0-9_-]{10,}")
+# Base62 alphabet order is not pinned by GitHub's post, and scanner
+# implementations in the wild use different orders (0-9A-Za-z,
+# a-zA-Z0-9, ...). Accepting every plausible order -- and CRC over
+# the body alone or with the prefix -- keeps an issued token
+# detectable whichever variant GitHub uses, while a coincidence
+# still has to pass a 32-bit checksum (~1e-10 per candidate).
+_BASE62_ALPHABETS = (
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+)
+
+
+def _github_checksum_ok(prefix, body, check):
+    """True if check is the base62 CRC32 checksum of body."""
+    for material in (body, prefix + body, prefix[:-1] + body):
+        crc = zlib.crc32(material) & 0xFFFFFFFF
+        for alphabet in _BASE62_ALPHABETS:
+            n, encoded = crc, bytearray()
+            for _ in range(6):
+                encoded.append(alphabet[n % 62])
+                n //= 62
+            encoded.reverse()
+            if bytes(encoded) == check or bytes(encoded[::-1]) == check:
+                return True
+    return False
+
+
+def _github_token_present(data):
+    if _GITHUB_STATELESS.search(data):
+        return True
+    for match in _GITHUB_CANDIDATE.finditer(data):
+        prefix, run = match.group(1), match.group(2)
+        if _github_checksum_ok(prefix, run[:30], run[30:36]):
+            return True
+        # Long form (e.g. ghr_ refresh payload): checksum, if the
+        # issued form carries one, sits at the end of the run.
+        if len(run) >= 70 and _github_checksum_ok(
+                prefix, run[:-6], run[-6:]):
+            return True
+    return False
+
+
 CREDENTIAL_SHAPES = (
     ("telegram-bot-token",
      re.compile(rb"[0-9]{8,10}:[A-Za-z0-9_-]{35}")),
-    ("github-token",
-     re.compile(rb"gh[pousr]_[A-Za-z0-9]{36,}")),
     ("github-pat",
      re.compile(rb"github_pat_[A-Za-z0-9_]{20,}")),
     ("aws-access-key",
@@ -90,7 +161,11 @@ CREDENTIAL_SHAPES = (
 
 def credential_categories(data):
     """Categories of credential-shaped strings in data (never values)."""
-    return [name for name, shape in CREDENTIAL_SHAPES if shape.search(data)]
+    categories = [name for name, shape in CREDENTIAL_SHAPES
+                  if shape.search(data)]
+    if _github_token_present(data):
+        categories.append("github-token")
+    return categories
 
 
 def entropy(data):

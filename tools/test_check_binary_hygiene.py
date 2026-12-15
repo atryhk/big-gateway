@@ -4,9 +4,22 @@ Run: python3 -m unittest tools.test_check_binary_hygiene
 """
 import hashlib
 import unittest
+import zlib
 
 from tools.check_binary_hygiene import credential_categories
 from tools.scrub import KNOWN_PUBLIC_PEM_SHA256, zero_known_public_pem
+
+_B62 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def synthetic_github_token(prefix=b"ghp_", body=b"A" * 30):
+    """Checksum-valid classic token shape (synthetic, never issued)."""
+    n = zlib.crc32(body) & 0xFFFFFFFF
+    check = bytearray()
+    for _ in range(6):
+        check.append(_B62[n % 62])
+        n //= 62
+    return prefix + body + bytes(check[::-1])
 
 
 class CredentialShapesTest(unittest.TestCase):
@@ -41,8 +54,39 @@ class CredentialShapesTest(unittest.TestCase):
                       credential_categories(b"AKIA" + b"1" * 16))
         self.assertIn("slack-token",
                       credential_categories(b"xoxb-1234567890ab"))
-        self.assertIn("github-token",
-                      credential_categories(b"ghp_" + b"A" * 36))
+        self.assertIn("github-pat",
+                      credential_categories(b"github_pat_" + b"A" * 40))
+
+    def test_github_checksum_valid_token_hits(self):
+        # 真形态（校验位正确）必须命中，含 rodata 拼接把 alnum
+        # 串延长到 token 本身 36 字符之后的情况。
+        for prefix in (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"):
+            token = synthetic_github_token(prefix)
+            self.assertIn("github-token", credential_categories(token))
+            self.assertIn("github-token",
+                          credential_categories(b"xx" + token + b"Zz9" * 20))
+
+    def test_github_layout_coincidence_passes(self):
+        # aarch64 plain-arm.so CI 误报回归：gh[pousr]_ 形状但校验位
+        # 不对 = 字符串池拼接巧合，不是 GitHub 签发过的 token。
+        self.assertNotIn("github-token",
+                         credential_categories(b"ghp_" + b"A" * 36))
+        self.assertNotIn(
+            "github-token",
+            credential_categories(b"...gho_" + b"aB3" * 30 + b"..."))
+        self.assertNotIn(
+            "github-token",
+            credential_categories(b"ghr_" + b"aB3" * 30))
+
+    def test_github_long_and_stateless_forms_hit(self):
+        # 长形态（ghr_ refresh）：校验位在串尾。
+        body = b"B" * 70
+        token = synthetic_github_token(b"ghr_", body)
+        self.assertIn("github-token", credential_categories(token))
+        # 无状态 ghs_<appid>_<JWT>：无校验位，形态命中。
+        stateless = (b"ghs_12345_" + b"e" * 24 + b"." + b"f" * 24
+                     + b"." + b"g" * 24)
+        self.assertIn("github-token", credential_categories(stateless))
 
 
 class ScrubKnownPublicPemTest(unittest.TestCase):
