@@ -17,6 +17,8 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type galleryItem struct {
@@ -45,29 +47,69 @@ var galleryItems = []galleryItem{
 
 const galleryPerPage = 6
 
-var (
-	galleryOnce  sync.Once
-	galleryBytes map[string][]byte
-)
+// Per-item lazy generation. The old sync.Once generated all
+// twelve pictures on first use -- including for an unknown slug,
+// so one 404 probe paid the whole library's cold cost, and the
+// first real visitor blocked on eleven pictures they did not ask
+// for. Now a request generates only its own picture; a background
+// warm-up fills the rest shortly after boot so the page total is
+// normally ready without ever blocking startup or a request on
+// the full set.
+type galleryCacheEntry struct {
+	once sync.Once
+	// Atomic: the warm-up goroutine publishes while page renders
+	// read the ready set; a plain field would data-race.
+	data atomic.Pointer[[]byte]
+}
 
-// galleryPNG returns the encoded PNG for one item, generating the
-// whole library once on first use.
-func galleryPNG(slug string) ([]byte, *galleryItem) {
-	galleryOnce.Do(func() {
-		galleryBytes = map[string][]byte{}
+var galleryCache = make([]galleryCacheEntry, len(galleryItems))
+
+func init() {
+	go func() {
+		// Let boot finish first; warm-up is a courtesy, not a
+		// startup dependency. One picture at a time with a
+		// breather keeps a 128 MB box responsive meanwhile.
+		time.Sleep(2 * time.Second)
 		for i := range galleryItems {
-			galleryBytes[galleryItems[i].Slug] = drawGalleryItem(&galleryItems[i])
+			galleryPNG(galleryItems[i].Slug)
+			time.Sleep(50 * time.Millisecond)
 		}
-	})
+	}()
+}
+
+// galleryPNG returns the encoded PNG for one item, generating
+// only that item on first use. Unknown slugs generate nothing.
+// The returned slice is shared and read-only.
+func galleryPNG(slug string) ([]byte, *galleryItem) {
 	for i := range galleryItems {
 		if galleryItems[i].Slug == slug {
-			return galleryBytes[slug], &galleryItems[i]
+			entry := &galleryCache[i]
+			entry.once.Do(func() {
+				data := drawGalleryItem(&galleryItems[i])
+				entry.data.Store(&data)
+			})
+			return *entry.data.Load(), &galleryItems[i]
 		}
 	}
 	return nil, nil
 }
 
+// galleryCachedTotal sums only already-generated pictures and
+// reports how many are ready, so a cold page can stay honest
+// instead of blocking on (or inventing) the full total.
+func galleryCachedTotal() (total, ready int) {
+	for i := range galleryCache {
+		if data := galleryCache[i].data.Load(); data != nil {
+			total += len(*data)
+			ready++
+		}
+	}
+	return total, ready
+}
+
 // galleryTotalBytes is the real served/disk size of the library.
+// It generates whatever is missing; request paths that must not
+// block use galleryCachedTotal instead.
 func galleryTotalBytes() int {
 	total := 0
 	for i := range galleryItems {
@@ -99,7 +141,8 @@ var galleryPalettes = [][3]color.RGBA{
 func drawGalleryItem(it *galleryItem) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, it.W, it.H))
 	pal := galleryPalettes[it.Hue%len(galleryPalettes)]
-	// Vertical gradient sky.
+	// Vertical gradient sky: one colour per row, written straight
+	// into Pix (SetRGBA per pixel was the cold-generation cost).
 	for y := 0; y < it.H; y++ {
 		f := float64(y) / float64(it.H)
 		c := color.RGBA{
@@ -107,8 +150,9 @@ func drawGalleryItem(it *galleryItem) []byte {
 			uint8(float64(pal[0].G) + f*float64(int(pal[1].G)-int(pal[0].G))),
 			uint8(float64(pal[0].B) + f*float64(int(pal[1].B)-int(pal[0].B))),
 			255}
+		row := img.Pix[y*img.Stride : y*img.Stride+it.W*4]
 		for x := 0; x < it.W; x++ {
-			img.SetRGBA(x, y, c)
+			row[x*4], row[x*4+1], row[x*4+2], row[x*4+3] = c.R, c.G, c.B, 255
 		}
 	}
 	rng := &galleryRNG{s: it.Seed*2654435761 + 97}
@@ -124,10 +168,11 @@ func drawGalleryItem(it *galleryItem) []byte {
 				if x < 0 || x >= it.W {
 					continue
 				}
-				d := math.Hypot(float64(x-cx), float64(y-cy)) / float64(rad)
-				if d >= 1 {
+				dx, dy := x-cx, y-cy
+				if dx*dx+dy*dy >= rad*rad {
 					continue
 				}
+				d := math.Sqrt(float64(dx*dx+dy*dy)) / float64(rad)
 				a := (1 - d) * 0.16
 				old := img.RGBAAt(x, y)
 				img.SetRGBA(x, y, color.RGBA{
@@ -283,12 +328,30 @@ func galleryPage(page int) string {
 	var b strings.Builder
 	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
 		"<title>Driftline gallery</title>" +
-		"<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>" +
+		"<link rel=\"stylesheet\" href=\"/assets/game.css\">")
+	// Canonical/prev/next name the clamped page actually served,
+	// so /gallery/999 does not pose as a distinct page.
+	fmt.Fprintf(&b, "<link rel=\"canonical\" href=\"/gallery/%d\">", page)
+	if page > 1 {
+		fmt.Fprintf(&b, "<link rel=\"prev\" href=\"/gallery/%d\">", page-1)
+	}
+	if page < pages {
+		fmt.Fprintf(&b, "<link rel=\"next\" href=\"/gallery/%d\">", page+1)
+	}
+	b.WriteString("</head><body>" +
 		"<h1>Driftline gallery</h1>" +
 		"<p>Arena scenes and wallpapers drawn by the server. " +
 		"Click a picture for the original, or download it.</p>")
-	fmt.Fprintf(&b, "<p>%d pictures, %d bytes in total. Page %d of %d.</p>",
-		len(galleryItems), galleryTotalBytes(), page, pages)
+	if total, ready := galleryCachedTotal(); ready == len(galleryItems) {
+		fmt.Fprintf(&b, "<p>%d pictures, %d bytes in total. Page %d of %d.</p>",
+			len(galleryItems), total, page, pages)
+	} else {
+		// Cold library: per-picture sizes below are real; the
+		// grand total is omitted rather than blocking this page
+		// on generating every picture, or claiming a partial sum.
+		fmt.Fprintf(&b, "<p>%d pictures. Page %d of %d.</p>",
+			len(galleryItems), page, pages)
+	}
 	start := (page - 1) * galleryPerPage
 	end := start + galleryPerPage
 	if end > len(galleryItems) {
@@ -297,16 +360,20 @@ func galleryPage(page int) string {
 	for _, it := range galleryItems[start:end] {
 		data, _ := galleryPNG(it.Slug)
 		fmt.Fprintf(&b, "<figure><a href=\"/gallery/img/%s.png\">"+
-			"<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\"></a>"+
+			"<img src=\"/gallery/img/%s.png\" alt=\"%s\" width=\"240\" height=\"%d\" loading=\"lazy\" decoding=\"async\"></a>"+
 			"<figcaption>%s (%s, %dx%d, %d bytes) - "+
 			"<a href=\"/gallery/download/%s.png\">Download original</a>"+
 			"</figcaption></figure>",
-			it.Slug, it.Slug, it.Title, it.Title, it.Kind,
+			it.Slug, it.Slug, it.Title, 240*it.H/it.W, it.Title, it.Kind,
 			it.W, it.H, len(data), it.Slug)
 	}
 	b.WriteString("<p>")
 	for p := 1; p <= pages; p++ {
-		fmt.Fprintf(&b, "<a href=\"/gallery/%d\">%d</a> ", p, p)
+		if p == page {
+			fmt.Fprintf(&b, "<a href=\"/gallery/%d\" aria-current=\"page\">%d</a> ", p, p)
+		} else {
+			fmt.Fprintf(&b, "<a href=\"/gallery/%d\">%d</a> ", p, p)
+		}
 	}
 	b.WriteString("</p><p><a href=\"/\">Play</a> - " +
 		"<a href=\"/spectate\">Spectate</a> - " +

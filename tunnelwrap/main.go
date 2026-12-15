@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,7 +78,23 @@ func init() {
 // the live environ before mapping this module, and the libc view is the one
 // that is guaranteed to see it.
 func lowMemRequested() bool {
-	return lowMemDecision(getenvLive("LOW_MEM"), cgroupMemoryLimit())
+	return lowMemDecisionTier(getenvLive("LOW_MEM"),
+		getenvLive("RESOURCE_TIER"), cgroupMemoryLimit())
+}
+
+// lowMemDecisionTier adds the RESOURCE_TIER spelling (strict=128 MB
+// profile, roomy=off) under an explicit LOW_MEM, mirroring the core:
+// a console-set tier must size this runtime too, not just the core's.
+func lowMemDecisionTier(raw, tier string, limit int64) bool {
+	if strings.TrimSpace(raw) == "" {
+		switch strings.ToLower(strings.TrimSpace(tier)) {
+		case "strict", "128":
+			return true
+		case "roomy", "full":
+			return false
+		}
+	}
+	return lowMemDecision(raw, limit)
 }
 
 // lowMemDecision mirrors the core's rule: explicit LOW_MEM wins,
@@ -158,21 +175,51 @@ func cgroupMemoryLimit() int64 {
 // GOGC=40 -- an unbounded heap target and GOMAXPROCS sized from the host's
 // core count -- so on a 128 MB / 1-core panel the connector alone could
 // grow into the core's share or thrash the single core with a thread pool
-// built for the host. The 20 MiB soft limit is what is left for the
-// connector after the core's heap target, the host interpreter and the two
-// memfd images; GOMAXPROCS=1 matches the CPU quota such panels hand out.
+// built for the host. The soft limit scales with the cgroup tier
+// (tunnelMemLimit): 20 MiB at the 128-160 MiB tier is what is left
+// for the connector after the core's heap target, the host
+// interpreter and the two memfd images, and a fixed 20 MiB on a
+// sub-96 MiB panel would itself be a fifth of the whole budget.
+// GOMAXPROCS=1 matches the CPU quota such panels hand out.
 //
 // Explicit operator settings win: a GOMEMLIMIT or GOMAXPROCS already in the
 // environment is left alone (the Go runtime has already read them by the
 // time init runs, and overriding them here would silently undo the
 // operator's sizing). GOGC stays at the long-standing 40 in both profiles.
+// tunnelMemLimit scales the connector heap soft limit with the
+// same tiers the core uses (lowMemTier: floor 96 MiB, hard
+// 128 MiB, ceiling 160 MiB). Below the floor the core heap
+// fraction drops to 0.28 and connections halve; the connector
+// share drops with it instead of staying at the 128 MiB tier's
+// 20 MiB. An explicit low-memory profile on a larger panel
+// scales up to a 32 MiB cap rather than pinning the connector to
+// the small-panel budget; an unreadable limit keeps the 128 MiB
+// tier value, which is the profile the operator asked for.
+func tunnelMemLimit(limit int64) int64 {
+	switch {
+	case limit <= 0:
+		return 20 << 20
+	case limit < 96<<20:
+		return 12 << 20
+	case limit < 128<<20:
+		return 16 << 20
+	case limit <= 160<<20:
+		return 20 << 20
+	default:
+		if scaled := limit / 8; scaled < 32<<20 {
+			return scaled
+		}
+		return 32 << 20
+	}
+}
+
 func tuneLowMemRuntime() {
 	debug.SetGCPercent(40)
 	if !lowMemRequested() {
 		return
 	}
 	if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
-		debug.SetMemoryLimit(20 << 20)
+		debug.SetMemoryLimit(tunnelMemLimit(cgroupMemoryLimit()))
 	}
 	if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
 		runtime.GOMAXPROCS(1)
@@ -200,16 +247,33 @@ var (
 	// registerBuildInfoOnce.
 	buildInfoOnce sync.Once
 
+	// Lock order: mu before hostMu, never the reverse. observe()
+	// holds both while applying an event so a stop/death racing the
+	// drain cannot resurrect a hostname after it cleared one.
 	hostMu   sync.Mutex
 	hostname string
-	// connected is set when the connector logs a registered
-	// connection for the current generation. A preset fixed
-	// hostname alone is not "up": publishing it before any
-	// connection registers advertises a dead node. hostSince
-	// bounds the wait if the upstream log line ever changes
-	// shape (45s of running with a hostname still counts).
-	connected bool
-	hostSince time.Time
+	// connected is derived from connMask/connGeneric: the connector
+	// holds several edge connections (connIndex 0..n), and one of
+	// them terminating is routine -- only the last one going away
+	// takes the link down. A preset fixed hostname alone is not
+	// "up": publishing it before any connection registers
+	// advertises a dead node.
+	connected   bool
+	connMask    uint64
+	connGeneric bool
+	// linkDown latches a known disconnect (last connection gone, or
+	// the connector died/stopped) until a registration is seen
+	// again. It defeats the hostSince fallback below: a hostname
+	// that was up and then dropped must stop being publishable at
+	// once, not stay advertised because it is older than 45s.
+	linkDown bool
+	// captureFailed is set when the stdio redirect failed, so no
+	// registration line can ever be observed. Only then does the
+	// hostSince fallback publish a preset hostname unregistered;
+	// with capture working, an unregistered hostname is a dead
+	// node and stays unpublished however long it sits there.
+	captureFailed bool
+	hostSince     time.Time
 	// errMu/lastErr hold the last connector error, so the host can learn why
 	// the tunnel died without parsing logs. See app.ExitErrHandler in start().
 	errMu   sync.Mutex
@@ -375,6 +439,17 @@ func start(localURL string) int {
 	token := tunnelToken()
 	proto := tunnelProtocol()
 	domain := tunnelDomain()
+	if token != "" && domain == "" {
+		// A named tunnel with no configured hostname can never
+		// publish an entry: the connector would run, register,
+		// and cf_host would stay empty while the host waits in
+		// "warming" forever. Refuse so the caller records a hard
+		// failure and the operator sees the missing half of the
+		// pair. (Domain without token is the opposite half: it
+		// degrades to a working quick tunnel whose real hostname
+		// replaces the configured one, so it is not refused.)
+		return 1
+	}
 
 	// Restart while the previous connector is still exiting:
 	// wait (bounded) for it to leave rather than double-running.
@@ -421,6 +496,10 @@ func start(localURL string) int {
 	hostMu.Lock()
 	hostname = ""
 	connected = false
+	connMask = 0
+	connGeneric = false
+	linkDown = false
+	captureFailed = false
 	hostSince = time.Time{}
 	if token != "" {
 		// A named tunnel has no printed address; the operator configured one.
@@ -447,11 +526,24 @@ func start(localURL string) int {
 	// reaches a writer holding a raw fd number. The old descriptors are kept so
 	// a failed start can put them back.
 	stdioMu.Lock()
+	// A connector that died on its own leaves the redirect in
+	// place (its drain still forwards the game's console lines).
+	// Installing a second redirect over it would save the old pipe
+	// as the "real" stdout: game lines would loop into the dead
+	// pipe, the old drain and saved descriptors would leak, and
+	// the console would go permanently silent. Restore first.
+	restoreStdioLocked()
 	restore := redirectStdioToPipe(myGen)
 	if restore != nil {
 		g_restoreStdio = restore
+		g_stdioGen = myGen
 	}
 	stdioMu.Unlock()
+	if restore == nil {
+		hostMu.Lock()
+		captureFailed = true
+		hostMu.Unlock()
+	}
 
 	app := &cli.App{Name: "cf", HideHelp: true}
 	app.Commands = tunnel.Commands()
@@ -504,10 +596,19 @@ func start(localURL string) int {
 		// leaving "running" set, which would make cf_state claim a live tunnel
 		// that no longer exists.
 		mu.Lock()
-		if gen == myGen {
+		current := gen == myGen
+		if current {
 			running = false
 		}
 		mu.Unlock()
+		if current {
+			// Clear hostname and connection state with the
+			// death, same as cf_stop: cf_host must not keep
+			// handing out a dead name for a later watcher to
+			// resurrect, and state() tells stopped from idle
+			// via started, not via a retained hostname.
+			clearHostState()
+		}
 	}()
 
 	return 0
@@ -516,6 +617,12 @@ func start(localURL string) int {
 var (
 	g_pipeR        *os.File
 	g_restoreStdio func()
+	// g_stdioGen is the generation that installed the current
+	// redirect. A stop restores stdio asynchronously once the
+	// connector actually exits; if a newer start has taken the
+	// descriptors over by then, the old stop must not restore
+	// over it.
+	g_stdioGen int
 	// stdioMu serialises redirect/restore so a stop racing a
 	// restart cannot restore over the new pipe or leak the saved
 	// descriptors.
@@ -722,18 +829,169 @@ func forwardDriftlineLine(line string) {
 	}
 }
 
-// drain reads the captured output forever, recording the quick-tunnel
-// host, forwarding the game's own console lines (see above) and
-// discarding everything else. It has to keep reading: a full pipe
-// would stall the client. The client's own logs never reach the panel
-// console.
+// Connector log lines this module reacts to, in the pinned client's
+// own wording (connection/observer.go, connection/http2.go,
+// supervisor/supervisor.go). A quick tunnel that reconnects prints a
+// NEW hostname; a dropped edge connection prints one of the
+// disconnect lines and later a fresh registration. Watching only
+// until the first hostname+registration -- the old behaviour --
+// stranded the subscription on the dead name forever and never
+// noticed the disconnect at all.
+var (
+	registeredPattern = regexp.MustCompile(`Registered tunnel connection`)
+	disconnectPattern = regexp.MustCompile(
+		`Unregistered tunnel connection|Lost connection with the edge|Connection terminated`)
+	connIndexPattern = regexp.MustCompile(`connIndex=(\d+)`)
+)
+
+// observeMarkers are the literal fragments that make a chunk worth
+// probing. Everything else (the game's own console lines, the rest
+// of the connector's chatter) only updates the tail overlap.
+var observeMarkers = []string{
+	"trycloudflare.com",
+	"Registered tunnel connection",
+	"Unregistered tunnel connection",
+	"Lost connection with the edge",
+	"Connection terminated",
+	"connIndex=",
+}
+
+// needsProbe reports whether tail+data could contain a complete
+// event: a marker in the new data, a marker split across the chunk
+// boundary (the tail ends with a proper prefix of one), or an
+// unterminated event line already sitting in the tail whose rest
+// may have just arrived.
+func needsProbe(tail, data []byte) bool {
+	for _, m := range observeMarkers {
+		if bytes.Contains(data, []byte(m)) {
+			return true
+		}
+		if idx := bytes.LastIndex(tail, []byte(m)); idx >= 0 &&
+			bytes.IndexByte(tail[idx:], '\n') < 0 {
+			return true
+		}
+		for k := 4; k < len(m) && k <= len(tail); k++ {
+			if bytes.HasSuffix(tail, []byte(m[:k])) {
+				return true
+			}
+		}
+	}
+	// A quick-tunnel URL split before its marker: the tail holds an
+	// unterminated https:// fragment.
+	if idx := bytes.LastIndex(tail, []byte("https://")); idx >= 0 &&
+		bytes.IndexByte(tail[idx:], '\n') < 0 {
+		return true
+	}
+	return false
+}
+
+type connectorEvent struct {
+	pos   int
+	kind  int // 0 hostname, 1 registered, 2 disconnected
+	index int // connIndex, -1 when the line carries none
+	host  string
+}
+
+// observeConnectorOutput applies every complete event in probe, in
+// the order it was printed. Events are only applied once their line
+// is terminated (or force is set at EOF): a marker split across
+// reads is replayed whole from the tail overlap next chunk, and
+// replaying a complete line is idempotent because events apply in
+// printed order and the connection set is a mask, not a counter.
+// A stale generation, or one that already stopped/died, applies
+// nothing -- buffered output must not resurrect a cleared hostname.
+func observeConnectorOutput(probe []byte, myGen int, force bool) {
+	var events []connectorEvent
+	for _, loc := range hostPattern.FindAllIndex(probe, -1) {
+		if loc[1] == len(probe) && !force {
+			continue // hostname may still be arriving
+		}
+		events = append(events, connectorEvent{pos: loc[0], kind: 0,
+			index: -1,
+			host:  strings.TrimPrefix(string(probe[loc[0]:loc[1]]), "https://")})
+	}
+	collect := func(pattern *regexp.Regexp, kind int) {
+		for _, loc := range pattern.FindAllIndex(probe, -1) {
+			end := bytes.IndexByte(probe[loc[0]:], '\n')
+			if end < 0 && !force {
+				continue // line still arriving; tail replay covers it
+			}
+			segment := probe[loc[0]:]
+			if end >= 0 {
+				segment = probe[loc[0] : loc[0]+end]
+			}
+			index := -1
+			if m := connIndexPattern.FindSubmatch(segment); m != nil {
+				if n, err := strconv.Atoi(string(m[1])); err == nil {
+					index = n
+				}
+			}
+			events = append(events, connectorEvent{
+				pos: loc[0], kind: kind, index: index})
+		}
+	}
+	collect(registeredPattern, 1)
+	collect(disconnectPattern, 2)
+	if len(events) == 0 {
+		return
+	}
+	sort.Slice(events, func(i, j int) bool { return events[i].pos < events[j].pos })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gen != myGen || !running {
+		return
+	}
+	hostMu.Lock()
+	defer hostMu.Unlock()
+	for _, ev := range events {
+		switch ev.kind {
+		case 0:
+			// A changed hostname replaces the old one, not just
+			// an empty slot: that is the reconnect case, and
+			// keeping the first name strands every client.
+			if hostname != ev.host {
+				hostname = ev.host
+				hostSince = time.Now()
+			}
+		case 1:
+			if ev.index >= 0 && ev.index < 64 {
+				connMask |= 1 << uint(ev.index)
+			} else {
+				connGeneric = true
+			}
+			connected = true
+			linkDown = false
+		case 2:
+			if ev.index >= 0 && ev.index < 64 {
+				connMask &^= 1 << uint(ev.index)
+			} else {
+				// Unknown index: only the generic slot can be
+				// attributed to it. Clearing known connections
+				// here would latch the link down with no later
+				// registration line to raise it again.
+				connGeneric = false
+			}
+			if connMask == 0 && !connGeneric {
+				connected = false
+				linkDown = true
+			}
+		}
+	}
+}
+
+// drain reads the captured output forever, recording hostname and
+// connection changes, forwarding the game's own console lines (see
+// above) and discarding everything else. It has to keep reading: a
+// full pipe would stall the client. The client's own logs never
+// reach the panel console.
 //
 // Lines are assembled under a cap rather than with a scanner: a writer
 // that emits a megabyte without a newline must not end the drain (a
 // scanner stops on an over-long token, the pipe then fills, and the
 // client freezes). Over-cap lines are discarded up to their newline;
-// the hostname search runs on every chunk with a tail overlap, so it
-// works however the connector's output is split across reads.
+// event observation runs on chunks with a tail overlap, so it works
+// however the connector's output is split across reads.
 func drain(pipeR *os.File, myGen int) {
 	const lineCap = 4096
 	chunk := make([]byte, 32<<10)
@@ -745,39 +1003,21 @@ func drain(pipeR *os.File, myGen int) {
 		n, err := pipeR.Read(chunk)
 		if n > 0 {
 			data := chunk[:n]
-			// The hostname search only runs until a hostname is
-			// known -- captured here or preset for a named
-			// tunnel. After that the probe copy (a fresh
-			// allocation and a memcpy of every chunk, for the
-			// life of the process) bought nothing: the match
-			// was discarded by the hostname == "" check below.
-			hostMu.Lock()
-			known := hostname != "" && connected
-			hostMu.Unlock()
-			if !known {
+			if needsProbe(tail, data) {
 				probe = append(probe[:0], tail...)
 				probe = append(probe, data...)
-				mu.Lock()
-				current := gen == myGen
-				mu.Unlock()
-				if current && bytes.Contains(probe,
-					[]byte("Registered tunnel connection")) {
-					hostMu.Lock()
-					connected = true
-					hostMu.Unlock()
-				}
-				if match := hostPattern.Find(probe); match != nil && current {
-					hostMu.Lock()
-					if hostname == "" {
-						hostname = strings.TrimPrefix(string(match), "https://")
-						hostSince = time.Now()
-					}
-					hostMu.Unlock()
-				}
+				observeConnectorOutput(probe, myGen, false)
 				if len(probe) > 256 {
 					tail = append(tail[:0], probe[len(probe)-256:]...)
 				} else {
 					tail = append(tail[:0], probe...)
+				}
+			} else if len(data) >= 256 {
+				tail = append(tail[:0], data[len(data)-256:]...)
+			} else {
+				tail = append(tail, data...)
+				if len(tail) > 256 {
+					tail = append(tail[:0], tail[len(tail)-256:]...)
 				}
 			}
 			for len(data) > 0 {
@@ -804,15 +1044,18 @@ func drain(pipeR *os.File, myGen int) {
 			}
 		}
 		if err != nil {
+			// EOF: apply any unterminated final event line once.
+			if len(tail) > 0 {
+				observeConnectorOutput(tail, myGen, true)
+			}
 			return
 		}
 	}
 }
 
-// restoreStdio puts the host's descriptors back, once.
-func restoreStdio() {
-	stdioMu.Lock()
-	defer stdioMu.Unlock()
+// restoreStdioLocked puts the host's descriptors back, once.
+// Caller holds stdioMu.
+func restoreStdioLocked() {
 	if g_restoreStdio != nil {
 		g_restoreStdio()
 		g_restoreStdio = nil
@@ -820,6 +1063,18 @@ func restoreStdio() {
 	if g_pipeR != nil {
 		_ = g_pipeR.Close()
 		g_pipeR = nil
+	}
+	g_stdioGen = 0
+}
+
+// restoreStdioIfGen restores only if gen still owns the redirect:
+// a newer start may have taken the descriptors over while an old
+// connector was still exiting.
+func restoreStdioIfGen(gen int) {
+	stdioMu.Lock()
+	defer stdioMu.Unlock()
+	if g_stdioGen == gen {
+		restoreStdioLocked()
 	}
 }
 
@@ -849,6 +1104,26 @@ func closeQuit(ch chan struct{}) {
 	close(ch)
 }
 
+// clearHostState drops the publishable hostname and every
+// connection slot, latching linkDown until a registration is
+// seen again. Shared by cf_stop and the connector-death path so
+// the two cannot drift apart.
+func clearHostState() {
+	hostMu.Lock()
+	hostname = ""
+	connected = false
+	connMask = 0
+	connGeneric = false
+	linkDown = true
+	hostSince = time.Time{}
+	hostMu.Unlock()
+}
+
+// cfStopWait bounds how long cf_stop waits inline for the
+// connector to exit before handing the stdio restore to a
+// goroutine. A var so tests can shrink it.
+var cfStopWait = 5 * time.Second
+
 //export cf_stop
 func cf_stop() C.int {
 	mu.Lock()
@@ -857,30 +1132,77 @@ func cf_stop() C.int {
 	wasRunning := running
 	running = false
 	started = false
+	oldGen := gen
 	gen++
+	doneCh := done
 	mu.Unlock()
 
-	restoreStdio()
+	// Clear the publishable hostname with the stop: leaving it set
+	// let a later watcher read the old name back out of cf_host and
+	// resurrect a node whose connector was deliberately stopped.
+	clearHostState()
 
 	if q == nil && !wasRunning {
+		restoreStdioIfGen(oldGen)
 		return 1
 	}
+	// Order is load-bearing: closeQuit first, then wait for the
+	// connector to actually exit, then restore stdio. Restoring
+	// before the exit put its shutdown logging on the real
+	// console. The inline wait is bounded (graceful shutdown can
+	// take the upstream grace period, and callers hold their
+	// relay locks across cf_stop); on timeout the restore moves
+	// to a generation-tagged goroutine so a restart that takes
+	// the descriptors over is never restored over, and start()
+	// restores any leftover redirect before installing its own.
 	if q != nil {
 		closeQuit(q)
+	}
+	if wasRunning && doneCh != nil {
+		select {
+		case <-doneCh:
+			restoreStdioIfGen(oldGen)
+		case <-time.After(cfStopWait):
+			go func() {
+				select {
+				case <-doneCh:
+				case <-time.After(40 * time.Second):
+				}
+				restoreStdioIfGen(oldGen)
+			}()
+		}
+	} else {
+		restoreStdioIfGen(oldGen)
 	}
 	return 0
 }
 
-// hostReady is the publishable hostname: known AND (registered
-// connection seen, or 45s running fallback for log drift).
+// hostReady is the publishable hostname: known AND registered.
+// The 45s fallback survives only for a failed stdio redirect,
+// where no registration line can be observed at all; with capture
+// working it published a fixed hostname whose connector had never
+// registered -- a dead node that looked alive. A known disconnect
+// (linkDown) is never publishable either way.
 func hostReady() string {
-	hostMu.Lock()
-	defer hostMu.Unlock()
-	if hostname == "" {
+	// running is part of publishability, not just the cached
+	// flags: a death/stop racing this read must not hand out the
+	// name it is in the middle of clearing. Lock order is
+	// mu -> hostMu, as in observeConnectorOutput.
+	mu.Lock()
+	defer mu.Unlock()
+	if !running {
 		return ""
 	}
-	if connected || (!hostSince.IsZero() &&
-		time.Since(hostSince) > 45*time.Second) {
+	hostMu.Lock()
+	defer hostMu.Unlock()
+	if hostname == "" || linkDown {
+		return ""
+	}
+	if connected {
+		return hostname
+	}
+	if captureFailed && !hostSince.IsZero() &&
+		time.Since(hostSince) > 45*time.Second {
 		return hostname
 	}
 	return ""

@@ -618,9 +618,9 @@ submitScore(!1)};function pollStatus(){document.hidden||fetch('/api/status').the
 ).catch(function(){})}newGame(),requestAnimationFrame(frame),pollStatus(),setInterval(pollStatus,5e3),refreshTop(),
 fetch('/api/assets').then(function(r){if(!r.ok)throw new Error("assets");return r.json()}).then(function(a){document.getElementById("assets").textContent="Asset pack "+a.asset_pack+": "+a.present+"/"+a.total+" verified."}
 ).catch(function(){document.getElementById("assets").textContent="Asset pack verification unavailable."});try{
-var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){
-try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){
-}}catch{}</script></body></html>`
+var wsRetry=1e3;function connectPresence(){var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){wsRetry=1e3;
+try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}};ws.onerror=function(){try{ws.close()}catch{}};ws.onclose=function(){
+setTimeout(connectPresence,wsRetry);wsRetry=Math.min(wsRetry*2,3e4)}}connectPresence()}catch{}</script></body></html>`
 
 // driftlinePageStyle is the shared stylesheet for the about,
 // leaderboard and error pages, in the game page's theme.
@@ -684,7 +684,7 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
 <p>Watch the arena live from <a href="/spectate">Spectate</a>: rooms, pilots online and the current top scores, refreshed every few seconds. The server also hosts a small <a href="/media">media library</a> for the owner -- direct fetch, no transcoding, playback by signed link.</p>
-<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
+<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, with a driftline.json.bak backup), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
 Administrator settings are kept in driftline-settings.dat in the
 server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> - <a href="/media">Media</a> - <a href="/gallery">Gallery</a></p></body></html>`

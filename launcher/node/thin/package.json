@@ -5,12 +5,12 @@
   "main": "index.js",
   "private": true,
   "scripts": {
-    "start": "node index.js"
+    "start": "node --max-old-space-size=32 index.js"
   },
   "engines": {
     "node": ">=16"
   },
   "dependencies": {
-    "koffi": "^3.4.0"
+    "koffi": "3.4.0"
   }
 }

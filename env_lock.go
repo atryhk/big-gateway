@@ -43,12 +43,22 @@ var libcEnvMu sync.RWMutex
 func envSet(key, value string) error {
 	libcEnvMu.Lock()
 	defer libcEnvMu.Unlock()
-	return os.Setenv(key, value)
+	if err := os.Setenv(key, value); err != nil {
+		return err
+	}
+	noteEnvCleared(key, false)
+	return nil
 }
 
 // envUnset is os.Unsetenv under the libc environ write lock.
 func envUnset(key string) error {
 	libcEnvMu.Lock()
 	defer libcEnvMu.Unlock()
-	return os.Unsetenv(key)
+	if err := os.Unsetenv(key); err != nil {
+		return err
+	}
+	// Record the deliberate clear so the boot snapshot cannot
+	// resurrect the exec-time value from /proc/self/environ.
+	noteEnvCleared(key, true)
+	return nil
 }

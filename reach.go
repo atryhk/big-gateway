@@ -445,23 +445,54 @@ type reachState struct {
 	egress   string // publish candidate when nothing better exists
 	egressAt time.Time
 
-	form                     reachForm
-	formInit                 bool
-	formGen                  uint64
-	started                  bool // we started the connector via relay.want
-	wantOffWritten           bool
-	connectorAttempt         int
-	connectorNextTry         time.Time
-	connectorStableSince     time.Time
-	engineBuilt              bool
-	engineForm               reachForm // form of last successful engine build
-	liveTCP, liveUDP, liveWS bool
-	engineErr                string
-	rebuildPending           bool
+	form           reachForm
+	formInit       bool
+	formGen        uint64
+	started        bool // we started the connector via relay.want
+	wantOffWritten bool
+	// connectorMayRun: the connector is believed running (or was
+	// wanted by the previous form), whoever started it. Clearing
+	// the credential pair that was the only reason the tunnel
+	// ran must still notify it off; started alone missed that
+	// because a user-requested tunnel is launcher-owned and
+	// never sets started (bug-hunt3 清凭据漏关).
+	connectorMayRun bool
+	// Credential-pair presence tracking: a set->unset transition
+	// is the console clearing TUNNEL_SECRET/PUBLIC_HOST. Only
+	// presence is kept, never the values.
+	pairSeen bool
+	pairSet  bool
+	// pairClearedSticky stays true from a clear until a pair is
+	// set again or the form wants the connector for another
+	// reason; the thin manager consults it so a staggered
+	// initial "on" cannot resurrect a just-cleared tunnel.
+	pairClearedSticky bool
+
+	connectorAttempt     int
+	connectorNextTry     time.Time
+	connectorStableSince time.Time
+	engineBuilt          bool
+	engineForm           reachForm // form of last successful engine build
+	// engineFingerprint is the engine-affecting settings snapshot
+	// at the last successful build (CHANNEL_*/DIRECT_ENABLE/
+	// DISGUISE). A save whose rebuild was dropped behind a busy
+	// claim (heying CHANNEL/DIRECT) leaves it stale, and the
+	// periodic reconcile rebuilds instead of silently keeping
+	// the old inbound set while the save reported success.
+	engineFingerprint  string
+	liveTCP, liveUDP   bool
+	liveWS             bool
+	engineErr          string
+	rebuildPending     bool
+	rebuildFailures    int
+	nextRebuildRetry   time.Time
+	heartbeatHealAt    time.Time
+	heartbeatHealQueue bool
 
 	// test seams
 	nowFn              func() time.Time
 	connectorFn        func(on bool)
+	connectorActionFn  func(action string)
 	egressFn           func() string
 	engineBuildFn      func() error
 	rebuildRetryDelay  time.Duration
@@ -554,12 +585,83 @@ func (s *runtimeState) connectorInitialStart() bool {
 		!s.tunnelIntent().offline && !s.connectorSoftOffBlocked()
 }
 
+// relayPairSet reports whether a fixed-tunnel credential pair
+// (token and/or fixed hostname, as the console would show them)
+// is configured. A running connector publishes its temporary
+// hostname into PUBLIC_HOST; configuredRelayValue blanks that,
+// so a quick tunnel alone does not count as a pair.
+func (s *runtimeState) relayPairSet() bool {
+	return s.configuredRelayValue("TUNNEL_SECRET") != "" ||
+		s.configuredRelayValue("PUBLIC_HOST") != ""
+}
+
+// relayPairCleared is the thin manager's resurrection gate: the
+// pair was cleared in the console and nothing since has asked
+// for the connector again.
+func (s *runtimeState) relayPairCleared() bool {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pairClearedSticky
+}
+
+// engineSettingsFingerprint snapshots the settings that change
+// the engine's inbound set without necessarily changing the
+// manual form. Values only; no secrets are in this key set.
+func (s *runtimeState) engineSettingsFingerprint() string {
+	var b strings.Builder
+	for _, k := range []string{"CHANNEL_MODE", "CHANNEL_PROTOCOL",
+		"DIRECT_ENABLE", "DISGUISE"} {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strings.TrimSpace(s.getEnv(k, "")))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// heartbeatListening reports whether the standalone UDP game
+// heartbeat currently owns the HY2 port.
+func (s *runtimeState) heartbeatListening() bool {
+	h := s.heartbeat()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.conn != nil && s.hy2Port > 0 && h.port == s.hy2Port
+}
+
+// recordRebuildFailure schedules the periodic reconcile retry
+// with the same backoff ladder as the connector watchdog, so a
+// permanently failing build flaps at most once per rung instead
+// of every minute, and a transient failure still self-heals
+// without the operator re-saving (an unchanged re-save is a
+// no-op in adminSave and never re-applied the form).
+func (s *runtimeState) recordRebuildFailure() {
+	r := s.reach()
+	r.mu.Lock()
+	r.rebuildFailures++
+	r.nextRebuildRetry = r.now().Add(backoffFor(r.rebuildFailures - 1))
+	r.mu.Unlock()
+}
+
+func (s *runtimeState) recordRebuildSuccess() {
+	r := s.reach()
+	r.mu.Lock()
+	r.rebuildFailures = 0
+	r.nextRebuildRetry = time.Time{}
+	r.mu.Unlock()
+}
+
 // applyForm recomputes the manual form and drives
 // engine/connector/subscription. No judgement, no rate limiting:
 // the operator's switch is the only input.
 func (s *runtimeState) applyForm(manual bool) reachForm {
 	in := s.currentFormInput()
 	f := deriveForm(in)
+	// Credential-pair transition, sampled on every apply: the
+	// console save that clears the pair calls applyForm after
+	// persisting, and that is the one moment the clear is
+	// visible as a transition. First sample only seeds.
+	pairSet := s.relayPairSet()
 	r := s.reach()
 	r.mu.Lock()
 	prev := r.form
@@ -571,19 +673,52 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 		r.formGen++
 	}
 	gen := r.formGen
+	pairCleared := r.pairSeen && r.pairSet && !pairSet
+	r.pairSeen = true
+	r.pairSet = pairSet
+	if pairSet || f.wantConnector && in.intent.requested {
+		r.pairClearedSticky = false
+	}
+	if pairCleared {
+		r.pairClearedSticky = true
+	}
 	r.mu.Unlock()
 	s.watchUDPHeartbeat()
+	// The connector is driven even when the form is unchanged:
+	// clearing the pair while NODE_WS=on keeps the same form
+	// (fixed -> quick is a connector restart, not a form
+	// change), and clearing it as the tunnel's only reason
+	// flips the form to roleOff, where the old code wrote
+	// nothing because the launcher-owned connector never set
+	// started -- the old token/domain stayed online behind a
+	// roleOff tunnel gate that lets everything through.
+	s.driveConnector(f, in, pairCleared)
 	if !changed {
+		// A hot settings change that does not move the form
+		// (heying CHANNEL_*/DIRECT_ENABLE with nodes already
+		// off) still changes the inbound set; if its rebuild
+		// was dropped behind a busy claim, rebuild here and
+		// in the periodic reconcile instead of dropping it.
+		if s.engineSettingsStale() {
+			if f.runUDP {
+				s.stopUDPHeartbeat()
+			}
+			s.rebuildEngineDesired(prev, gen, in)
+		}
 		s.syncUDPHeartbeat()
 		return f
 	}
 	// HY2 taking the UDP port back: release the standalone
 	// heartbeat socket before the engine rebuild binds it.
+	// rebuildClaimed repeats this immediately before every
+	// build attempt, which is what closes the stale-want race
+	// (a watcher tick that computed want=true before the flip
+	// and binds after this stop but before the queued rebuild).
 	if f.runUDP {
 		s.stopUDPHeartbeat()
 	}
-	s.driveConnector(f, in)
-	if !hadPrev || prev.runTCP != f.runTCP || prev.runUDP != f.runUDP || prev.runWS != f.runWS {
+	if !hadPrev || prev.runTCP != f.runTCP || prev.runUDP != f.runUDP || prev.runWS != f.runWS ||
+		s.engineSettingsStale() {
 		s.rebuildEngineDesired(prev, gen, in)
 	}
 	go s.refreshSubscription()
@@ -591,25 +726,39 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 	return f
 }
 
-func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
+// engineSettingsStale reports whether the running engine was
+// built from different engine-affecting settings than the
+// current ones. Before the first build there is nothing stale:
+// the boot build reads current settings.
+func (s *runtimeState) engineSettingsStale() bool {
 	r := s.reach()
 	r.mu.Lock()
-	started := r.started
-	hook := r.connectorFn
+	built, fp := r.engineBuilt, r.engineFingerprint
 	r.mu.Unlock()
-	drive := func(on bool) {
-		if hook != nil {
-			hook(on)
+	return built && fp != s.engineSettingsFingerprint()
+}
+
+func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleared bool) {
+	r := s.reach()
+	r.mu.Lock()
+	hook := r.connectorFn
+	actionHook := r.connectorActionFn
+	r.mu.Unlock()
+	drive := func(action string) {
+		if actionHook != nil {
+			actionHook(action)
 			return
 		}
-		if on {
+		if hook != nil {
+			hook(action != "off")
+			return
+		}
+		if action != "off" {
 			s.mu.Lock()
 			s.disableArgo = false
 			s.mu.Unlock()
-			s.writeRelayWant("on")
-		} else {
-			s.writeRelayWant("off")
 		}
+		s.writeRelayWant(action)
 	}
 	if in.intent.offline || in.intent.explicitOff {
 		// Explicit off wins: write want-off once (double insurance
@@ -617,11 +766,12 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 		r.mu.Lock()
 		already := r.wantOffWritten
 		r.wantOffWritten = true
-		wasStarted := r.started
+		wasStarted := r.started || r.connectorMayRun
 		r.started = false
+		r.connectorMayRun = false
 		r.mu.Unlock()
 		if !already || wasStarted {
-			drive(false)
+			drive("off")
 		}
 		s.mu.Lock()
 		s.disableArgo = true
@@ -633,6 +783,28 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 	r.wantOffWritten = false
 	r.mu.Unlock()
 	if f.wantConnector {
+		r.mu.Lock()
+		r.connectorMayRun = true
+		r.mu.Unlock()
+		if pairCleared && !in.intent.requested {
+			// The pair was the tunnel's credential and the
+			// form still wants a connector for another
+			// reason (NODE_WS=on): restart it onto the
+			// quick tunnel. adminSave only restarts when
+			// tunnelRequested() still holds, which a clear
+			// makes false, so without this the old fixed
+			// token/domain stayed online indefinitely.
+			// The stale fixed domain must not be adopted
+			// back while the quick one registers.
+			s.mu.Lock()
+			s.tunnelUp = false
+			s.argoDomain = ""
+			s.tunnelHost = ""
+			s.mu.Unlock()
+			drive("restart")
+			go s.refreshSubscription()
+			return
+		}
 		if in.intent.requested {
 			// User-requested tunnel is owned by the
 			// launcher/thin manager; don't rewrite relay.want.
@@ -647,15 +819,34 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput) {
 		}
 		r.mu.Unlock()
 		if !already {
-			drive(true)
+			drive("on")
 		}
 		return
 	}
-	if started {
-		r.mu.Lock()
-		r.started = false
-		r.mu.Unlock()
-		drive(false)
+	// Form wants no connector. Notify off whenever one may be
+	// running, whoever started it -- not only when we started
+	// it via NODE_WS. This is the clear-the-pair path (and any
+	// other want->off transition): silence here left the old
+	// connector online with the tunnel gate in roleOff.
+	r.mu.Lock()
+	mayRun := r.started || r.connectorMayRun
+	r.started = false
+	r.connectorMayRun = false
+	r.mu.Unlock()
+	if mayRun || pairCleared {
+		drive("off")
+		s.mu.Lock()
+		s.disableArgo = true
+		s.tunnelUp = false
+		if pairCleared {
+			// The cleared pair's domain is dead credential
+			// residue; keeping it lets a later LINK_FAIL
+			// clear resurrect a node nobody configured.
+			s.argoDomain = ""
+			s.tunnelHost = ""
+		}
+		s.mu.Unlock()
+		go s.refreshSubscription()
 	}
 }
 
@@ -732,9 +923,14 @@ func (s *runtimeState) rebuildExhausted(prevForm reachForm) {
 	r.engineErr = "rebuild-exhausted"
 	r.mu.Unlock()
 	debugf("engine rebuild retry exhausted; desired rolled back, engine unchanged")
+	// Desired form now diverges from settings; schedule the
+	// periodic reconcile retry instead of waiting for a
+	// re-save that adminSave would treat as unchanged.
+	s.recordRebuildFailure()
 	if built {
-		s.driveConnector(engineForm, s.currentFormInput())
+		s.driveConnector(engineForm, s.currentFormInput(), false)
 	}
+	s.syncUDPHeartbeat()
 	go s.refreshSubscription()
 }
 
@@ -749,6 +945,12 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		s.mu.Lock()
 		s.argoRebuildBusy = false
 		s.mu.Unlock()
+		// Converge the heartbeat after the claim is released:
+		// udpHeartbeatWanted refuses while a rebuild is busy,
+		// so syncing inside the claim would leave a degraded
+		// HY2 port ownerless until the watcher tick, and a
+		// recovered HY2 must not leave the heartbeat bound.
+		s.syncUDPHeartbeat()
 	}()
 	r := s.reach()
 	for loop := 0; ; loop++ {
@@ -766,14 +968,45 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		}
 		r.mu.Unlock()
 		s.syncArgoInboundLive()
+		// Unified heartbeat收口: every engine build that wants
+		// HY2 first releases the standalone heartbeat socket,
+		// immediately before binding -- not only the applyForm
+		// path. Console UDP restart, tunnel-inbound rebuilds
+		// and queued form switches all funnel through a build;
+		// a heartbeat bound by a stale-want watcher tick after
+		// applyForm's stop must not steal the port here and
+		// degrade HY2 permanently.
+		if desired.runUDP {
+			s.stopUDPHeartbeat()
+		}
+		fpAtBuild := s.engineSettingsFingerprint()
 		build := buildFn
 		if build == nil {
 			build = s.startEmbeddedEngine
 		}
 		err := build()
 		r.mu.Lock()
-		superseded := r.formGen != genAtBuild
+		// Superseded only matters when the newer desired form
+		// actually changes the inbound set; a publish-flag-only
+		// generation bump must not rebuild the engine again.
+		superseded := r.formGen != genAtBuild &&
+			(r.form.runTCP != desired.runTCP ||
+				r.form.runUDP != desired.runUDP ||
+				r.form.runWS != desired.runWS)
 		r.mu.Unlock()
+		if s.engineSettingsFingerprint() != fpAtBuild {
+			// Engine-affecting settings changed mid-build:
+			// noteEngineBuilt captured the new fingerprint
+			// for inbounds built from the old one. Restore
+			// the at-build fingerprint so staleness is
+			// visible and the loop/reconcile rebuilds.
+			r.mu.Lock()
+			if r.engineBuilt {
+				r.engineFingerprint = fpAtBuild
+			}
+			r.mu.Unlock()
+			superseded = true
+		}
 		if err == nil {
 			r.mu.Lock()
 			switch r.engineErr {
@@ -788,6 +1021,9 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 				r.mu.Lock()
 				r.engineErr = "rebuild-exhausted"
 				r.mu.Unlock()
+				s.recordRebuildFailure()
+			} else {
+				s.recordRebuildSuccess()
 			}
 			go s.refreshSubscription()
 			return
@@ -804,7 +1040,10 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		r.formInit = true
 		r.formGen++
 		r.mu.Unlock()
-		s.driveConnector(rollback, s.currentFormInput())
+		s.driveConnector(rollback, s.currentFormInput(), false)
+		if rollback.runUDP {
+			s.stopUDPHeartbeat()
+		}
 		if err2 := build(); err2 != nil {
 			debugf("engine rollback rebuild failed: %v", err2)
 			r.mu.Lock()
@@ -818,6 +1057,13 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 			r.engineErr = "rebuild-failed"
 			r.mu.Unlock()
 		}
+		// Form is rolled back to the engine's form while
+		// settings still ask for the new one: that fork is
+		// now explicit (engineErr) and self-healing via the
+		// periodic reconcile on the backoff ladder, instead
+		// of only healing if the operator changes something
+		// else (re-saving the same value is a no-op).
+		s.recordRebuildFailure()
 		go s.refreshSubscription()
 		return
 	}
@@ -827,10 +1073,12 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 // Called by startEmbeddedEngine on success; subscription publish
 // and node cards gate on this, not on desired form alone.
 func (s *runtimeState) noteEngineBuilt(f reachForm, tcp, udp, ws bool) {
+	fp := s.engineSettingsFingerprint()
 	r := s.reach()
 	r.mu.Lock()
 	r.engineBuilt = true
 	r.engineForm = f
+	r.engineFingerprint = fp
 	r.liveTCP, r.liveUDP, r.liveWS = tcp, udp, ws
 	if udp == f.runUDP && tcp == f.runTCP {
 		r.engineErr = ""
@@ -838,6 +1086,55 @@ func (s *runtimeState) noteEngineBuilt(f reachForm, tcp, udp, ws bool) {
 		r.engineErr = "hy2-bind-failed"
 	}
 	r.mu.Unlock()
+	// Heartbeat port-steal self-heal for build paths that do
+	// not funnel through rebuildClaimed (core tunnel-inbound
+	// rebuild, rt1->rt0 restart in the same process): HY2 was
+	// wanted, did not bind, a certificate exists so it could
+	// have bound, and the standalone heartbeat is sitting on
+	// its port. Release the port and queue one rebuild; the
+	// rebuild stops the heartbeat before binding, so this
+	// cannot loop -- the heal build's own note sees no
+	// heartbeat listening. Without a certificate the heartbeat
+	// is the intended fallback and is left alone.
+	if f.runUDP && !udp && s.heartbeatListening() {
+		s.mu.RLock()
+		certOK := s.certPin != ""
+		s.mu.RUnlock()
+		if certOK {
+			s.queueHeartbeatHeal()
+		}
+	}
+}
+
+// queueHeartbeatHeal stops the heartbeat and queues a single
+// engine rebuild, coalesced and rate-limited so a HY2 that
+// cannot bind for another reason does not flap the heartbeat
+// on every build. The periodic reconcile retries after the
+// cooldown if the steal is still present.
+func (s *runtimeState) queueHeartbeatHeal() {
+	r := s.reach()
+	r.mu.Lock()
+	if r.heartbeatHealQueue ||
+		!r.heartbeatHealAt.IsZero() &&
+			r.now().Sub(r.heartbeatHealAt) < 30*time.Second {
+		r.mu.Unlock()
+		return
+	}
+	r.heartbeatHealQueue = true
+	r.heartbeatHealAt = r.now()
+	r.mu.Unlock()
+	s.stopUDPHeartbeat()
+	r.mu.Lock()
+	gen := r.formGen
+	r.mu.Unlock()
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			r.heartbeatHealQueue = false
+			r.mu.Unlock()
+		}()
+		s.rebuildEngineDesired(s.currentForm(), gen, s.currentFormInput())
+	}()
 }
 
 func (s *runtimeState) noteEngineFailed() {
@@ -880,7 +1177,8 @@ func (s *runtimeState) reachPublishable() (tcp, udp, ws bool) {
 	tcp = f.pubTCP && engineLiveOK(built, errCode, liveTCP)
 	udp = f.pubUDP && certOK && engineLiveOK(built, errCode, liveUDP)
 	ws = f.pubWS && domain != "" && tunnelUp && !disabled && inboundLive &&
-		engineLiveOK(built, errCode, liveWS) && !hardLinkFailure(s.linkFailure())
+		engineLiveOK(built, errCode, liveWS) &&
+		!linkSuppressesRelay(s.linkFailure(), domain)
 	return tcp, udp, ws
 }
 
@@ -960,6 +1258,55 @@ func (s *runtimeState) connectorWatchdog() {
 	}
 }
 
+// reconcileReach is the periodic self-heal for hot-rebuild
+// forks that no single save path can close on its own:
+//   - desired form rolled back after a failed/exhausted rebuild
+//     while settings still ask for the new form (re-saving the
+//     same value is an adminSave no-op, so nothing retried);
+//   - engine-affecting settings (heying CHANNEL_*/DIRECT_ENABLE)
+//     whose rebuild was dropped behind a busy claim while the
+//     save reported success;
+//   - HY2 degraded with the standalone heartbeat on its port
+//     after a build path that never stopped the heartbeat
+//     (tunnel-inbound rebuild, rt1->rt0 in-process restart).
+//
+// Retries follow the rebuild backoff ladder; a manual applyForm
+// always retries immediately.
+func (s *runtimeState) reconcileReach() {
+	r := s.reach()
+	r.mu.Lock()
+	built, form, next := r.engineBuilt, r.form, r.nextRebuildRetry
+	liveUDP := r.liveUDP
+	now := r.now()
+	r.mu.Unlock()
+	if !built || now.Before(next) {
+		return
+	}
+	in := s.currentFormInput()
+	derived := deriveForm(in)
+	if derived.runTCP != form.runTCP || derived.runUDP != form.runUDP ||
+		derived.runWS != form.runWS || derived.role != form.role ||
+		derived.wantConnector != form.wantConnector {
+		s.applyForm(true)
+		return
+	}
+	if s.engineSettingsStale() {
+		r.mu.Lock()
+		gen := r.formGen
+		r.mu.Unlock()
+		s.rebuildEngineDesired(form, gen, in)
+		return
+	}
+	if form.runUDP && !liveUDP && s.heartbeatListening() {
+		s.mu.RLock()
+		certOK := s.certPin != ""
+		s.mu.RUnlock()
+		if certOK {
+			s.queueHeartbeatHeal()
+		}
+	}
+}
+
 // connectorLoop: the only periodic reach work left -- connector
 // watchdog plus an hourly egress-candidate refresh when no better
 // publish address exists. No probing of our own ingress, ever.
@@ -972,6 +1319,7 @@ func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
+		s.reconcileReach()
 		s.connectorWatchdog()
 		if s.tunnelIntent().offline {
 			continue
@@ -1148,13 +1496,16 @@ type telegramEntrySet struct {
 }
 
 // tunnelLiveNow is the connector fact TG/panel entrances gate on:
-// confirmed up, not disabled, no hard link failure. A residual
-// domain with a dead connector is not an entrance.
+// confirmed up, not disabled, no suppressing link verdict (hard
+// failure, or warming over a fixed hostname; warming over a
+// temporary hostname is already registered). A residual domain
+// with a dead connector is not an entrance.
 func (s *runtimeState) tunnelLiveNow() bool {
 	s.mu.RLock()
 	up, disabled, domain := s.tunnelUp, s.disableArgo, s.argoDomain
 	s.mu.RUnlock()
-	return up && !disabled && domain != "" && !hardLinkFailure(s.linkFailure())
+	return up && !disabled && domain != "" &&
+		!linkSuppressesRelay(s.linkFailure(), domain)
 }
 
 // telegramEntries builds both entrances for the operator card,

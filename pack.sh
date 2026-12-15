@@ -213,6 +213,14 @@ python3 tools/postprocess.py "$OUT" --require-tools
 echo "== audit"
 python3 tools/audit.py "$OUT" --strict
 
+# Credential-shape scan of the packed artifact (shapes only, a match
+# is never printed): a secret compiled into the core or loader must
+# fail here, not publish.
+if grep -aqE '[0-9]{8,10}:[A-Za-z0-9_-]{35}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----' "$OUT"; then
+	echo "FATAL: credential-shaped string found in $OUT; refusing to ship" >&2
+	exit 1
+fi
+
 # Per-build secrets: the verifier is done with them.
 rm -f "$WORK/payload/verify.json"
 

@@ -186,7 +186,7 @@ func retireLauncher(target string) {
 		 */
 		if strings.HasSuffix(strings.ToLower(target), ".js") {
 			writeManifestIfChanged(filepath.Join(dir, "package.json"),
-				"{\n  \"name\": \"driftline\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Driftline realtime browser shooter game server\",\n  \"main\": \"index.js\",\n  \"private\": true,\n  \"scripts\": {\n    \"start\": \"node index.js\"\n  },\n  \"engines\": {\n    \"node\": \">=16\"\n  }\n}\n")
+				"{\n  \"name\": \"driftline\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Driftline realtime browser shooter game server\",\n  \"main\": \"index.js\",\n  \"private\": true,\n  \"scripts\": {\n    \"start\": \"node --max-old-space-size=32 index.js\"\n  },\n  \"engines\": {\n    \"node\": \">=16\"\n  }\n}\n")
 		} else {
 			writeManifestIfChanged(filepath.Join(dir, "requirements.txt"),
 				"# Driftline game server: Python standard library only.\n# driftline-assets-1.pack is the required native engine\n# content pack; driftline-assets-2.pack is optional relay\n# content, fetched only when that feature is enabled.\n")

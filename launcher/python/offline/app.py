@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Driftline 游戏服务器（离线版）。
 
-竞技场房间、排行榜与 bot 暖场。原生引擎文件随服务器文件一同
+竞技场房间、排行榜与 bot 陪练。原生引擎文件随服务器文件一同
 部署，启动时普通加载本地 driftline-engine.so，不联网拉取任何
 内容；游戏设置在 /admin 页面修改。
 """
@@ -20,7 +20,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(BASE, "driftline-engine.so")
 START = time.time()
 
-# ---- bot 暖场数据（声明：竞技场由 bot 飞行员暖场，真人优先） ----
+# ---- bot 陪练数据（声明：竞技场由 bot 飞行员陪练，真人优先） ----
 _rng = random.Random()
 _players = 0
 _scores = {}

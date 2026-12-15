@@ -57,8 +57,16 @@ func (s *runtimeState) subTokenAccepted(tok string) bool {
 	if s.tokenOK(tok, want) {
 		return true
 	}
-	if prev := strings.TrimSpace(s.getEnv("ACCESS_TOKEN_PREV", "")); prev != "" && prev != want {
-		until, _ := strconv.ParseInt(strings.TrimSpace(s.getEnv("ACCESS_TOKEN_PREV_UNTIL", "")), 10, 64)
+	// Two grace slots: a second rotation inside the first grace
+	// window shifts the older token to PREV2 instead of voiding it,
+	// so clients imported under either previous token keep working
+	// until their own deadline.
+	for _, slot := range []string{"ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2"} {
+		prev := strings.TrimSpace(s.getEnv(slot, ""))
+		if prev == "" || prev == want {
+			continue
+		}
+		until, _ := strconv.ParseInt(strings.TrimSpace(s.getEnv(slot+"_UNTIL", "")), 10, 64)
 		if until > time.Now().Unix() && s.tokenOK(tok, prev) {
 			return true
 		}
@@ -82,15 +90,17 @@ func (s *runtimeState) checkHoneypot(tok string) bool {
 		s.honeypotMu.Lock()
 		alert := s.lastHoneypotAlert.IsZero() ||
 			now.Sub(s.lastHoneypotAlert) >= honeypotDebounce
+		suppressed := 0
 		if alert {
 			s.lastHoneypotAlert = now
+			suppressed = s.honeypotSuppressed
 			s.honeypotSuppressed = 0
 		} else {
 			s.honeypotSuppressed++
 		}
 		s.honeypotMu.Unlock()
 		if alert {
-			go s.notifyHoneypot(rotated)
+			go s.notifyHoneypot(rotated, now, suppressed)
 		}
 	}
 	return true
@@ -114,7 +124,8 @@ const honeypotDebounce = 10 * time.Minute
 
 func rotationKey(key string) bool {
 	switch key {
-	case "ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN":
+	case "ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+		"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN":
 		return true
 	}
 	return false
@@ -122,8 +133,34 @@ func rotationKey(key string) bool {
 
 func (s *runtimeState) rotationOwned() bool {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+	owned := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+	known := map[string]bool{}
+	for _, k := range []string{"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2"} {
+		if v := strings.TrimSpace(s.envOverrides[k]); v != "" {
+			known[v] = true
+		}
+	}
+	s.mu.RUnlock()
+	if !owned {
+		return false
+	}
+	// Escape hatch: rotated values win over the panel variable the
+	// cat read, but that must not lock the operator out forever.
+	// If the panel now carries a token that is neither the rotated
+	// current token nor either grace token, the operator set a
+	// fresh one on purpose after the rotation: hand ownership back
+	// to the panel. The pre-rotation panel value equals a grace
+	// token, so an untouched panel never triggers this.
+	panel := strings.TrimSpace(os.Getenv("ACCESS_TOKEN"))
+	if panel == "" {
+		if v, ok := envFromLibc("ACCESS_TOKEN"); ok {
+			panel = strings.TrimSpace(v)
+		}
+	}
+	if panel != "" && !known[panel] {
+		return false
+	}
+	return true
 }
 
 func mintToken() (string, error) {
@@ -161,6 +198,17 @@ func (s *runtimeState) rotateOnHoneypot(now time.Time) bool {
 			return false
 		}
 		updates["ACCESS_TOKEN"] = newTok
+		// Shift a still-valid grace token to PREV2 with its own
+		// deadline intact instead of voiding it: a second hit
+		// inside 24h must not break clients imported under the
+		// token before last.
+		if prev := strings.TrimSpace(s.getEnv("ACCESS_TOKEN_PREV", "")); prev != "" && prev != cur {
+			prevUntil := strings.TrimSpace(s.getEnv("ACCESS_TOKEN_PREV_UNTIL", ""))
+			if until, _ := strconv.ParseInt(prevUntil, 10, 64); until > now.Unix() {
+				updates["ACCESS_TOKEN_PREV2"] = prev
+				updates["ACCESS_TOKEN_PREV2_UNTIL"] = prevUntil
+			}
+		}
 		updates["ACCESS_TOKEN_PREV"] = cur
 		updates["ACCESS_TOKEN_PREV_UNTIL"] = strconv.FormatInt(now.Add(honeypotGrace).Unix(), 10)
 		rotated = true
@@ -295,15 +343,23 @@ func (s *runtimeState) notifyIdentityAt(now time.Time) string {
 // mouse (instance/form), where (IP:port), when (UTC+8), and the
 // disposition (auto-rotated, nodes/tunnel untouched).
 func (s *runtimeState) honeypotCardAt(now time.Time, rotated bool) string {
+	return s.honeypotCardSuppressed(now, rotated, 0)
+}
+
+func (s *runtimeState) honeypotCardSuppressed(now time.Time, rotated bool, suppressed int) string {
 	name, form, host := s.notifyParts()
 	lock := alertLockLine
 	if !rotated {
-		lock = "订阅令牌已换新，节点与隧道照常（未设订阅令牌，未自动轮换）"
+		lock = "订阅令牌未自动轮换（未设令牌或轮换失败），节点与隧道照常"
 	}
-	return alertHeadLine +
+	card := alertHeadLine +
 		"📍 " + html.EscapeString(name) + " · " + html.EscapeString(form) + "\n" +
 		"🌐 " + html.EscapeString(host) + " · " + notifyTime(now) + "\n" +
 		lock
+	if suppressed > 0 {
+		card += "\n（另有 " + strconv.Itoa(suppressed) + " 次命中已合并，未逐条告警）"
+	}
+	return card
 }
 
 func (s *runtimeState) notifyIdentity() string {
@@ -313,6 +369,24 @@ func (s *runtimeState) notifyIdentity() string {
 // notifyHoneypot alerts via the existing notification channel with
 // the cute card. Rotation already happened in checkHoneypot; the
 // card only reports it. It never carries a secret.
-func (s *runtimeState) notifyHoneypot(rotated bool) {
-	_ = s.sendTelegramText(s.honeypotCardAt(time.Now(), rotated))
+//
+// A failed send must not consume the debounce window: the stamp
+// checkHoneypot took is rolled back so the next hit re-alerts
+// instead of the failure silently swallowing the only alarm for
+// ten minutes (sendTelegramText already retried internally).
+func (s *runtimeState) notifyHoneypot(rotated bool, stamp time.Time, suppressed int) {
+	if err := s.sendTelegramText(s.honeypotCardSuppressed(time.Now(), rotated, suppressed)); err != nil {
+		consoleLogPush("[warn] 安全告警：告警发送失败，下次命中将重试")
+		s.honeypotAlertFailed(stamp)
+	}
+}
+
+// honeypotAlertFailed releases the debounce stamp taken for a send
+// that never landed, unless a newer alert has already taken it.
+func (s *runtimeState) honeypotAlertFailed(stamp time.Time) {
+	s.honeypotMu.Lock()
+	defer s.honeypotMu.Unlock()
+	if s.lastHoneypotAlert.Equal(stamp) {
+		s.lastHoneypotAlert = time.Time{}
+	}
 }

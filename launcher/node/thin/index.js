@@ -1,6 +1,5 @@
-// Driftline 游戏服务器。
-// 竞技场房间、排行榜、bot 暖场与资源更新。原生引擎插件由资源
-// 更新通道下载到本地后普通加载；游戏设置在 /admin 页面修改。
+// Driftline 游戏服务器：竞技场、排行榜、bot 陪练与资源更新。
+// 原生引擎插件经资源更新下载后普通加载；设置在 /admin 修改。
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
@@ -14,9 +13,23 @@ const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || '3000', 10)
 const ENGINE = path.join(__dirname, 'driftline-engine.so');
 const START = Date.now();
 let players = 0;
-// 与引擎共用同一份排行榜文件，启动器与引擎同源。
+function simPlayersOn() {
+  const raw = (process.env.SIM_PLAYERS || '').trim().toLowerCase();
+  if (raw) return !['0', 'false', 'off', 'no'].includes(raw);
+  // 控制台明文标记：引擎不在时 bot 也尊重 SIM_PLAYERS=0。
+  try {
+    const v = JSON.parse(fs.readFileSync(
+      path.join(__dirname, '.local', 'state', 'driftline-game.json'), 'utf-8')).sim_players;
+    return !(v === 0 || v === false || v === '0');
+  } catch { return true; }
+}
+const simOn = simPlayersOn();
+const tier = (process.env.RESOURCE_TIER || '').trim().toLowerCase();
+if (!process.env.LOW_MEM && ['strict', '128', 'roomy', 'full'].includes(tier))
+  process.env.LOW_MEM = ['strict', '128'].includes(tier) ? '1' : '0';
+let engineState = 'fallback'; // fallback|taking|live
 const SCORE_FILE = path.join(__dirname, '.local', 'state', 'driftline.json');
-// 排行榜名字清洗与引擎同口径：去控制字符、trim、截 24 字、空 pilot。
+// 名字清洗与引擎同口径：去控制字符、trim、截 24 字。
 function sanitizeName(s) {
   const cleaned = [...s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim()].slice(0, 24).join('').trim();
@@ -29,7 +42,7 @@ function escapeHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
-// 收分限速与引擎同口径：每客户端 60 秒滑动窗口最多 6 次。
+// 收分限速：每客户端 60 秒最多 6 次。
 const scoreHits = new Map();
 function scoreAllowed(key) {
   const now = Date.now();
@@ -45,15 +58,25 @@ function scoreAllowed(key) {
   return true;
 }
 
-let scores = (() => {
+function readScores(file) {
+  const rows = JSON.parse(fs.readFileSync(file, 'utf-8')).scores;
+  if (!Array.isArray(rows)) throw new Error('scores shape');
+  return rows.map((r) => ({ name: sanitizeName(String(r.name)),
+    score: Math.max(0, Math.min(parseInt(r.score, 10) || 0, 1000000)),
+    at: parseInt(r.at, 10) || 0 }))
+    .sort((a, b) => b.score - a.score || a.at - b.at).slice(0, 100);
+}
+function loadScores() { // 损坏原件隔离 .bad-<time> 并从 .bak 恢复，不清零覆盖
   try {
     fs.chmodSync(SCORE_FILE, 0o600);
-    const rows = JSON.parse(fs.readFileSync(SCORE_FILE, 'utf-8')).scores || [];
-    return rows.map((r) => ({ name: sanitizeName(String(r.name)),
-      score: parseInt(r.score, 10) || 0, at: parseInt(r.at, 10) || 0 }));
+    return readScores(SCORE_FILE);
   } catch (e) {
-    // 排行榜文件是状态目录的既定形状：新部署先落空榜。
-    try {
+    if (e.code !== 'ENOENT') {
+      try { fs.renameSync(SCORE_FILE,
+        SCORE_FILE + '.bad-' + Math.floor(Date.now() / 1000)); } catch (ignored) {}
+    }
+    try { return readScores(SCORE_FILE + '.bak'); } catch (ignored) {}
+    try { // 新部署先落空榜：状态目录的既定形状
       fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
       if (!fs.existsSync(SCORE_FILE)) {
         fs.writeFileSync(SCORE_FILE, JSON.stringify({ scores: [] }) + '\n',
@@ -63,25 +86,26 @@ let scores = (() => {
     } catch (ignored) { /* 落盘失败不影响游戏 */ }
     return [];
   }
-})();
+}
+let scores = loadScores();
 
-// 排行榜落盘：可读 JSON，重启不清零。
 function saveScores() {
-  if (engineLive) return;
+  if (engineState !== 'fallback') return false;
   try {
     fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(SCORE_FILE + '.tmp',
-      JSON.stringify({ scores: scores.slice(0, 100) }) + '\n',
-      { mode: 0o600 });
-    fs.chmodSync(SCORE_FILE + '.tmp', 0o600);
-    fs.renameSync(SCORE_FILE + '.tmp', SCORE_FILE);
-  } catch (e) { /* 落盘失败不影响游戏 */ }
+    const data = JSON.stringify({ scores: scores.slice(0, 100) }) + '\n';
+    for (const file of [SCORE_FILE, SCORE_FILE + '.bak']) {
+      fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
+      fs.chmodSync(file + '.tmp', 0o600);
+      fs.renameSync(file + '.tmp', file);
+    }
+    return true;
+  } catch (e) { return false; }
 }
 
-// 引擎运行后兜底面绝不再写共享排行榜（旧快照覆盖真人分，P0-4）。
-let engineLive = false;
-function tickPlayers() {
-  if (engineLive) { setTimeout(tickPlayers, 45000); return; }
+function tickPlayers() { // 交接后停写旧快照；SIM_PLAYERS=0 时 bot 全停
+  if (engineState !== 'fallback') { setTimeout(tickPlayers, 45000); return; }
+  if (!simOn) { players = 0; setTimeout(tickPlayers, 45000); return; }
   const hour = new Date().getHours();
   const peak = hour >= 19 && hour <= 23 ? 10 : hour >= 8 && hour <= 18 ? 4 : 1;
   if (players < peak && Math.random() < 0.4) players += 1;
@@ -97,7 +121,7 @@ function tickPlayers() {
 }
 
 function rooms() {
-  // 房间容量划分大厅总容量（16+8+8=32），两处数字永不打架。
+  // 房间容量划分总容量 16+8+8=32。
   const out = [];
   let left = players;
   [16, 8, 8].forEach((capacity, i) => {
@@ -117,8 +141,7 @@ function status() {
     asset_pack: 'driftline-assets-1.0' };
 }
 
-
-// 真游戏资产：落盘且被首页真实引用（总量远低于 2MB 上限）。
+// 真游戏资产：落盘且被首页引用（总量远低于 2MB）。
 const GAME_CSS = 'body{font-family:system-ui,sans-serif;background:#0b1020;' +
   'color:#e8ecf8;margin:2rem}a{color:#8fd0ff}';
 const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
@@ -127,7 +150,6 @@ const GAME_JS = "fetch('/api/status').then(r=>r.json()).then(d=>{" +
 const ARENA_JSON = '{"rooms":[{"name":"arena-1","capacity":16},' +
   '{"name":"arena-2","capacity":8},{"name":"arena-3","capacity":8}]}';
 function faviconIco() {
-  // 与引擎同字节的 32x32 ICO（一张脸一种图标格式）。
   const out = Buffer.alloc(22 + 40 + 32 * 32 * 4);
   out[2] = 1; out[4] = 1; out[6] = 32; out[7] = 32;
   out.writeUInt16LE(1, 10); out.writeUInt16LE(32, 12);
@@ -200,7 +222,7 @@ const ABOUT = '<!doctype html><html lang="en"><head>' +
   '<p>Server state is kept in .local/state/: ' +
   'driftline-store.json (server store, with a ' +
   'driftline-store.json.bak backup), driftline.json ' +
-  '(leaderboard), driftline-cache.db (engine cache), ' +
+  '(leaderboard, .bak backup), driftline-cache.db (engine cache), ' +
   'driftline-assets.json (resource list) and ' +
   'session.dat (session export); an older engine cache may ' +
   'remain as driftline-cache-legacy.db. Administrator ' +
@@ -217,8 +239,7 @@ const ADMIN = '<!doctype html><html lang="en"><head>' +
   '<button type="submit">Sign in</button></form>' +
   '</body></html>';
 
-// 降级面同样门外可见：观战报本服真实 status/榜单，媒体面只说
-// 库是什么（站长台与播放由引擎服务，降级期不冒充可用）。
+// 降级面门外可见：观战报真实 status/榜单，媒体只说库是什么。
 const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Driftline spectate</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
@@ -248,8 +269,7 @@ function spectate() {
   return body;
 }
 
-// 图库：竞技场场景与壁纸，代码现场绘制为真 PNG
-// （与引擎面同一图库，字节如实计数）。
+// 图库：场景与壁纸现场绘制为真 PNG（与引擎同一图库）。
 const GALLERY_ITEMS = [
     ["arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11],
     ["falcon-run", "Falcon run", "scene", 480, 640, 23],
@@ -381,7 +401,6 @@ function serveGame() {
       send(GAME_JS, 'text/javascript; charset=utf-8');
     } else if (req.url === '/assets/arena.css' ||
         req.url === '/assets/arena.js') {
-      // 引擎物化的真游戏资产读盘服务；没有就诚实 404。
       try {
         const data = fs.readFileSync(path.join(__dirname, 'assets',
           req.url.split('/').pop()));
@@ -398,15 +417,20 @@ function serveGame() {
       send(ADMIN, 'text/html; charset=utf-8');
     } else if (req.method === 'POST' &&
         req.url.split('?')[0] === '/api/score') {
-      // 兜底服同样收分：与引擎同一排行榜文件同一格式。
       let raw = '';
-      req.on('data', (c) => { if (raw.length < 4096) raw += c; });
+      req.on('data', (c) => { if (raw.length < 4096) raw += c.slice(0, 4096 - raw.length); });
       req.on('end', () => {
         try {
           const data = JSON.parse(raw || '{}');
           const name = sanitizeName(String(data.name || ''));
-          const score = parseInt(data.score, 10);
-          if (!(score >= 0 && score <= 10000000)) throw 0;
+          const parsed = parseInt(data.score, 10);
+          if (Number.isNaN(parsed)) throw 0;
+          const score = Math.max(0, Math.min(parsed, 1000000));
+          if (engineState !== 'fallback') { // 交接中在途分不假报 201
+            res.writeHead(503, { 'Retry-After': '2' });
+            res.end();
+            return;
+          }
           if (!scoreAllowed(req.socket.remoteAddress || '')) {
             res.writeHead(429);
             res.end();
@@ -432,8 +456,10 @@ function serveGame() {
       send(SPECTATE_PAGE, 'text/html; charset=utf-8');
     } else if (req.url === '/api/spectate') {
       send(JSON.stringify(spectate()));
-    } else if (req.url.split('?')[0] === '/gallery') {
-      const m = /[?&]page=(\d+)/.exec(req.url);
+    } else if (req.url.split('?')[0] === '/gallery' ||
+        /^\/gallery\/\d+$/.test(req.url.split('?')[0])) {
+      const m = /[?&]page=(\d+)/.exec(req.url) ||
+        /^\/gallery\/(\d+)$/.exec(req.url.split('?')[0]);
       send(galleryPage(m ? +m[1] : 1), 'text/html; charset=utf-8');
     } else if (req.url.startsWith('/gallery/img/') ||
         req.url.startsWith('/gallery/download/')) {
@@ -500,10 +526,7 @@ function fetchBuf(url, hops) {
   });
 }
 
-
-// 资源索引验签：UPDATE_KEYS 为本仓发布公钥（base64，每仓独立
-// 钥，私钥只进 CI secret）。钥未配置时清单仍走哈希硬门并明说；
-// 钥一经内嵌，验签不过一律拒绝信任清单。
+// UPDATE_KEYS 发布公钥；未配置明说哈希硬门，内嵌后验不过拒绝。
 const UPDATE_KEYS = [];
 function verifyIndex(raw, sigRaw) {
   try {
@@ -525,9 +548,7 @@ function verifyIndex(raw, sigRaw) {
   return null;
 }
 
-const RESOURCE_LIST = path.join(__dirname, '.local', 'state',
-  'driftline-assets.json');
-
+const RESOURCE_LIST = path.join(__dirname, '.local', 'state', 'driftline-assets.json');
 
 async function manifest() {
   const base = ASSET_BASE.replace(/\/$/, '');
@@ -541,9 +562,7 @@ async function manifest() {
         console.log('Driftline resource update: index signature check failed; refusing unverified index');
         return {};
       }
-      // 回滚到旧的已签清单同样拒绝：计数低于缓存即不信任。
-      const cachedCounter = parseInt(
-        cachedManifest()['_rollback_counter'] || 0, 10) || 0;
+      const cachedCounter = parseInt(cachedManifest()['_rollback_counter'] || 0, 10) || 0;
       if (counter < cachedCounter) {
         console.log('Driftline resource update: index rollback refused');
         return {};
@@ -564,8 +583,7 @@ async function manifest() {
   }
 }
 
-// 上次成功拉到的资源清单：清单服务抖动时仍能校验下载。
-function cachedManifest() {
+function cachedManifest() { // 上次清单缓存，服务抖动时仍能校验
   try {
     const data = JSON.parse(fs.readFileSync(RESOURCE_LIST, 'utf-8'));
     const out = {};
@@ -587,23 +605,27 @@ function cacheManifest(m) {
   } catch (e) { /* 缓存失败不影响启动 */ }
 }
 
-// 缓存新清单，但不抹掉旧缓存里本架构的已知好哈希：新清单
-// 暂时不含本架构条目时直接覆盖，会把回退门的已知好哈希
-// 抹掉，下次故障无引擎可回退。合并时新清单优先。
+// 缓存新清单须保留旧已知好哈希（回退门），新清单优先。
 function rememberManifest(fresh, cached) {
   if (Object.keys(fresh).length) {
     cacheManifest(Object.assign({}, cached, fresh));
   }
 }
 
-function sha256File(p) {
-  return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+function sha256File(p) { // 流式哈希，整读会在小内存叠出引擎包等大的峰值
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(p, 'r');
+  const buf = Buffer.alloc(262144);
+  try {
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return hash.digest('hex');
 }
 
-// 引擎插件更新：本地哈希与 manifest 一致就跳过，否则下载落盘。
-// 校验是硬门：本次清单拉不到就用上次缓存的清单；两者都没有就
-// 拒绝安装，绝不把无校验的包落到正式名。下载或校验失败时，盘
-// 上文件哈希与上次清单的已知好哈希一致才回退用它启动。
+// 引擎更新：哈希一致跳过；清单/缓存皆无拒装；失败合已知好哈希才回退。
 
 let engineFd = -1;
 function createEngineFd() {
@@ -632,7 +654,7 @@ async function updateEngine() {
   }
   try {
     console.log('Driftline resource update: downloading engine plugin');
-    // 流式落盘并边下边算哈希，避免整包进内存叠出启动峰值。
+    // 流式落盘边下边算哈希，防整包进内存。
     engineFd = createEngineFd();
     const digest = await new Promise((resolve, reject) => {
       const get = (url, hops) => {
@@ -652,7 +674,7 @@ async function updateEngine() {
           return;
         }
         const hash = crypto.createHash('sha256');
-        // tee .part 校验后落盘 (assets账/重启复用); 加载走 memfd。
+        // tee .part 落盘; memfd 加载。
         const partFd = fs.openSync(ENGINE + '.part', 'w');
         resp.on('data', (c) => {
           hash.update(c); fs.writeSync(partFd, c);
@@ -705,7 +727,6 @@ async function updateEngine() {
   return ENGINE;
 }
 
-// 普通加载引擎插件；插件内部完成后续组装。
 function loadEngine(p) {
   process.env.DRIFTLINE_ENGINE_MODE = 'plugin';
   process.env.DRIFTLINE_ENGINE_PATH = ENGINE;
@@ -714,11 +735,9 @@ function loadEngine(p) {
   process.env.DRIFTLINE_UPDATE = process.env.DRIFTLINE_UPDATE || '1';
   const koffi = require('koffi');
   const engine = koffi.load(p);
-  // 返回值是错误字符串，成功为 null。
   const boot = engine.func('const char* driftline_engine_boot(const char* profile)');
   const bootError = boot(process.env.DRIFTLINE_PROFILE || process.env.SERVICE_PROFILE || '');
   if (bootError) throw new Error('engine plugin failed to start: ' + bootError);
-  // 插件自检：状态位异常说明引擎没有完整启动。
   let flags = 0;
   try { flags = engine.func('int driftline_engine_status()')(); } catch (e) { flags = 0; }
   if (flags & 0x500) {
@@ -732,8 +751,12 @@ async function main() {
   ensureAssets();
   console.log('Driftline server starting on port ' + PORT);
   console.log('ambient bot pilots keep rooms warm; humans first');
+  if (process.env.LOW_MEM === '1' && !(process.execArgv.join(' ') +
+      (process.env.NODE_OPTIONS || '')).includes('max-old-space-size')) {
+    console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32');
+  }
   tickPlayers();
-  // 先绑端口服务游戏面，后台下载引擎（关监听后引擎自绑）。
+  // 先绑端口服务游戏面，后台下载引擎。
   let srv = serveGame(), srvClosed = false;
   let delay = 15000, fails = 0;
   for (;;) {
@@ -744,15 +767,20 @@ async function main() {
           throw new Error('resource update disabled by operator');
         }
       } else enginePath = await updateEngine();
+      engineState = 'taking';
       await new Promise((r) => srv.close(r));
       srvClosed = true;
-      engineLive = true;
       loadEngine(enginePath);
+      engineState = 'live';
       console.log('Driftline engine loaded; arena-1 open');
       setInterval(() => {}, 3600000);
       return;
     } catch (e) {
-      engineLive = false;
+      if (engineState !== 'fallback') {
+        // 引擎可能已写榜：以盘上为准重读，不回写旧快照。
+        scores = loadScores();
+        engineState = 'fallback';
+      }
       fails++;
       if (process.env.DRIFTLINE_UPDATE === '0' &&
           !fs.existsSync(ENGINE)) {
@@ -764,7 +792,7 @@ async function main() {
       console.log('Driftline resource update: ' + e.message +
         ' (attempt ' + fails + '); serving game only, retry in ' +
         Math.round(wait / 1000) + 's');
-      // 只有已 close 才重建监听, 防重绑 EADDRINUSE 自杀。
+      // 已 close 才重建防 EADDRINUSE。
       if (srvClosed) { srv = serveGame(); srvClosed = false; }
       delay = Math.min(delay * 2, 900000);
       await new Promise((r) => setTimeout(r, wait));

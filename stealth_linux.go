@@ -87,7 +87,8 @@ import (
 var sensitivePrefixes = []string{
 	// Neutral names (what a new setup uses).
 	"TUNNEL_SECRET",
-	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN",
+	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+	"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN",
 	"NOTIFY_NAME", "INSTANCE_NAME",
 	"NOTIFY_TOKEN",
 	"PUBLIC_HOST",
@@ -268,7 +269,8 @@ var snapshotLateKeys = []string{
 	// Subscription path and auth (Z1, 2026-12-11).
 	"API_PATH", "SUB_PATH",
 	"API_PATH_SEED", "SUB_PATH_RANDOM",
-	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL", "HONEYPOT_TOKEN", "SUB_TOKEN",
+	"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+	"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN", "SUB_TOKEN",
 	"NOTIFY_NAME", "INSTANCE_NAME",
 	// Notification (same hole; without this a file-set token is lost
 	// and the core falls back to the compiled-in defaults).
@@ -303,12 +305,19 @@ func snapshotEnv() {
 	if app.envOverrides == nil {
 		app.envOverrides = make(map[string]string)
 	}
+	// Every name copied out of the environment is recorded as
+	// environ-sourced (admin.go): the merged envOverrides view is
+	// for readers, but settings persistence must be able to tell
+	// these names apart from settings-layer entries so a panel
+	// variable is never sealed into the settings file.
+	sourced := make(map[string]bool)
 	for _, kv := range os.Environ() {
 		eq := strings.IndexByte(kv, '=')
 		if eq <= 0 {
 			continue
 		}
 		k, v := kv[:eq], kv[eq+1:]
+		sourced[k] = true
 		if _, exists := app.envOverrides[k]; !exists {
 			app.envOverrides[k] = v
 		}
@@ -323,6 +332,7 @@ func snapshotEnv() {
 			if v == "" || strings.IndexByte(v, 0) >= 0 {
 				continue
 			}
+			sourced[k] = true
 			app.envOverrides[k] = v
 		}
 	}
@@ -365,10 +375,34 @@ func snapshotEnv() {
 		if _, exists := app.envOverrides[k]; exists {
 			continue
 		}
-		if v, usable := envFromLibc(k); usable {
+		if v, usable, present := envFromLibcPresent(k); usable {
+			sourced[k] = true
 			app.envOverrides[k] = v
+		} else if present {
+			// Present-but-empty in the live block is still an
+			// environ-sourced name, even though no value is stored.
+			sourced[k] = true
 		}
 	}
+	// Names this process deliberately cleared before the snapshot
+	// (boot replay: unpaired credential, mode tombstone) must not
+	// resurrect from the exec-time views merged above. The one
+	// exception is a value the live libc block actually holds
+	// now: somebody set it after the clear, so it is current
+	// configuration, not residue, and the clear record cancels.
+	for k := range app.envOverrides {
+		if !envClearedHas(k) {
+			continue
+		}
+		if v, usable, _ := envFromLibcPresent(k); usable {
+			app.envOverrides[k] = v
+			noteEnvCleared(k, false)
+			continue
+		}
+		delete(app.envOverrides, k)
+		delete(sourced, k)
+	}
+	noteEnvironSnapshotKeys(app, sourced)
 }
 
 // environKeep is the allowlist that survives the environ rewrite:

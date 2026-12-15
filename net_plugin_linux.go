@@ -44,7 +44,7 @@ static int net_cf_state(void *h, char *buf, int cap) {
 	char *v = fn();
 	if (!v) return 0;
 	size_t n = strlen(v);
-	if (n >= (size_t)cap) n = (size_t)cap - 1;
+	if (n >= (size_t)cap) { free(v); return -2; }
 	memcpy(buf, v, n);
 	buf[n] = 0;
 	free(v);
@@ -57,7 +57,7 @@ static int net_cf_host(void *h, char *buf, int cap) {
 	char *v = fn();
 	if (!v) return 0;
 	size_t n = strlen(v);
-	if (n >= (size_t)cap) n = (size_t)cap - 1;
+	if (n >= (size_t)cap) { free(v); return -2; }
 	memcpy(buf, v, n);
 	buf[n] = 0;
 	free(v);
@@ -82,6 +82,12 @@ type dlNetPlugin struct{ handle unsafe.Pointer }
 // Peak extra memory is one copy buffer, not the whole ~30 MB module
 // held beside its own memfd image.
 func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
+	// Defense in depth at the dlopen boundary: an empty or
+	// malformed digest never maps a module, whatever the
+	// caller believed about the manifest.
+	if !validSHA256Hex(strings.ToLower(strings.TrimSpace(want))) {
+		return nil, "refused"
+	}
 	fd := int(C.net_memfd_create())
 	if fd < 0 {
 		return nil, "load"
@@ -89,6 +95,15 @@ func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
 	f := os.NewFile(uintptr(fd), "driftline-net.so")
 	sum := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(body, 64<<20))
+	if err == nil && n == 64<<20 {
+		// Exactly at the cap may be a truncated larger body:
+		// probe one more byte instead of dlopening a prefix
+		// (with no manifest digest, truncation was silent).
+		var extra [1]byte
+		if m, rerr := body.Read(extra[:]); m > 0 || rerr == nil {
+			err = io.ErrUnexpectedEOF
+		}
+	}
 	if err != nil || n == 0 {
 		f.Close()
 		return nil, "load"

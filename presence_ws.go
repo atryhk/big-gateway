@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,65 @@ import (
 // relay live or not. A plain non-upgrade GET stays the app 404.
 
 const presenceWSIdle = 90 * time.Second
+
+// presenceWSPing is well inside the idle deadline: the server
+// pings, the browser pongs automatically, and each pong resets
+// the read deadline, so a healthy socket never idle-drops.
+const presenceWSPing = 30 * time.Second
+
+// presenceSessionKey resolves the lobby session a presence socket
+// belongs to, using the same keys as the game page: the session
+// cookie when presented, else the client address. Joining and
+// refreshing that session is what makes the online count a union
+// instead of max(sessions, sockets): a socket-only browser is in
+// the session set, a page+socket browser is in it once.
+func presenceSessionKey(req *requestHead) string {
+	if id := sessionCookieFromRequest(req); id != "" {
+		return "c:" + id
+	}
+	if req.remote != "" {
+		return clientKeyAddr(req.remote)
+	}
+	return ""
+}
+
+// presenceOriginOK rejects cross-site WebSocket joins when an
+// Origin is presented: any web page could otherwise open this
+// socket in a visitor's browser and spend lobby capacity.
+// Non-browser clients send no Origin and are unaffected.
+func presenceOriginOK(req *requestHead) bool {
+	origin := strings.TrimSpace(req.headers["origin"])
+	if origin == "" {
+		return true
+	}
+	host := strings.TrimSpace(req.headers["host"])
+	if host == "" {
+		return false
+	}
+	rest := origin
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	} else {
+		return false // "null" and other opaque origins
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.EqualFold(rest, host)
+}
+
+// presenceReserve atomically checks capacity and counts the
+// socket. The old check-then-join let a concurrent burst all
+// pass the gate before any of them was counted.
+func (st *driftlineState) presenceReserve() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.playersOnlineLocked(time.Now()) >= driftlineCapacity {
+		return false
+	}
+	st.joinedSockets++
+	return true
+}
 
 // isPresenceUpgrade reports whether req is a WebSocket upgrade aimed
 // at the exact presence route.
@@ -67,7 +127,8 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	status := 0
 	var extras []headerPair
 	switch {
-	case !hasUpgradeToken || !wsKeyValid(key) || version == "":
+	case !hasUpgradeToken || !wsKeyValid(key) || version == "" ||
+		!presenceOriginOK(req):
 		status = 400
 	case version != "13":
 		status = 426
@@ -81,15 +142,19 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		}
 		return
 	}
-	if s.driftState().playersOnline() >= driftlineCapacity {
+	st := s.driftState()
+	if !st.presenceReserve() {
 		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		_ = writeResponse(bw, req, 503, jsonContent,
-			[]byte(`{"error":"room full","capacity":32}`), nil, false)
+			[]byte(`{"error":"room full","capacity":`+
+				strconv.Itoa(driftlineCapacity)+`}`), nil, false)
 		if conn.RemoteAddr() != nil {
 			s.logRemoteAccess(conn.RemoteAddr().String(), "GET", "/api/presence", 503)
 		}
 		return
 	}
+	// The reservation is the join count; release it on every exit.
+	defer st.socketLeft()
 
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	head := "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -97,7 +162,20 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		"Date: " + time.Now().UTC().Format(http.TimeFormat) + "\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + wsAcceptKey(key) + "\r\n\r\n"
+		"Sec-WebSocket-Accept: " + wsAcceptKey(key) + "\r\n"
+	// Echo the first requested subprotocol when it is a plain
+	// token: a client that asked for one fails the handshake in
+	// the browser if the server selects none.
+	if proto := strings.TrimSpace(
+		strings.Split(req.headers["sec-websocket-protocol"], ",")[0]); proto != "" &&
+		strings.IndexFunc(proto, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' ||
+				strings.ContainsRune("!#$%&'*+-.^_`|~", r))
+		}) < 0 {
+		head += "Sec-WebSocket-Protocol: " + proto + "\r\n"
+	}
+	head += "\r\n"
 	if _, err := io.WriteString(bw, head); err != nil {
 		return
 	}
@@ -105,9 +183,17 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Time{})
-	st := s.driftState()
-	st.socketJoined()
-	defer st.socketLeft()
+	// Join the lobby session this socket belongs to (see
+	// presenceSessionKey). A cookie socket retires the address
+	// entry its first cookieless page load created, exactly like
+	// the game-page route, so one browser is never two pilots.
+	skey := presenceSessionKey(req)
+	if skey != "" {
+		if strings.HasPrefix(skey, "c:") && req.remote != "" {
+			st.forgetSession(clientKeyAddr(req.remote))
+		}
+		st.touchSession(skey, true)
+	}
 	// Server ping every 30s: browsers do not ping on their own,
 	// so a silent join used to hit the 90s read deadline and drop
 	// (and the client never reconnected). Pong/any frame extends.
@@ -115,13 +201,20 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	defer close(done)
 	var writeMu sync.Mutex
 	go func() {
-		t := time.NewTicker(30 * time.Second)
+		t := time.NewTicker(presenceWSPing)
 		defer t.Stop()
 		for {
 			select {
 			case <-done:
 				return
 			case <-t.C:
+				// The socket is alive, so its lobby session is
+				// too: refresh inside the 45 s TTL instead of
+				// letting the session expire under a live
+				// socket and the count fall back to max().
+				if skey != "" {
+					st.touchSession(skey, true)
+				}
 				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				err := writeWSFrame(conn, 9, nil)
@@ -174,6 +267,8 @@ func readWSFrame(br *bufio.Reader) (int, []byte, error) {
 	if _, err := io.ReadFull(br, head[:]); err != nil {
 		return 0, nil, err
 	}
+	fin := head[0]&0x80 != 0
+	rsv := head[0] & 0x70
 	opcode := int(head[0] & 0x0f)
 	masked := head[1]&0x80 != 0
 	length := int64(head[1] & 0x7f)
@@ -191,7 +286,17 @@ func readWSFrame(br *bufio.Reader) (int, []byte, error) {
 		}
 		length = int64(binary.BigEndian.Uint64(ext[:]))
 	}
-	if !masked || length < 0 || length > 64<<10 {
+	switch opcode {
+	case 0, 1, 2, 8, 9, 10:
+	default:
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	// Control frames are never fragmented and carry at most
+	// 125 bytes (RFC 6455 §5.5); RSV bits need a negotiated
+	// extension, which this socket never negotiates.
+	if !masked || rsv != 0 || length < 0 || length > 64<<10 ||
+		(opcode >= 8 && (!fin || length > 125)) ||
+		(opcode == 8 && length == 1) {
 		return 0, nil, io.ErrUnexpectedEOF
 	}
 	var mask [4]byte

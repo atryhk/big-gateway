@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // P0-7: thin launchers never set LOW_MEM; cgroup ceiling must
 // trigger the low-memory profile on its own, explicit off wins.
@@ -31,6 +34,10 @@ func TestLowMemDecision(t *testing.T) {
 // P0-8: cf_stop bumps the generation so a late exit path from the
 // old connector is inert against a newer start.
 func TestStopBumpsGeneration(t *testing.T) {
+	// done never closes here; keep cf_stop's bounded wait short.
+	oldWait := cfStopWait
+	cfStopWait = 10 * time.Millisecond
+	defer func() { cfStopWait = oldWait }()
 	mu.Lock()
 	gen = 7
 	running = true

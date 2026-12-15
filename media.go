@@ -60,10 +60,14 @@ type mediaStat struct {
 }
 
 type mediaState struct {
-	Key   string           `json:"key"` // hex, media-only signing key
-	Items []*mediaItem     `json:"items"`
-	Daily map[string]int64 `json:"daily_out"`
-	Stats []mediaStat      `json:"stats,omitempty"`
+	Key string `json:"key"` // hex, media-only signing key
+	// EntryEpoch revokes every outstanding entry link/cookie when
+	// bumped from the desk (admin session only). Epoch 0 signs the
+	// historical "desk" id; later epochs sign "desk|<epoch>".
+	EntryEpoch int              `json:"entry_epoch,omitempty"`
+	Items      []*mediaItem     `json:"items"`
+	Daily      map[string]int64 `json:"daily_out"`
+	Stats      []mediaStat      `json:"stats,omitempty"`
 }
 
 type mediaRuntime struct {
@@ -97,9 +101,12 @@ func (s *runtimeState) mediaEnabled() bool {
 }
 
 func (s *runtimeState) mediaMaxStreams() int {
-	n, _ := strconv.Atoi(strings.TrimSpace(s.getEnv("MEDIA_MAX_STREAMS", "")))
-	if n < 1 || n > 4 {
+	n, err := strconv.Atoi(strings.TrimSpace(s.getEnv("MEDIA_MAX_STREAMS", "")))
+	if err != nil || n < 1 {
 		return 2
+	}
+	if n > 4 {
+		return 4 // clamp, do not silently reset an explicit setting
 	}
 	return n
 }
@@ -152,7 +159,13 @@ func (s *runtimeState) mediaKey() []byte {
 }
 
 func (s *runtimeState) mediaSign(scope, id string, exp int64) string {
-	mac := hmac.New(sha256.New, s.mediaKey())
+	key := s.mediaKey()
+	if len(key) == 0 {
+		// No key could be minted (rand failure): fail closed
+		// instead of signing with a predictable empty key.
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
 	fmt.Fprintf(mac, "%s|%s|%d", scope, id, exp)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
 }
@@ -173,9 +186,13 @@ func (s *runtimeState) mediaSignedPath(scope, id string, ttl time.Duration) stri
 // --- SSRF gate -------------------------------------------------------
 
 var mediaBlockedPorts = map[int]bool{
-	22: true, 25: true, 2375: true, 3306: true, 5432: true,
-	6379: true, 9200: true, 11211: true, 27017: true, 6378: true,
-	5984: true, 8086: true, 9000: true,
+	22: true, 23: true, 25: true, 53: true, 111: true, 135: true,
+	139: true, 445: true, 1433: true, 1521: true, 2049: true,
+	2181: true, 2375: true, 2376: true, 2379: true, 2380: true,
+	3306: true, 5432: true, 5601: true, 5672: true, 5900: true,
+	5984: true, 5985: true, 5986: true, 6379: true, 6378: true,
+	7001: true, 8009: true, 8086: true, 8500: true, 9000: true,
+	9200: true, 11211: true, 27017: true,
 }
 
 func mediaIPBlocked(ip net.IP) bool {
@@ -222,6 +239,15 @@ func mediaIPBlocked(ip net.IP) bool {
 // the host, rejecting if ANY answer is non-public. It returns the
 // pinned IPs to dial (DNS-rebinding safe: dial what was checked).
 func mediaValidateTarget(u *url.URL, publicImg bool) ([]net.IP, error) {
+	return mediaValidateTargetPort(u, publicImg, 0)
+}
+
+// mediaValidateTargetPort additionally restricts the port to
+// 80/443 or extraPort when extraPort > 0. Playlist/segment and
+// redirect targets use it so upstream-controlled URLs cannot aim
+// the fetcher at arbitrary public ports; only the operator-added
+// item URL itself may name a non-standard port.
+func mediaValidateTargetPort(u *url.URL, publicImg bool, extraPort int) ([]net.IP, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("scheme not allowed")
 	}
@@ -245,6 +271,9 @@ func mediaValidateTarget(u *url.URL, publicImg bool) ([]net.IP, error) {
 		pnum = p
 	}
 	if publicImg && pnum != 80 && pnum != 443 {
+		return nil, fmt.Errorf("port not allowed")
+	}
+	if extraPort > 0 && pnum != 80 && pnum != 443 && pnum != extraPort {
 		return nil, fmt.Errorf("port not allowed")
 	}
 	if mediaBlockedPorts[pnum] {
@@ -276,13 +305,24 @@ func mediaValidateTarget(u *url.URL, publicImg bool) ([]net.IP, error) {
 // certificate verification stays on.
 func (s *runtimeState) mediaFetch(ctx context.Context, rawurl, method string,
 	headers map[string]string, publicImg bool) (*http.Response, string, error) {
+	return s.mediaFetchAllowed(ctx, rawurl, method, headers, publicImg, 0)
+}
+
+// mediaFetchAllowed is mediaFetch with a port policy: when
+// allowedPort > 0 every hop (first and redirects) must use
+// 80/443 or allowedPort. HLS passes the item's port, because
+// playlist/segment URLs are upstream-controlled. Operator-added
+// prog items pass 0 and keep redirect freedom (blocked service
+// ports and non-public addresses still apply on every hop).
+func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method string,
+	headers map[string]string, publicImg bool, allowedPort int) (*http.Response, string, error) {
 	current := rawurl
 	for hop := 0; hop <= 5; hop++ {
 		u, err := url.Parse(current)
 		if err != nil {
 			return nil, "", fmt.Errorf("bad url")
 		}
-		ips, err := mediaValidateTarget(u, publicImg)
+		ips, err := mediaValidateTargetPort(u, publicImg, allowedPort)
 		if err != nil {
 			return nil, "", err
 		}
@@ -295,9 +335,13 @@ func (s *runtimeState) mediaFetch(ctx context.Context, rawurl, method string,
 			}
 		}
 		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		if len(ips) > 6 {
+			ips = ips[:6] // bound sequential dial attempts per hop
+		}
 		tr := &http.Transport{
 			DisableKeepAlives:     true,
 			ResponseHeaderTimeout: 15 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
 			TLSClientConfig:       &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12},
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				var lastErr error
@@ -362,16 +406,21 @@ func mediaEntryKind(s *runtimeState, req *requestHead) string {
 }
 
 func (s *runtimeState) mediaRecord(stat mediaStat) {
+	if stat.In < 0 {
+		stat.In = 0
+	}
+	if stat.Out < 0 {
+		stat.Out = 0
+	}
+	st := s.mediaLoad() // never silently drop a stat pre-load
 	rt := s.mediaRT()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	st := rt.st
-	if st == nil {
-		return
-	}
 	st.Stats = append(st.Stats, stat)
 	if len(st.Stats) > 512 {
-		st.Stats = st.Stats[len(st.Stats)-512:]
+		// Copy on trim: reslicing kept the ever-growing backing
+		// array alive for the life of the process.
+		st.Stats = append([]mediaStat(nil), st.Stats[len(st.Stats)-512:]...)
 	}
 	day := time.Unix(stat.At, 0).Format("2006-01-02")
 	st.Daily[day] += stat.Out
@@ -386,7 +435,12 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 	for _, it := range st.Items {
 		if it.ID == stat.Item {
 			it.BytesOut += stat.Out
-			it.LastPlay = stat.At
+			// A failed fetch is recorded as an attempt, but it
+			// is not a play: LastPlay only moves on success,
+			// or eviction/recency read a lie.
+			if stat.Status > 0 && stat.Status < 400 {
+				it.LastPlay = stat.At
+			}
 		}
 	}
 	s.mediaSaveLocked(rt)
@@ -401,10 +455,23 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 // whose Content-Length/chunked body did not finish.
 func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
 	resp *http.Response, maxBytes int64) (in, out int64, complete bool) {
+	return s.mediaStreamUpstreamCtx(bw, req, resp, maxBytes, nil)
+}
+
+// mediaStreamIdle bounds upstream silence mid-stream.
+var mediaStreamIdle = 90 * time.Second
+
+// mediaStreamUpstreamCtx additionally arms an idle watchdog: a
+// trickling upstream used to hold a stream slot for the whole
+// request context (6 h for prog). No chunk for 90 s cancels the
+// fetch. out counts only chunks whose flush succeeded, so the
+// ledger never claims bytes the client did not receive.
+func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead,
+	resp *http.Response, maxBytes int64, cancel context.CancelFunc) (in, out int64, complete bool) {
 	status := resp.StatusCode
 	req.respStatus = status
 	ctype := resp.Header.Get("Content-Type")
-	if ctype == "" {
+	if ctype == "" || strings.ContainsAny(ctype, "\r\n") {
 		ctype = "application/octet-stream"
 	}
 	var hdr strings.Builder
@@ -417,7 +484,7 @@ func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
 		hdr.WriteString("Transfer-Encoding: chunked\r\n")
 	}
 	for _, h := range []string{"Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
-		if v := resp.Header.Get(h); v != "" {
+		if v := resp.Header.Get(h); v != "" && !strings.ContainsAny(v, "\r\n") {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", h, v)
 		}
 	}
@@ -448,26 +515,53 @@ func (s *runtimeState) mediaStreamUpstream(bw *bufio.Writer, req *requestHead,
 	}
 	buf := make([]byte, 32<<10)
 	cut := false
+	var idle *time.Timer
+	if cancel != nil {
+		idle = time.AfterFunc(mediaStreamIdle, cancel)
+		defer idle.Stop()
+	}
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			if idle != nil {
+				idle.Reset(mediaStreamIdle)
+			}
 			in += int64(n)
-			if maxBytes > 0 && in > maxBytes {
-				cut = true
-				break // over cap: cut the stream, counted honestly
+			write := n
+			over := false
+			if maxBytes > 0 && out+int64(write) > maxBytes {
+				// Deliver exactly up to the cap, then cut:
+				// discarding the whole chunk under-delivered
+				// and left in/out unreconcilable.
+				write = int(maxBytes - out)
+				over = true
 			}
-			if req.extendWrite != nil {
-				req.extendWrite()
+			if write > 0 {
+				if req.extendWrite != nil {
+					req.extendWrite()
+				}
+				var werr error
+				if chunked {
+					_, werr = fmt.Fprintf(bw, "%x\r\n", write)
+					if werr == nil {
+						_, werr = bw.Write(buf[:write])
+					}
+					if werr == nil {
+						_, werr = bw.WriteString("\r\n")
+					}
+				} else {
+					_, werr = bw.Write(buf[:write])
+				}
+				if werr == nil {
+					werr = bw.Flush()
+				}
+				if werr != nil {
+					cut = true
+					break
+				}
+				out += int64(write)
 			}
-			if chunked {
-				fmt.Fprintf(bw, "%x\r\n", n)
-				_, _ = bw.Write(buf[:n])
-				_, _ = bw.WriteString("\r\n")
-			} else {
-				_, _ = bw.Write(buf[:n])
-			}
-			out += int64(n)
-			if ferr := bw.Flush(); ferr != nil {
+			if over {
 				cut = true
 				break
 			}
@@ -508,9 +602,35 @@ func mediaContentAllowed(ctype string) bool {
 
 // --- auth -------------------------------------------------------------
 
-func (s *runtimeState) mediaAuthed(req *requestHead) bool {
+// mediaEntryID is the signed id for entry links/cookies at the
+// current epoch. Bumping the epoch revokes all of them at once.
+func (s *runtimeState) mediaEntryID() string {
+	st := s.mediaLoad()
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if st.EntryEpoch <= 0 {
+		return "desk"
+	}
+	return "desk|" + strconv.Itoa(st.EntryEpoch)
+}
+
+func (s *runtimeState) mediaEntrySign(exp int64) string {
+	return s.mediaSign("entry", s.mediaEntryID(), exp)
+}
+
+func (s *runtimeState) mediaEntryVerify(sig string, exp int64) bool {
+	return s.mediaVerify("entry", s.mediaEntryID(), sig, exp)
+}
+
+// mediaAuthKind: 2 = operator (admin) session, 1 = entry cookie,
+// 0 = neither. Only the operator may mint or revoke entry links:
+// an entry-cookie holder used to open the desk and mint a fresh
+// 30-day link forever, so the credential renewed itself and could
+// never be revoked.
+func (s *runtimeState) mediaAuthKind(req *requestHead) int {
 	if adminState.session(adminCookieValue(req), "secret") != nil {
-		return true
+		return 2
 	}
 	for _, pair := range strings.Split(req.headers["cookie"], ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
@@ -518,18 +638,51 @@ func (s *runtimeState) mediaAuthed(req *requestHead) bool {
 			parts := strings.Split(v, ".")
 			if len(parts) == 2 {
 				exp, _ := strconv.ParseInt(parts[1], 10, 64)
-				return s.mediaVerify("entry", "desk", parts[0], exp)
+				if s.mediaEntryVerify(parts[0], exp) {
+					return 1
+				}
 			}
 		}
 	}
-	return false
+	return 0
+}
+
+func (s *runtimeState) mediaAuthed(req *requestHead) bool {
+	return s.mediaAuthKind(req) > 0
+}
+
+// mediaWrite429 answers the stream-cap refusal and reports the
+// keep-alive truth: a failed write must not keep the connection.
+func mediaWrite429(bw *bufio.Writer, req *requestHead, keep bool) bool {
+	err := writeResponse(bw, req, 429, plainContent,
+		[]byte("已有路在播，关掉一路再来"),
+		[]headerPair{{"Retry-After", "10"}}, keep)
+	return keep && err == nil
 }
 
 func (s *runtimeState) mediaCSRF() string {
-	day := time.Now().Format("2006-01-02")
+	return s.mediaCSRFDay(time.Now())
+}
+
+func (s *runtimeState) mediaCSRFDay(day time.Time) string {
 	mac := hmac.New(sha256.New, s.mediaKey())
-	fmt.Fprintf(mac, "csrf|%s", day)
+	fmt.Fprintf(mac, "csrf|%s", day.Format("2006-01-02"))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:12])
+}
+
+// mediaCSRFValid accepts today and yesterday: a desk form rendered
+// before midnight used to 403 on submit after it.
+func (s *runtimeState) mediaCSRFValid(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, day := range []time.Time{time.Now(), time.Now().AddDate(0, 0, -1)} {
+		if subtle.ConstantTimeCompare([]byte(v),
+			[]byte(s.mediaCSRFDay(day))) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // --- routing ----------------------------------------------------------
@@ -547,27 +700,57 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 			[]byte(s.mediaFacePage()), nil, keep)
 	case path == "/media/enter" && req.method == "GET":
 		exp, _ := strconv.ParseInt(queryValue(req.query, "exp"), 10, 64)
-		if !s.mediaVerify("entry", "desk", queryValue(req.query, "sig"), exp) {
+		if !s.mediaEntryVerify(queryValue(req.query, "sig"), exp) {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
+		maxAge := exp - time.Now().Unix()
+		if maxAge < 0 {
+			maxAge = 0
+		}
+		if maxAge > 30*24*3600 {
+			maxAge = 30 * 24 * 3600
+		}
 		cookie := fmt.Sprintf("driftline_media=%s.%d; Path=/media; HttpOnly; SameSite=Lax; Max-Age=%d",
-			s.mediaSign("entry", "desk", exp), exp, 30*24*3600)
+			s.mediaEntrySign(exp), exp, maxAge)
 		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
 			[]headerPair{{"Set-Cookie", cookie}, {"Location", "/media/desk"}}, keep)
 	case path == "/media/desk" && req.method == "GET":
-		if !s.mediaAuthed(req) {
+		kind := s.mediaAuthKind(req)
+		if kind == 0 {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		_ = writeResponse(bw, req, 200, htmlContent, []byte(s.mediaDeskPage()), nil, keep)
+		_ = writeResponse(bw, req, 200, htmlContent,
+			[]byte(s.mediaDeskPage(kind == 2)), nil, keep)
+	case path == "/media/entry/rotate" && req.method == "POST":
+		// Revoke every entry link/cookie. Operator session only:
+		// an entry holder must not be able to lock the operator
+		// out, nor renew itself (see mediaAuthKind).
+		if s.mediaAuthKind(req) != 2 {
+			s.writeError(bw, req, 404, keep)
+			return keep
+		}
+		form, _ := url.ParseQuery(string(body.data))
+		if !s.mediaCSRFValid(form.Get("csrf")) {
+			s.writeError(bw, req, 403, keep)
+			return keep
+		}
+		st := s.mediaLoad()
+		rt := s.mediaRT()
+		rt.mu.Lock()
+		st.EntryEpoch++
+		s.mediaSaveLocked(rt)
+		rt.mu.Unlock()
+		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
+			[]headerPair{{"Location", "/media/desk"}}, keep)
 	case path == "/media/add" && req.method == "POST":
 		if !s.mediaAuthed(req) {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
 		form, _ := url.ParseQuery(string(body.data))
-		if subtle.ConstantTimeCompare([]byte(form.Get("csrf")), []byte(s.mediaCSRF())) != 1 {
+		if !s.mediaCSRFValid(form.Get("csrf")) {
 			s.writeError(bw, req, 403, keep)
 			return keep
 		}
@@ -674,7 +857,19 @@ func (s *runtimeState) mediaFind(id string) *mediaItem {
 }
 
 func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
-	u, err := url.Parse(strings.TrimSpace(rawurl))
+	rawurl = strings.TrimSpace(rawurl)
+	referer = strings.TrimSpace(referer)
+	if len(rawurl) > 4096 || len(referer) > 2048 {
+		return nil, fmt.Errorf("链接太长")
+	}
+	if referer != "" {
+		ru, rerr := url.Parse(referer)
+		if rerr != nil || (ru.Scheme != "http" && ru.Scheme != "https") ||
+			ru.Host == "" || strings.ContainsAny(referer, "\r\n") {
+			return nil, fmt.Errorf("Referer 格式不对")
+		}
+	}
+	u, err := url.Parse(rawurl)
 	if err != nil {
 		return nil, fmt.Errorf("链接格式不对")
 	}
@@ -693,17 +888,25 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 	if resp, final, err := s.mediaFetch(ctx, item.URL, "HEAD", hdr, false); err == nil {
 		_ = resp.Body.Close()
 		item.URL = final
-		item.Size = resp.ContentLength
+		if resp.ContentLength > 0 {
+			item.Size = resp.ContentLength
+		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		finalPath := u.Path
+		if fu, ferr := url.Parse(final); ferr == nil {
+			finalPath = fu.Path
+		}
 		switch {
-		case strings.Contains(ct, "mpegurl") || strings.HasSuffix(strings.ToLower(u.Path), ".m3u8"):
+		case strings.Contains(ct, "mpegurl") ||
+			strings.HasSuffix(strings.ToLower(finalPath), ".m3u8"):
 			item.Kind = "hls"
 		case strings.HasPrefix(ct, "audio/"):
 			item.Kind = "audio"
 		case strings.HasPrefix(ct, "image/"):
 			item.Kind = "img"
 		}
-		item.Unverified = false
+		// A 4xx/5xx probe verified nothing about the media.
+		item.Unverified = resp.StatusCode >= 400
 	}
 	if item.Title == "" {
 		base := u.Path
@@ -716,28 +919,64 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 			item.Title = u.Hostname()
 		}
 	}
-	idb := make([]byte, 6)
-	_, _ = rand.Read(idb)
-	item.ID = hex.EncodeToString(idb)
 	st := s.mediaLoad()
 	rt := s.mediaRT()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	st.Items = append(st.Items, item)
-	if len(st.Items) > 200 {
-		// Evict least recently played (visible in desk ordering).
-		sort.Slice(st.Items, func(i, j int) bool { return st.Items[i].LastPlay < st.Items[j].LastPlay })
-		st.Items = st.Items[len(st.Items)-200:]
+	for {
+		idb := make([]byte, 6)
+		if _, err := rand.Read(idb); err != nil {
+			return nil, fmt.Errorf("生成条目编号失败")
+		}
+		item.ID = hex.EncodeToString(idb)
+		dup := false
+		for _, it := range st.Items {
+			if it.ID == item.ID {
+				dup = true
+			}
+		}
+		if !dup {
+			break
+		}
 	}
+	st.Items = append(st.Items, item)
+	mediaEvictLocked(st)
 	s.mediaSaveLocked(rt)
-	return item, nil
+	cp := *item
+	return &cp, nil
 }
 
-func (s *runtimeState) mediaDeskPage() string {
+// mediaEvictLocked bounds the library at 200, evicting least
+// recently used. Recency is LastPlay, or AddedAt for
+// never-played items: sorting on LastPlay alone evicted the
+// just-added item first (LastPlay=0), so adding to a full
+// library silently did nothing. Caller holds rt.mu.
+func mediaEvictLocked(st *mediaState) {
+	if len(st.Items) <= 200 {
+		return
+	}
+	recency := func(it *mediaItem) int64 {
+		if it.LastPlay > it.AddedAt {
+			return it.LastPlay
+		}
+		return it.AddedAt
+	}
+	sort.Slice(st.Items, func(i, j int) bool {
+		return recency(st.Items[i]) < recency(st.Items[j])
+	})
+	st.Items = st.Items[len(st.Items)-200:]
+}
+
+func (s *runtimeState) mediaDeskPage(admin bool) string {
 	st := s.mediaLoad()
 	rt := s.mediaRT()
 	rt.mu.Lock()
-	items := append([]*mediaItem(nil), st.Items...)
+	// Copy values, not pointers: rendering pointer fields after
+	// unlocking raced mediaRecord's BytesOut/LastPlay writes.
+	items := make([]mediaItem, 0, len(st.Items))
+	for _, it := range st.Items {
+		items = append(items, *it)
+	}
 	rt.mu.Unlock()
 	var b strings.Builder
 	b.WriteString("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>媒体库管理</title></head><body>")
@@ -756,8 +995,19 @@ func (s *runtimeState) mediaDeskPage() string {
 			it.ID, html.EscapeString(it.Title), it.Kind, it.BytesOut)
 	}
 	b.WriteString("</ul>")
-	entry := "/media/enter?" + s.mediaSignedPath("entry", "desk", 30*24*time.Hour)
-	fmt.Fprintf(&b, "<p>入口链接（等同凭据，勿外发）：<code>%s</code></p>", html.EscapeString(entry))
+	if admin {
+		exp := time.Now().Add(30 * 24 * time.Hour).Unix()
+		entry := fmt.Sprintf("/media/enter?sig=%s&exp=%d",
+			s.mediaEntrySign(exp), exp)
+		fmt.Fprintf(&b, "<p>入口链接（等同凭据，勿外发）：<code>%s</code></p>",
+			html.EscapeString(entry))
+		fmt.Fprintf(&b, "<form method=\"post\" action=\"/media/entry/rotate\">"+
+			"<input type=\"hidden\" name=\"csrf\" value=\"%s\">"+
+			"<button type=\"submit\">作废全部入口链接</button></form>",
+			s.mediaCSRF())
+	} else {
+		b.WriteString("<p>入口链接只能在控制台登录后查看或作废。</p>")
+	}
 	b.WriteString("<p><a href=\"/media/stats\">统计 JSON</a> - <a href=\"/\">游戏</a></p></body></html>")
 	return b.String()
 }
@@ -821,9 +1071,7 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		return keep
 	}
 	if !s.mediaAcquire() {
-		_ = writeResponse(bw, req, 429, plainContent,
-			[]byte("已有路在播，关掉一路再来"), []headerPair{{"Retry-After", "10"}}, keep)
-		return keep
+		return mediaWrite429(bw, req, keep)
 	}
 	defer s.mediaRelease()
 	start := time.Now()
@@ -835,16 +1083,24 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 	}
 	resp, _, err := s.mediaFetch(ctx, item.URL, req.method, hdr, false)
 	if err != nil {
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
+			Entry: mediaEntryKind(s, req),
+			Ms:    time.Since(start).Milliseconds(), Status: 502})
 		_ = writeResponse(bw, req, 502, plainContent, []byte("源站取回失败"), nil, keep)
 		return keep
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type")) {
+	if (resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type"))) ||
+		(resp.StatusCode >= 400 &&
+			strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
+			Entry: mediaEntryKind(s, req),
+			Ms:    time.Since(start).Milliseconds(), Status: resp.StatusCode})
 		_ = writeResponse(bw, req, 502, plainContent,
 			[]byte("源站返回的不是媒体内容（可能是错误页/登录页）"), nil, keep)
 		return keep
 	}
-	in, out, complete := s.mediaStreamUpstream(bw, req, resp, 0)
+	in, out, complete := s.mediaStreamUpstreamCtx(bw, req, resp, 0, cancel)
 	s.mediaRecord(mediaStat{At: start.Unix(), Item: id, Kind: "prog",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
@@ -865,6 +1121,22 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 	rt := s.mediaRT()
 	now := time.Now()
 	rt.mu.Lock()
+	if len(rt.imgRL) > 512 {
+		// Sweep expired keys: the map used to grow by one entry
+		// per client forever.
+		for k, ts := range rt.imgRL {
+			alive := false
+			for _, t := range ts {
+				if now.Sub(t) < time.Minute {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				delete(rt.imgRL, k)
+			}
+		}
+	}
 	key := s.clientRateKey(req)
 	hits := rt.imgRL[key][:0]
 	for _, t := range rt.imgRL[key] {
@@ -889,19 +1161,25 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	start := time.Now()
 	resp, _, err := s.mediaFetch(ctx, string(raw), req.method, nil, true)
 	if err != nil {
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
+			Entry: mediaEntryKind(s, req),
+			Ms:    time.Since(start).Milliseconds(), Status: 502})
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
 	defer resp.Body.Close()
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.HasPrefix(ct, "image/") {
+	if !strings.HasPrefix(ct, "image/") || resp.ContentLength > 8<<20 {
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
+			Entry: mediaEntryKind(s, req),
+			Ms:    time.Since(start).Milliseconds(), Status: resp.StatusCode})
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
-	start := time.Now()
-	in, out, complete := s.mediaStreamUpstream(bw, req, resp, 8<<20)
+	in, out, complete := s.mediaStreamUpstreamCtx(bw, req, resp, 8<<20, cancel)
 	s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
@@ -949,8 +1227,9 @@ func (s *runtimeState) mediaDivisionCard() string {
 	}
 	items := len(st.Items)
 	rt.mu.Unlock()
-	entry := "/media/enter?" +
-		s.mediaSignedPath("entry", "desk", 30*24*time.Hour)
+	exp := time.Now().Add(30 * 24 * time.Hour).Unix()
+	entry := fmt.Sprintf("/media/enter?sig=%s&exp=%d",
+		s.mediaEntrySign(exp), exp)
 	var b strings.Builder
 	b.WriteString(`<div class="card"><label>媒体库 · 流量统计</label>`)
 	b.WriteString(`<p class="note">库里 ` + strconv.Itoa(items) +

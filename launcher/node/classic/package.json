@@ -11,7 +11,7 @@
     "node": ">=16"
   },
   "dependencies": {
-    "fzstd": "^0.1.1",
-    "koffi": "^3.4.0"
+    "fzstd": "0.1.1",
+    "koffi": "3.4.0"
   }
 }

@@ -81,6 +81,7 @@ WS_MAX_FRAME = 65536
 WS_FRAME_RATE = 30
 WS_JOIN_TIMEOUT = 10.0
 WS_IDLE_TIMEOUT = 90.0
+WS_PING_INTERVAL = 30.0
 
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(
     os.getcwd(), ".local", "state")
@@ -90,6 +91,7 @@ STATE_PATH = os.path.join(DATA_DIR, "driftline.json")
 STATE_FILES = (("driftline-store.json", "driftline-store.db"),
                ("driftline-store.json.bak",),
                ("driftline.json",),
+               ("driftline.json.bak",),
                ("driftline-cache.db", ".c3"),
                ("driftline-cache-legacy.db",),
                ("driftline-assets.json",),
@@ -196,41 +198,63 @@ def sanitize_name(value):
     return cleaned or "pilot"
 
 
-def load_scores():
-    global _scores
-    try:
-        os.chmod(STATE_PATH, 0o600)
-        with open(STATE_PATH, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-        rows = raw.get("scores", []) if isinstance(raw, dict) else []
-    except (OSError, ValueError):
-        rows = []
+def _read_scores(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    rows = raw.get("scores", []) if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("scores shape")
     cleaned = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         try:
             score = int(row.get("score", 0))
+            at = int(row.get("at", 0) or 0)
         except (TypeError, ValueError):
             continue
         cleaned.append({
             "name": sanitize_name(row.get("name")),
             "score": max(0, min(score, SCORE_MAX)),
-            "at": int(row.get("at", 0) or 0),
+            "at": at,
         })
-    cleaned.sort(key=lambda item: -item["score"])
-    _scores = cleaned[:SCORE_KEEP]
+    cleaned.sort(key=lambda item: (-item["score"], item["at"]))
+    return cleaned[:SCORE_KEEP]
+
+
+def load_scores():
+    # 损坏榜原件隔离 .bad-<time> 并从 .bak 恢复，绝不清零后
+    # 被第一次落盘覆盖掉恢复机会。
+    global _scores
+    try:
+        os.chmod(STATE_PATH, 0o600)
+        _scores = _read_scores(STATE_PATH)
+        return
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        try:
+            os.replace(STATE_PATH,
+                       STATE_PATH + ".bad-%d" % int(time.time()))
+        except OSError:
+            pass
+    try:
+        _scores = _read_scores(STATE_PATH + ".bak")
+    except (OSError, ValueError):
+        _scores = []
 
 
 def save_scores_locked():
     os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
     os.chmod(DATA_DIR, 0o700)
-    tmp_path = STATE_PATH + ".tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"scores": _scores[:SCORE_KEEP]}, handle)
-    os.replace(tmp_path, STATE_PATH)
+    data = json.dumps({"scores": _scores[:SCORE_KEEP]}).encode()
+    for path in (STATE_PATH, STATE_PATH + ".bak"):
+        tmp_path = path + ".tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, path)
 
 
 def top_scores(limit):
@@ -284,13 +308,24 @@ def touch_lobby(conn, request, cookie_value=None, create=False):
 
 
 def players_online():
-    """Distinct lobby browsers inside the TTL plus joined sockets."""
+    """Union of lobby browsers and joined sockets, by identity.
+
+    A browser's page session and its presence socket share one
+    lobby key (its session cookie, else its address), so adding
+    lobby + sessions counted that pilot twice. Internal sockets
+    carry a per-socket key and each counts once. UDP clients
+    already register in the lobby table under their own key.
+    """
     now = time.monotonic()
     with _lock:
         stale = [k for k, seen in _lobby.items() if now - seen > LOBBY_TTL]
         for k in stale:
             _lobby.pop(k, None)
-        total = len(_lobby) + len(_sessions)
+        keys = set(_lobby)
+        for session in _sessions.values():
+            if session.lobby_key:
+                keys.add(session.lobby_key)
+        total = len(keys)
     return min(CAPACITY, total)
 
 
@@ -393,8 +428,10 @@ def spectate_obj():
     return body
 
 
-# 图库：竞技场场景与壁纸，代码现场绘制为真 PNG
-# （与引擎面同一图库，字节如实计数）。
+# Gallery: the same catalogue (titles, kinds, sizes, seeds) in
+# every form of the game. Pictures are drawn by this server and
+# counted at their real encoded size; the disk copies under
+# assets/gallery/ are the same bytes this server serves.
 GALLERY_ITEMS = [
     ("arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11),
     ("falcon-run", "Falcon run", "scene", 480, 640, 23),
@@ -411,10 +448,19 @@ GALLERY_ITEMS = [
     ("wallpaper-victory", "Victory lap wallpaper", "wallpaper", 960, 540, 127),
 ]
 _gallery_cache = {}
+_gallery_lock = threading.Lock()
 def _gallery_png(item):
     slug, _title, _kind, w, h, seed = item
-    if slug in _gallery_cache:
-        return _gallery_cache[slug]
+    with _gallery_lock:
+        if slug in _gallery_cache:
+            return _gallery_cache[slug]
+        png = _draw_gallery_png(item)
+        _gallery_cache[slug] = png
+        return png
+
+
+def _draw_gallery_png(item):
+    slug, _title, _kind, w, h, seed = item
     import struct, zlib
     s = (seed * 2654435761 + 97) & 0xFFFFFFFF
     def rnd(n):
@@ -440,12 +486,10 @@ def _gallery_png(item):
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
-           + chunk(b"IEND", b""))
-    _gallery_cache[slug] = png
-    return png
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+            + chunk(b"IEND", b""))
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
@@ -468,7 +512,7 @@ def _gallery_page(page):
             % (it[0], it[0], it[1], it[1], it[2], it[3], it[4],
                len(_gallery_png(it)), it[0]))
     out.append("<p>" + " ".join(
-        "<a href=\"/gallery?page=%d\">%d</a>" % (p, p)
+        "<a href=\"/gallery/%d\">%d</a>" % (p, p)
         for p in range(1, pages + 1)) + "</p>"
         "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
         "<a href=\"/media\">Media</a> - "
@@ -846,6 +890,7 @@ def parse_request(head):
         "method": method,
         "path": path,
         "raw_path": raw_path,
+        "query": target.split("?", 1)[1] if "?" in target else "",
         "authority": authority,
         "version": version,
         "headers": headers,
@@ -972,6 +1017,7 @@ class Session:
         self.conn = conn
         self.id = None
         self.name = "pilot"
+        self.lobby_key = None
         self.send_lock = threading.Lock()
         self.close_sent = False
 
@@ -1168,6 +1214,7 @@ def run_websocket(conn, request, internal=False):
     session = Session(conn)
     upgrade_at = time.monotonic()
     last_frame_at = upgrade_at
+    last_ping_at = upgrade_at
     frame_times = deque()
     fragment_opcode = None
     fragment_parts = []
@@ -1186,6 +1233,18 @@ def run_websocket(conn, request, internal=False):
                 else:
                     session.close_with(1001, "idle timeout")
                 break
+            if session.id is not None \
+                    and now - last_ping_at >= WS_PING_INTERVAL:
+                # Server ping well inside the idle deadline: the
+                # browser pongs on its own, and that pong is a
+                # frame, so a healthy silent socket no longer
+                # idle-drops at 90s. The lobby entry is refreshed
+                # only inside its TTL (never revived past it);
+                # the joined socket itself keeps the pilot in
+                # the union while it lives.
+                session.send_frame(b"", opcode=9)
+                last_ping_at = now
+                touch_lobby(conn, request, create=False)
             conn.sock.settimeout(min(remaining, 5.0))
             try:
                 frame = _ws_read_frame(session)
@@ -1252,14 +1311,37 @@ def run_websocket(conn, request, internal=False):
                 continue
             if message.get("type") == "join" and session.id is None:
                 name = sanitize_name(message.get("name"))
+                cookie = _cookie_value(request)
+                if cookie:
+                    lobby_key = "cookie:" + cookie
+                elif internal:
+                    lobby_key = None  # per-socket key, set below
+                else:
+                    lobby_key = "ip:" + conn.ip
+                # Refresh-only: an expired lobby entry is not
+                # revived by the socket; the union counts the
+                # joined socket by its key while it lives.
+                touch_lobby(conn, request, create=False)
                 with _lock:
-                    if len(_sessions) >= CAPACITY:
+                    now = time.monotonic()
+                    for k in [k for k, seen in _lobby.items()
+                              if now - seen > LOBBY_TTL]:
+                        _lobby.pop(k, None)
+                    known = set(_lobby)
+                    for other in _sessions.values():
+                        if other.lobby_key:
+                            known.add(other.lobby_key)
+                    if len(_sessions) >= CAPACITY or (
+                            lobby_key not in known
+                            and len(known) >= CAPACITY):
                         session_id = None
                     else:
                         session_id = _next_session[0]
                         _next_session[0] += 1
                         session.id = session_id
                         session.name = name
+                        session.lobby_key = lobby_key or (
+                            "ws:%d" % session_id)
                         _sessions[session_id] = session
                 if session_id is None:
                     # The room filled between upgrade and join.
@@ -1377,7 +1459,7 @@ def handle_score(conn, request, keep_alive):
     row = {"name": name, "score": score, "at": int(time.time())}
     with _lock:
         _scores.append(row)
-        _scores.sort(key=lambda item: -item["score"])
+        _scores.sort(key=lambda item: (-item["score"], item["at"]))
         del _scores[SCORE_KEEP:]
         try:
             save_scores_locked()
@@ -1505,8 +1587,9 @@ def route_request(conn, request, service):
         send_json(conn, 200, spectate_obj(), head_only=head_only,
                   keep_alive=alive)
         status = 200
-    elif path == "/gallery" or path.startswith("/gallery/") and             path[9:].isdigit():
-        page = int(path[9:]) if path[9:].isdigit() else 1
+    elif path == "/gallery" or path.startswith("/gallery/") and path[9:].isdigit():
+        m = re.search(r"(?:^|&)page=(\d+)", request.get("query", ""))
+        page = int(path[9:]) if path[9:].isdigit() else int(m.group(1)) if m else 1
         send_html(conn, 200, _gallery_page(page), head_only=head_only,
                   keep_alive=alive)
         status = 200
@@ -2055,6 +2138,7 @@ def main():
     threading.Thread(target=status_log_loop, daemon=True).start()
     log("listening on http://%s:%d (tcp+udp), capacity %d"
         % (args.bind, args.port, CAPACITY))
+    threading.Thread(target=materialize_assets, daemon=True).start()
     if sync_target is not None:
         threading.Thread(target=sync_loop, args=sync_target,
                          daemon=True).start()
@@ -2656,9 +2740,9 @@ submitScore(!1)};function pollStatus(){document.hidden||fetch('/api/status').the
 ).catch(function(){})}newGame(),requestAnimationFrame(frame),pollStatus(),setInterval(pollStatus,5e3),refreshTop(),
 fetch('/api/assets').then(function(r){if(!r.ok)throw new Error("assets");return r.json()}).then(function(a){document.getElementById("assets").textContent="Asset pack "+a.asset_pack+": "+a.present+"/"+a.total+" verified."}
 ).catch(function(){document.getElementById("assets").textContent="Asset pack verification unavailable."});try{
-var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){
-try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){
-}}catch{}</script></body></html>"""
+var wsRetry=1e3;function connectPresence(){var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){wsRetry=1e3;
+try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}};ws.onerror=function(){try{ws.close()}catch{}};ws.onclose=function(){
+setTimeout(connectPresence,wsRetry);wsRetry=Math.min(wsRetry*2,3e4)}}connectPresence()}catch{}</script></body></html>"""
 
 def _split_page(page):
     styles = []
@@ -2698,6 +2782,51 @@ ARENA_JSON = ('{"rooms":[{"name":"arena-1","capacity":16},'
               '{"name":"arena-2","capacity":8},'
               '{"name":"arena-3","capacity":8}]}')
 
+
+def materialize_assets():
+    """Write the served asset bytes under assets/ on disk.
+
+    The arena/game scripts, the room list, the favicon and every
+    gallery picture land beside the server with exactly the
+    bytes this server serves, so the disk listing and the site
+    agree. Files that already match are left alone (their mtimes
+    layer naturally); a read-only disk just skips the copy and
+    serving continues from memory. Runs in a background thread:
+    drawing the gallery must never delay the listening line.
+    """
+    try:
+        base = os.path.join(ASSET_DIR, "assets")
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        return
+    files = [("arena.css", ARENA_CSS.encode("utf-8")),
+             ("arena.js", ARENA_JS.encode("utf-8")),
+             ("arena.json", ARENA_JSON.encode("utf-8")),
+             ("game.css", GAME_CSS.encode("utf-8")),
+             ("game.js", GAME_JS.encode("utf-8")),
+             ("favicon.ico", FAVICON)]
+    for item in GALLERY_ITEMS:
+        # Drawn one at a time in the loop below, not all up front.
+        files.append((os.path.join("gallery", item[0] + ".png"), item))
+    for name, body in files:
+        if isinstance(body, tuple):
+            body = _gallery_png(body)
+        path = os.path.join(base, name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                with open(path, "rb") as handle:
+                    if handle.read() == body:
+                        continue
+            except OSError:
+                pass
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(body)
+            os.replace(tmp, path)
+        except OSError:
+            continue
+
 ABOUT = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>About Driftline</title><link rel="icon" href="/favicon.ico"><style>body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;max-width:760px;margin:0 auto;padding:20px;line-height:1.5}a{color:#8fd0ff}</style></head><body><h1>About Driftline</h1>
@@ -2730,7 +2859,7 @@ Pack status: <a href="/api/assets">/api/assets</a>.</p>
 MIT License; sprites are drawn in code. The packs carry
 native engine content, not browser artwork.</p>
 <p>Watch the arena live from <a href="/spectate">Spectate</a>: rooms, pilots online and the current top scores, refreshed every few seconds. The server also hosts a small <a href="/media">media library</a> for the owner -- direct fetch, no transcoding, playback by signed link.</p>
-<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
+<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, with a driftline.json.bak backup), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.
 Administrator settings are kept in driftline-settings.dat in the
 server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>
 <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> - <a href="/media">Media</a> - <a href="/gallery">Gallery</a></p></body></html>"""

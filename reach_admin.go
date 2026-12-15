@@ -485,6 +485,17 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			// Synchronous: the 303 below is only sent after the
 			// rebuild actually ran; failure is a real 500.
 			s.syncArgoInboundLive()
+			// Heartbeat收口: a degraded HY2 leaves the
+			// standalone heartbeat on the UDP port; this
+			// restart is the operator's self-rescue and must
+			// release that port before the engine rebinds
+			// HY2, or the rescue rebuild degrades again and
+			// HY2 never self-heals. Sync after the claim is
+			// released, success or failure, so a still-
+			// degraded HY2 gets its heartbeat back.
+			if f.runUDP {
+				s.stopUDPHeartbeat()
+			}
 			build := buildFn
 			if build == nil {
 				build = s.startEmbeddedEngine
@@ -493,6 +504,7 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 			s.mu.Lock()
 			s.argoRebuildBusy = false
 			s.mu.Unlock()
+			s.syncUDPHeartbeat()
 			if err != nil {
 				return reject(500, "引擎重启失败，未应用；卡片与订阅已按实际服务状态标注。")
 			}

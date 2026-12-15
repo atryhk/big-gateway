@@ -53,6 +53,27 @@ func normalizeRelayHost(raw string) string {
 	if strings.EqualFold(v, "localhost") {
 		return ""
 	}
+	// Label syntax, not just "no spaces": a wildcard, an empty
+	// label (a..b), an underscore or a leading/trailing hyphen
+	// is not a name a client can put in SNI/Host, and publishing
+	// it produces the same healthy-looking dead entry as an IP.
+	// Punycode labels pass; a raw unicode name does not (the
+	// console save rejects it with the format message instead of
+	// silently publishing an unusable spelling).
+	for _, label := range strings.Split(v, ".") {
+		if label == "" || len(label) > 63 ||
+			label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' {
+				continue
+			}
+			return ""
+		}
+	}
 	return v
 }
 
@@ -140,6 +161,31 @@ func hardLinkFailure(reason string) bool {
 	return false
 }
 
+// linkSuppressesRelay is the one publish verdict for a LINK_FAIL
+// reason against the hostname that would be advertised.
+//
+// Hard failures always suppress: no connector is running, whatever
+// name is configured. "warming" splits on the name itself. A fixed
+// hostname is operator configuration that exists before the
+// connector registers, so warming means it is not live yet and
+// publishing it advertises a dead node. A temporary
+// *.trycloudflare.com hostname is the opposite evidence: the name
+// is assigned by the quick-tunnel registration itself, so knowing
+// it at all means the connector already registered -- the warming
+// verdict is merely the launcher not having confirmed/cleared it
+// yet, and suppressing on it withholds a live node. Empty and
+// unknown reasons keep the legacy reading: no verdict, no
+// suppression.
+func linkSuppressesRelay(reason, domain string) bool {
+	if hardLinkFailure(reason) {
+		return true
+	}
+	if reason == "warming" {
+		return !isTempRelayHost(domain)
+	}
+	return false
+}
+
 // adoptRelayHost takes a hostname that arrived after boot.
 //
 // The connector can register later than the launcher's startup wait; when it
@@ -156,13 +202,51 @@ func (s *runtimeState) adoptRelayHost() {
 	if disabled && !s.currentForm().wantConnector {
 		return
 	}
-	// 宿主已经说了连接器没在跑。这时候环境里的域名要么是运维填的固定域名，
-	// 要么是个过时的值，公布出去就是在造一个死节点。
-	if hardLinkFailure(s.linkFailure()) {
+	host := s.relayHost()
+	// 宿主已经说了连接器没在跑（hard），或还没跑起来（warming：
+	// 固定域名先到、连接器未确认）。这时候环境里的域名要么是
+	// 运维填的固定域名，要么是个过时的值，公布出去就是在造一
+	// 个死节点——warming 期间公布固定域名正是“假上线”。
+	// 例外是临时域名：*.trycloudflare.com 是注册成功才分配的
+	// 名字，已知即已注册，warming 只是启动器还没确认/清除，
+	// 不能一刀切压掉一个活节点（linkSuppressesRelay）。
+	// 环境里没有新名字时，已持有的域名同样参与判定：固定
+	// 域名 warming 要压，临时域名 warming 要恢复公布。
+	s.mu.RLock()
+	held := s.argoDomain
+	s.mu.RUnlock()
+	effective := host
+	if effective == "" {
+		effective = held
+	}
+	if reason := s.linkFailure(); linkSuppressesRelay(reason, effective) {
+		// cf_host residue after a self-death must not keep the
+		// link marked up for any reader that only checks
+		// tunnelUp (refreshSubscription also clears it, but
+		// adopt is called from more than one path). The domain
+		// itself is kept: a connector that comes back with the
+		// same name re-adopts below without a restart.
+		s.mu.Lock()
+		if s.tunnelUp {
+			s.tunnelUp = false
+			s.tunnelErr = reason
+		}
+		s.mu.Unlock()
 		return
 	}
-	host := s.relayHost()
 	if host == "" {
+		// No fresh name in the environment, but a held temporary
+		// hostname under warming is itself registration evidence
+		// (see above): restore the up flag an earlier one-size
+		// suppression cleared, instead of waiting for a name
+		// change that will never come.
+		if s.linkFailure() == "warming" && isTempRelayHost(held) {
+			s.mu.Lock()
+			s.tunnelUp = true
+			s.tunnelHost = held
+			s.tunnelErr = ""
+			s.mu.Unlock()
+		}
 		return
 	}
 	s.mu.Lock()
@@ -178,8 +262,11 @@ func (s *runtimeState) adoptRelayHost() {
 	// The link can come back without the domain changing: refreshSubscription
 	// clears tunnelUp when the host reports a hard failure, and if the host
 	// later clears LINK_FAIL nothing here used to set it again -- the
-	// domain-unchanged branch above never ran. A valid host with no hard
-	// failure means the link is up, so restore the flag either way.
+	// domain-unchanged branch above never ran. A valid host that
+	// survived the suppression verdict above (no verdict, an
+	// unknown one, or warming over a temporary hostname that
+	// registration itself assigned) means the link is up, so
+	// restore the flag either way.
 	if !s.tunnelUp {
 		s.tunnelUp = true
 		s.tunnelHost = host

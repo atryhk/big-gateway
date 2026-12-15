@@ -76,6 +76,13 @@ type driftlineState struct {
 	// upgrade and are still spliced. It feeds playersOnline; see its
 	// definition there.
 	joinedSockets int
+	// relaySockets is the subset of joinedSockets admitted through
+	// relayReserve: relay (/ws) clients with no lobby session of
+	// their own, so each one is a distinct pilot in the union.
+	// Presence sockets are the rest (joinedSockets-relaySockets);
+	// their browsers hold lobby sessions, so they are not added
+	// on top of the session count.
+	relaySockets int
 	// sim is the ambient-pilot (bot warm-up) state, advanced
 	// lazily by snapshot(); nil until first read.
 	sim *simState
@@ -255,7 +262,20 @@ func (st *driftlineState) touchSession(key string, create bool) {
 	now := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if _, ok := st.sessions[key]; !ok {
+	if seen, ok := st.sessions[key]; ok && now.Sub(seen) > driftlineSessionTTL {
+		// Expired is expired: a refresh-only touch (status poll,
+		// score) must not revive a session past its TTL just
+		// because playersOnline has not purged it yet -- that
+		// invented a pilot from a lone API probe. A creating
+		// touch (game page load, live presence socket) is a real
+		// visit and starts a fresh session below.
+		delete(st.sessions, key)
+		ok = false
+		if !create {
+			return
+		}
+		st.admitSessionLocked(now)
+	} else if !ok {
 		if !create {
 			return
 		}
@@ -320,6 +340,36 @@ func (st *driftlineState) socketLeft() {
 	st.mu.Unlock()
 }
 
+// relayReserve atomically checks room capacity and counts one
+// relay (/ws) socket, reporting whether it was admitted. Relay
+// clients hold no lobby session, so without this gate they
+// bypassed the capacity every other form enforces (presence
+// reserve, retired session cap) and were invisible in the union
+// whenever sessions outnumbered sockets. The caller that splices
+// a relay socket must close it when this returns false and call
+// relayLeft exactly once for every admitted socket.
+func (st *driftlineState) relayReserve() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.playersOnlineLocked(time.Now()) >= driftlineCapacity {
+		return false
+	}
+	st.joinedSockets++
+	st.relaySockets++
+	return true
+}
+
+func (st *driftlineState) relayLeft() {
+	st.mu.Lock()
+	if st.joinedSockets > 0 {
+		st.joinedSockets--
+	}
+	if st.relaySockets > 0 {
+		st.relaySockets--
+	}
+	st.mu.Unlock()
+}
+
 // playersOnline is the lobby count every form of the game reports,
 // capped at the room capacity the status document advertises: game
 // sessions seen inside the TTL (keyed by distinct session cookie, else
@@ -335,27 +385,40 @@ func (st *driftlineState) playersOnline() int {
 
 // playersOnlineLocked is playersOnline with st.mu held.
 func (st *driftlineState) playersOnlineLocked(now time.Time) int {
-	n := 0
+	sessions := 0
 	for k, seen := range st.sessions {
 		if now.Sub(seen) > driftlineSessionTTL {
 			delete(st.sessions, k)
 			continue
 		}
-		n++
+		sessions++
 	}
+	udp := 0
 	for k, seen := range st.udpSessions {
 		if now.Sub(seen) > driftlineSessionTTL {
 			delete(st.udpSessions, k)
 			continue
 		}
-		n++
+		udp++
 	}
-	// Joined presence sockets belong to browsers that already hold a
-	// session (the page load created it); adding both counted one
-	// browser twice. Count the larger of the two views instead.
-	if st.joinedSockets > n {
-		n = st.joinedSockets
+	// Union, not max over everything and not a plain sum:
+	// presence sockets belong to browsers that hold (or are just
+	// creating) a lobby session, so that pair contributes
+	// max(sessions, presence) -- the presence term also keeps
+	// the capacity gate honest during the reserve-to-session
+	// window. UDP clients and relay sockets hold no lobby
+	// session, so each is a distinct pilot added on top. The
+	// old max(sessions+udp, joined) swallowed UDP and relay
+	// pilots whenever sockets were the larger view.
+	presence := st.joinedSockets - st.relaySockets
+	if presence < 0 {
+		presence = 0
 	}
+	n := sessions
+	if presence > n {
+		n = presence
+	}
+	n += udp + st.relaySockets
 	if n > driftlineCapacity {
 		n = driftlineCapacity
 	}

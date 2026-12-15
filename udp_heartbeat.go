@@ -85,9 +85,17 @@ func (s *runtimeState) udpHeartbeatWanted() bool {
 // watcher tick; bind failures are recorded, never fatal.
 func (s *runtimeState) syncUDPHeartbeat() {
 	h := s.heartbeat()
-	want := s.udpHeartbeatWanted()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// want is sampled under h.mu, never before it: a tick that
+	// sampled the old form and then queued behind a concurrent
+	// stop/sync would act on a stale verdict -- binding onto a
+	// port HY2 just took back, or closing a listener that just
+	// became wanted. Serialising the sample with the bind/close
+	// makes the last sync to hold the lock obey the current
+	// form. Lock order h.mu -> r.mu/s.mu is safe: no caller of
+	// sync/stop/status holds r.mu or s.mu while taking h.mu.
+	want := s.udpHeartbeatWanted()
 	if !want {
 		if h.conn != nil {
 			_ = h.conn.Close()

@@ -422,12 +422,400 @@ func (s *runtimeState) legacyReachKeysPresent() []string {
 // the later writer clobber the earlier one's newer values.
 var adminPersistMu sync.Mutex
 
-// persistAdminSettings merges updates into envOverrides and rewrites
-// the sealed settings file atomically. Empty value deletes the key.
-// Unknown existing lines are preserved (legacy sentinel keys are
-// stripped). Memory commits only after the file write succeeds: a
-// failed write must not leave hot fields live in memory yet gone
-// after restart while the panel reports failure.
+// environSnapshotKeys records, per runtime state, which names
+// snapshotEnv copied out of the process environment at boot
+// (stealth_linux.go). envOverrides deliberately mixes three layers
+// -- the environ snapshot, the sealed settings file and the
+// launcher profile -- because every reader wants one merged view.
+// Persistence must not: writing the merged view back copied every
+// panel variable (tokens, ADMIN_PASSWORD, PATH, ...) into the
+// sealed settings file, after which deleting or rotating the panel
+// variable resurrected the stale copy on the next boot and the
+// envManaged "console never copies the environment" design was
+// bypassed wholesale. persistAdminSettingsMode therefore writes
+// only the settings layer already on disk plus the caller's
+// updates, and this registry (plus the live environ) identifies
+// environ-sourced names so a settings file contaminated by an
+// older build is cleaned on the next save.
+var environSnapshotMu sync.Mutex
+var environSnapshotKeys = map[*runtimeState]map[string]bool{}
+
+func noteEnvironSnapshotKeys(s *runtimeState, keys map[string]bool) {
+	if s == nil || len(keys) == 0 {
+		return
+	}
+	environSnapshotMu.Lock()
+	defer environSnapshotMu.Unlock()
+	dst := environSnapshotKeys[s]
+	if dst == nil {
+		dst = make(map[string]bool, len(keys))
+		environSnapshotKeys[s] = dst
+	}
+	for k := range keys {
+		dst[k] = true
+	}
+}
+
+func (s *runtimeState) environSnapshotHas(name string) bool {
+	environSnapshotMu.Lock()
+	defer environSnapshotMu.Unlock()
+	return environSnapshotKeys[s][name]
+}
+
+// envClearedKeys records names this process deliberately unset
+// before the boot snapshot (applyBootSettingsReplay clearing an
+// unpaired tunnel credential, a TUNNEL_MODE tombstone, stale relay
+// aliases). snapshotEnv merges the exec-time /proc/self/environ
+// block, which still carries the panel value the clear removed;
+// without this record the snapshot resurrects exactly the value
+// the replay decided must not run. A later envSet of the same name
+// cancels the record.
+var envClearedMu sync.Mutex
+var envClearedKeys = map[string]bool{}
+
+func noteEnvCleared(key string, cleared bool) {
+	envClearedMu.Lock()
+	defer envClearedMu.Unlock()
+	if cleared {
+		envClearedKeys[key] = true
+	} else {
+		delete(envClearedKeys, key)
+	}
+}
+
+func envClearedHas(key string) bool {
+	envClearedMu.Lock()
+	defer envClearedMu.Unlock()
+	return envClearedKeys[key]
+}
+
+// simPlayersMarkerName is the plaintext game-settings marker the
+// thin launcher's fallback reads. The sealed settings are
+// deliberately opaque to the launcher (it is a plain game server
+// and must not touch operator configuration), so a console
+// SIM_PLAYERS=0 never reached the fallback bots: they kept
+// warming the arena while the operator had turned them off. The
+// marker carries only this one non-secret game toggle.
+const simPlayersMarkerName = "driftline-game.json"
+
+// syncSimPlayersMarker writes the effective SIM_PLAYERS toggle to
+// the plaintext marker beside the leaderboard, where the thin
+// fallback looks. Called after settings load and on console save,
+// so the marker is current before the next restart's fallback
+// window. Skipped when baseDir is unknown (unit-test states): the
+// deployment directory is the only place the launcher reads.
+func (s *runtimeState) syncSimPlayersMarker() {
+	s.mu.RLock()
+	base := s.baseDir
+	s.mu.RUnlock()
+	if base == "" {
+		return
+	}
+	on := 1
+	switch strings.ToLower(strings.TrimSpace(s.getEnv("SIM_PLAYERS", ""))) {
+	case "0", "false", "no", "off":
+		on = 0
+	}
+	dir := filepath.Join(base, ".local", "state")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		operatorWarnf("game settings marker could not be written (%v); the fallback server may not honour the bot toggle", err)
+		return
+	}
+	body := fmt.Sprintf("{\"sim_players\": %d}\n", on)
+	if err := atomicWrite0600(filepath.Join(dir, simPlayersMarkerName), []byte(body)); err != nil {
+		operatorWarnf("game settings marker could not be written (%v); the fallback server may not honour the bot toggle", err)
+	}
+}
+
+// settingsKeyNames returns key plus every alias spelling in both
+// directions: the names a canonical key replaced, and (when key is
+// itself an old spelling found in a settings file) its canonical
+// name and sibling spellings.
+func settingsKeyNames(key string) []string {
+	names := []string{key}
+	names = append(names, envAliases[key]...)
+	for canonical, aliases := range envAliases {
+		for _, alias := range aliases {
+			if alias == key {
+				names = append(names, canonical)
+				names = append(names, aliases...)
+			}
+		}
+	}
+	seen := make(map[string]bool, len(names))
+	out := names[:0]
+	for _, name := range names {
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// environSourcedKey reports whether the process environment carries
+// the key (any spelling): the boot snapshot registry covers values
+// that arrived through libc setenv and were scrubbed from the block
+// afterwards, os.Getenv covers the exec-time copy, and envFromLibc
+// covers names published into the live block after boot (the
+// connector's temporary hostname, relay values republished by
+// publishRelayEnv).
+func (s *runtimeState) environSourcedKey(key string) bool {
+	for _, name := range settingsKeyNames(key) {
+		if s.environSnapshotHas(name) {
+			return true
+		}
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			return true
+		}
+		if _, ok := envFromLibc(name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// validSettingsKey is the KEY shape the settings loader and the
+// plaintext discriminator accept. Anything else (a newline smuggled
+// in a key, punctuation) can never round-trip and must not be
+// written: one injected line could mint a whole extra setting.
+func validSettingsKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c == '_' || ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
+			(i > 0 && '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// validSettingsValue rejects values the line format cannot
+// round-trip: CR/LF/NUL and other control bytes would inject extra
+// settings lines on the next load, and leading/trailing space or
+// quote characters are trimmed by the loader, silently corrupting
+// the stored value. Rejecting honestly beats persisting a value
+// that reads back as a different one.
+func validSettingsValue(v string) bool {
+	if v != strings.TrimSpace(v) {
+		return false
+	}
+	if strings.HasPrefix(v, "\"") || strings.HasPrefix(v, "'") ||
+		strings.HasSuffix(v, "\"") || strings.HasSuffix(v, "'") {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if (v[i] < 0x20 && v[i] != '\t') || v[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// neverPersistSettingsKeys are names that are never settings, no
+// matter which layer they arrived from: ADMIN_PASSWORD (the stored
+// form is the salted hash; a plaintext copy in settings outlives
+// panel-variable deletion and overrides a changed password),
+// runtime signals and seal material, and plain process-environment
+// entries a whole-environ snapshot used to copy in. KSRT_* decision
+// switches and the legacy sentinel keys are handled alongside.
+var neverPersistSettingsKeys = map[string]bool{
+	"ADMIN_PASSWORD": true, "LINK_FAIL": true, "STATE_SEAL_KEY": true,
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true,
+	"SHELL": true, "TERM": true, "PWD": true, "OLDPWD": true,
+	"SHLVL": true, "HOSTNAME": true, "LS_COLORS": true,
+	"LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+	"GOTRACEBACK": true, "GOMEMLIMIT": true, "GOGC": true,
+	"GOMAXPROCS": true, "NODE_ENV": true,
+}
+
+func neverPersistSettingsKey(key string) bool {
+	if neverPersistSettingsKeys[key] || strings.HasPrefix(key, "KSRT_") {
+		return true
+	}
+	for _, lk := range legacyReachKeys {
+		if key == lk {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSettingsLayer reads KEY=value lines exactly the way
+// loadProfileLocked does (trimmed line, trimmed key, quote-trimmed
+// value, last duplicate wins), so the layer persist rewrites is
+// the layer the loader would have read.
+func parseSettingsLayer(plain []byte) map[string]string {
+	layer := make(map[string]string)
+	for _, line := range strings.Split(string(plain), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, found := strings.Cut(line, "=")
+		k = strings.TrimSpace(k)
+		if !found || k == "" {
+			continue
+		}
+		layer[k] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return layer
+}
+
+// readSettingsLayer returns the settings layer currently on disk:
+// the main file when it unseals (or is an operator plaintext
+// upload), otherwise the same-generation backup. A damaged main
+// file is quarantined and warned about, never silently overwritten
+// -- and a damaged backup is quarantined too, instead of being
+// silently replaced by the next backup refresh.
+func readSettingsLayer(path string) map[string]string {
+	if raw, err := os.ReadFile(path); err == nil {
+		if plain, ok := unsealEnv(raw); ok {
+			return parseSettingsLayer(plain)
+		}
+		if looksLikePlaintextSettings(raw) {
+			return parseSettingsLayer(raw)
+		}
+		aside := quarantineDamaged(path)
+		operatorWarnf("settings file %s was damaged or empty; %s", filepath.Base(path), quarantineClause(aside))
+	} else if !os.IsNotExist(err) {
+		operatorWarnf("settings file %s could not be read (%v); falling back to its backup", filepath.Base(path), err)
+	}
+	if raw, err := os.ReadFile(path + ".bak"); err == nil {
+		if plain, ok := unsealEnv(raw); ok {
+			return parseSettingsLayer(plain)
+		}
+		if looksLikePlaintextSettings(raw) {
+			return parseSettingsLayer(raw)
+		}
+		aside := quarantineDamaged(path + ".bak")
+		operatorWarnf("settings backup %s was damaged or empty; %s", filepath.Base(path)+".bak", quarantineClause(aside))
+	} else if !os.IsNotExist(err) {
+		operatorWarnf("settings backup %s could not be read (%v)", filepath.Base(path)+".bak", err)
+	}
+	return make(map[string]string)
+}
+
+// filterSettingsLayer decides which inherited on-disk entries may
+// be written back. Console-owned relay values and honeypot-rotated
+// credentials are settings by design and survive even when the
+// panel environment also carries the name (that override is their
+// whole point); internal markers and the password hash likewise.
+// Everything environ-sourced is stripped so deleting or rotating a
+// panel variable takes effect instead of resurrecting the copy an
+// older build sealed into the file. purgeMemory lists entries that
+// must also leave the live merged view: legacy keys, malformed
+// entries, and a settings-sourced ADMIN_PASSWORD (an environ one
+// stays live -- it is the operator's current password source, it
+// just never reaches disk).
+func (s *runtimeState) filterSettingsLayer(layer, updates map[string]string) (kept map[string]string, purgeMemory []string, relayOwned, rotationOwned bool) {
+	relayOwned = layer["RELAY_CONSOLE"] == "1" || updates["RELAY_CONSOLE"] == "1" || s.relayConsoleOwned()
+	rotationOwned = layer["ACCESS_TOKEN_ROTATED"] == "1" || updates["ACCESS_TOKEN_ROTATED"] == "1" || s.rotationOwned()
+	kept = make(map[string]string, len(layer))
+	for k, v := range layer {
+		if _, inUpdates := updates[k]; inUpdates {
+			continue // the caller's update (or deletion) decides
+		}
+		switch {
+		case !validSettingsKey(k) || !validSettingsValue(v):
+			purgeMemory = append(purgeMemory, k)
+		case neverPersistSettingsKey(k):
+			if k == "ADMIN_PASSWORD" && !s.environSourcedKey(k) {
+				purgeMemory = append(purgeMemory, k)
+			}
+			for _, lk := range legacyReachKeys {
+				if k == lk {
+					purgeMemory = append(purgeMemory, k)
+				}
+			}
+		case v == "" && !relayOwned:
+			// A dead empty line (the loader ignores it outside the
+			// relay tombstones, and those only mean something
+			// under console ownership).
+		case (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED") && v != "1":
+			// A dead marker value: ownership is "1" or nothing.
+		case k == "PUBLIC_HOST" && isTempRelayHost(v):
+			// The connector's runtime hostname is not operator
+			// configuration and must not be sealed as if it were.
+		case relayOwned && relayConsoleKey(k):
+			kept[k] = v
+		case rotationOwned && rotationKey(k):
+			kept[k] = v
+		case k == "ADMIN_PASSWORD_HASH" || k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED":
+			kept[k] = v
+		case s.environSourcedKey(k):
+			// Environ copy sealed in by an older build: strip it
+			// so the panel variable stays the single source. The
+			// live snapshot in memory is untouched.
+		default:
+			kept[k] = v
+		}
+	}
+	return kept, purgeMemory, relayOwned, rotationOwned
+}
+
+// healSettingsLayer restores the bounded set of settings-owned
+// entries from memory when the disk layer lost them (main and
+// backup both damaged/deleted mid-run, or a honeypot rotation
+// whose sealed write failed): the password hash, the ownership
+// markers, and the values those markers own. Nothing else is
+// healed from the merged view -- environ and profile values are
+// indistinguishable there, and copying them back is the bug.
+func (s *runtimeState) healSettingsLayer(kept, updates map[string]string, relayOwned, rotationOwned bool) {
+	keys := []string{"ADMIN_PASSWORD_HASH", "RELAY_CONSOLE", "ACCESS_TOKEN_ROTATED"}
+	if relayOwned {
+		keys = append(keys, "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE")
+	}
+	if rotationOwned {
+		keys = append(keys, "ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",
+			"ACCESS_TOKEN_PREV2", "ACCESS_TOKEN_PREV2_UNTIL", "HONEYPOT_TOKEN")
+	}
+	s.mu.RLock()
+	mem := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := s.envOverrides[k]; ok {
+			mem[k] = v
+		}
+	}
+	s.mu.RUnlock()
+	for k, v := range mem {
+		if _, ok := kept[k]; ok {
+			continue
+		}
+		if _, ok := updates[k]; ok {
+			continue
+		}
+		if !validSettingsValue(v) {
+			continue
+		}
+		if (k == "RELAY_CONSOLE" || k == "ACCESS_TOKEN_ROTATED") && v != "1" {
+			continue
+		}
+		if k == "PUBLIC_HOST" && isTempRelayHost(v) {
+			continue
+		}
+		if v == "" && !(relayOwned && (k == "TUNNEL_SECRET" || k == "PUBLIC_HOST" || k == "TUNNEL_MODE")) {
+			continue
+		}
+		kept[k] = v
+	}
+}
+
+// persistAdminSettings merges updates into the sealed settings
+// file atomically. Empty value deletes the key (relay token/host/
+// mode keep an explicit empty tombstone). Only the settings layer
+// already on disk, the bounded healed entries and this call's
+// updates are written -- never the merged envOverrides view, whose
+// environ snapshot must not reach disk. Memory commits only after
+// the file write succeeds: a failed write must not leave hot
+// fields live in memory yet gone after restart while the panel
+// reports failure. The commit merges into the live map instead of
+// replacing it, so a concurrent update landing during the file
+// write is not clobbered by a stale snapshot.
 func (s *runtimeState) persistAdminSettings(updates map[string]string) error {
 	return s.persistAdminSettingsMode(updates, false)
 }
@@ -436,79 +824,67 @@ func (s *runtimeState) persistAdminSettings(updates map[string]string) error {
 // credentials must stay burned in this process even if the sealed
 // write fails.
 func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commitOnFailure bool) error {
-	adminPersistMu.Lock()
-	defer adminPersistMu.Unlock()
-	s.mu.Lock()
-	next := make(map[string]string, len(s.envOverrides)+len(updates))
-	for k, v := range s.envOverrides {
-		next[k] = v
-	}
-	for _, k := range legacyReachKeys {
-		delete(next, k)
-	}
 	for k, v := range updates {
-		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
-			delete(next, k)
-		} else {
-			// Relay token/host keep an explicit empty tombstone:
-			// clearing them in the console must keep winning over
-			// a panel variable after a restart, not resurrect it.
-			next[k] = v
+		if !validSettingsKey(k) || neverPersistSettingsKey(k) {
+			return fmt.Errorf("设置项 %q 不允许写入设置文件，未保存", k)
+		}
+		if !validSettingsValue(v) {
+			return fmt.Errorf("设置项 %s 的值含换行/控制字符或首尾引号空格，未保存", k)
 		}
 	}
-	snapshot := make(map[string]string, len(next))
-	for k, v := range next {
-		snapshot[k] = v
-	}
+	adminPersistMu.Lock()
+	defer adminPersistMu.Unlock()
+	s.mu.RLock()
 	baseDir := s.baseDir
-	s.mu.Unlock()
-	commit := func() {
-		s.mu.Lock()
-		s.envOverrides = next
-		s.mu.Unlock()
-	}
-
+	s.mu.RUnlock()
 	if baseDir == "" {
 		baseDir = s.resolveBaseDir()
 	}
 	path := filepath.Join(baseDir, "driftline-settings.dat")
-	// Preserve keys already in the file that this process did not load
-	// (written by a newer launcher, say).
-	if raw, err := os.ReadFile(path); err == nil {
-		if _, ok := unsealEnv(raw); !ok && !looksLikePlaintextSettings(raw) {
-			// Damaged while running: keep the bytes aside instead
-			// of overwriting them with this save in silence.
-			aside := quarantineDamaged(path)
-			operatorWarnf("settings file %s was damaged or empty; %s", filepath.Base(path), quarantineClause(aside))
+	layer := readSettingsLayer(path)
+	kept, purgeMemory, relayOwned, rotationOwned := s.filterSettingsLayer(layer, updates)
+	s.healSettingsLayer(kept, updates, relayOwned, rotationOwned)
+	for k, v := range updates {
+		if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
+			delete(kept, k)
+		} else {
+			// Relay token/host/mode keep an explicit empty
+			// tombstone: clearing them in the console must keep
+			// winning over a panel variable after a restart, not
+			// resurrect it.
+			kept[k] = v
 		}
-		if plain, ok := unsealEnv(raw); ok {
-			for _, line := range strings.Split(string(plain), "\n") {
-				k, v, found := strings.Cut(strings.TrimSpace(line), "=")
-				k = strings.TrimSpace(k)
-				if found && k != "" {
-					if _, ours := snapshot[k]; !ours {
-						_, deleted := updates[k]
-						for _, lk := range legacyReachKeys {
-							if k == lk {
-								deleted = true
-							}
-						}
-						if !deleted {
-							snapshot[k] = strings.Trim(strings.TrimSpace(v), `"'`)
-						}
-					}
-				}
+	}
+	commit := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.envOverrides == nil {
+			s.envOverrides = make(map[string]string)
+		}
+		for _, k := range legacyReachKeys {
+			delete(s.envOverrides, k)
+		}
+		for _, k := range purgeMemory {
+			if _, inUpdates := updates[k]; !inUpdates {
+				delete(s.envOverrides, k)
+			}
+		}
+		for k, v := range updates {
+			if v == "" && k != "TUNNEL_SECRET" && k != "PUBLIC_HOST" && k != "TUNNEL_MODE" {
+				delete(s.envOverrides, k)
+			} else {
+				s.envOverrides[k] = v
 			}
 		}
 	}
-	keys := make([]string, 0, len(snapshot))
-	for k := range snapshot {
+	keys := make([]string, 0, len(kept))
+	for k := range kept {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	var b strings.Builder
 	for _, k := range keys {
-		b.WriteString(k + "=" + snapshot[k] + "\n")
+		b.WriteString(k + "=" + kept[k] + "\n")
 	}
 	sealed, err := sealEnv([]byte(b.String()))
 	if err != nil {
@@ -529,6 +905,8 @@ func (s *runtimeState) persistAdminSettingsMode(updates map[string]string, commi
 	commit()
 	// Same-generation backup, as with the server store: a later
 	// torn or bit-flipped settings file restores from this copy.
+	// The backup is a copy of the just-written filtered file, so
+	// stripped environ copies leave both generations at once.
 	backupStateFile(path)
 	return nil
 }
@@ -1384,6 +1762,22 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	if len(updates) > 0 {
 		if err := s.persistAdminSettings(updates); err != nil {
 			return restart, err
+		}
+	}
+	if _, ok := updates["SIM_PLAYERS"]; ok {
+		s.syncSimPlayersMarker()
+	}
+	for _, k := range []string{"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_API", "NOTIFY_NAME"} {
+		if _, ok := updates[k]; ok {
+			// Hot enable / credential change: force a fresh card
+			// to the (possibly new) destination and make sure
+			// the watcher is running, instead of waiting for a
+			// restart that may never come.
+			s.mu.Lock()
+			s.tgForceNotify = true
+			s.mu.Unlock()
+			s.startTelegramNotify()
+			break
 		}
 	}
 	if relaySaved {

@@ -63,9 +63,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - name: Actions are SHA-pinned
+        # A mutable tag runs whatever it points at on the day; every
+        # uses: in either workflow must name a full commit SHA with
+        # the release in a trailing comment. Both shapes count:
+        # "- uses:" and the indented "uses:" under a named step.
+        run: |
+          set -euo pipefail
+          for wf in .github/workflows/launcher.yml .github/workflows/main.yml; do
+            if grep -E '^[[:space:]]*(- )?uses: [^ ]+@' "$wf" | grep -vE '@[0-9a-f]{40} #'; then
+              echo "::error::unpinned action reference in $wf"
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
           cache: pip
@@ -73,7 +87,7 @@ jobs:
             tools/requirements-ci.txt
             launcher/python/classic/requirements.txt
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
 
@@ -91,7 +105,7 @@ jobs:
         # missing, the first boot would fail on a deployment rather than here.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r launcher/python/classic/requirements.txt
+          python3 -m pip install --quiet --only-binary=:all: -r launcher/python/classic/requirements.txt
 
       - name: No key or address in the source
         run: python3 tools/check_launcher_key.py
@@ -139,7 +153,7 @@ jobs:
         # deps, not CI's.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet -r tools/requirements-ci.txt
+          python3 -m pip install --quiet --only-binary=:all: --require-hashes -r tools/requirements-ci.txt
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
 

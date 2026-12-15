@@ -25,11 +25,32 @@ package main
 // （每连接多几 KiB 缓冲）远小于它们换回的可用性，堆比例则不动——
 // 那是真正决定会不会被 OOM kill 的一项。
 //
-// 触发方式有两种，先看环境变量再看 cgroup：
+// 触发方式（先到先得，显式值压过 cgroup 自动判断）：
 //
-//	LOW_MEM=1            显式打开（面板没给 cgroup 限额时用这个）
-//	LOW_MEM=0            显式关闭（在 128 MB 机器上想用旧行为时用）
-//	memory.max <= 160MB  自动打开
+//	环境 LOW_MEM=1/0        面板变量，最高优先
+//	环境 RESOURCE_TIER      strict=128 档，roomy=关低内存档，auto=自动
+//	控制台 LOW_MEM=1/0      密封 settings 里保存的值（重启生效）
+//	控制台 RESOURCE_TIER    同上，strict/roomy
+//	memory.max <= 160MB     自动打开
+//
+// 控制台那两项必须在这里读：tuneRuntime 是引擎第一段代码，跑在
+// settings 加载（loadProfileAndEnvFile）之前，thin 启动器又不读
+// 密封 settings（它只是游戏服，不碰机密配置），所以旧实现里
+// 控制台设 LOW_MEM 在 thin 形态双向都不生效——大机器设 1 不开、
+// 小机器设 0 关不掉（cgroup 自动档照开）。这里在定档前直读一次
+// 密封 settings（与 loadProfile 同一文件、同一解封、损坏回退
+// .bak），双向都认。决定来自控制台/RESOURCE_TIER 时把结果写回
+// environ 的 LOW_MEM：隧道模块是另一个运行时，只认 environ 里的
+// LOW_MEM（且它在 scrub 白名单内），不写回它就按 cgroup 自己
+// 判断，合影 RESOURCE_TIER=strict/roomy 在隧道侧等于没设。
+// cgroup 自动档不写回：自动就是自动，写成显式 1 会让控制台把
+// 它误读成操作员的选择并在下次保存时钉死。
+//
+// 同一次直读顺带把控制台的隧道决定回放到 environ（见
+// applyBootSettingsReplay）：TUNNEL_MODE 墓碑与 relay 三项。
+// 放在这里是因为这是 scrub/snapshot 之前唯一能改 environ 的
+// 时机；面板环境里的旧值若留到 snapshot，getEnv 的环境优先
+// 顺序会让它压过 settings，控制台的决定重启后“复活”成旧值。
 //
 // 160 MB 是上界而不是 128 MB：面板常见写法是 128M，但 cgroup 报出来的
 // 数值有时带一点余量（例如 134217728 之外再加 8 MB 的预留），卡在
@@ -37,6 +58,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -54,10 +76,22 @@ const (
 // 订阅生成都读它，避免每个函数各自再判断一次 cgroup。
 var lowMemMode bool
 
-// lowMemExplicit 解析 LOW_MEM。返回 (值, 是否显式设置)。
-func lowMemExplicit() (bool, bool) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("LOW_MEM")))
-	switch raw {
+// bootEnvRaw 读一个环境变量：Go 运行时副本优先，libc environ
+// 兜底。启动器在 dlopen 前一刻 setenv 的值只在 libc 块里，
+// os.Getenv 的副本是运行时初始化时拍的，可能错过它。
+func bootEnvRaw(key string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	if v, ok := envFromLibc(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// parseLowMemRaw 解析 LOW_MEM 拼写。返回 (值, 是否显式设置)。
+func parseLowMemRaw(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return false, false
 	case "1", "true", "on", "yes", "y":
@@ -66,15 +100,200 @@ func lowMemExplicit() (bool, bool) {
 		return false, true
 	}
 	// 不是布尔字面量时按“显式要求”对待：LOW_MEM=128 这类写法也能开。
-	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
 		return true, true
 	}
 	return false, false
 }
 
-// lowMemWanted 决定这次启动是否进入 128 MB 专用档。
+// parseResourceTierRaw 解析 RESOURCE_TIER：strict/128 进 128 档，
+// roomy/full 关低内存档，auto/空/未知走自动（不显式）。
+func parseResourceTierRaw(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "strict", "128":
+		return true, true
+	case "roomy", "full":
+		return false, true
+	}
+	return false, false
+}
+
+// bootSettingsBaseDir 是定档时 settings 文件所在的目录：
+// app.baseDir 此时还没由 resolveBaseDir 定下（那在 tuneRuntime
+// 之后），按同一口径现算：APP_BASE_DIR > 工作目录。
+func bootSettingsBaseDir() string {
+	if app != nil && strings.TrimSpace(app.baseDir) != "" {
+		return app.baseDir
+	}
+	if v := bootEnvRaw("APP_BASE_DIR"); v != "" {
+		return v
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		return cwd
+	}
+	return "."
+}
+
+// bootSettings 直读密封 settings 一次，返回键值表（空值保留：
+// TUNNEL_MODE="" 是显式墓碑，不是没设）。候选顺序与
+// loadProfile 的 envFilePath 对齐：主文件、主文件损坏/缺失时
+// 的 .bak、旧名 .c7/config.env，再加发布包的 default.c7。
+// 第一个能解封或像明文 settings 的文件说了算；都读不到返回
+// 空表，定档退回环境/cgroup，与旧行为一致。只读不写：迁移、
+// 隔离损坏文件、恢复 .bak 都是 loadProfile 的事，这里抢先
+// 动文件只会和它打架。
+func bootSettings() map[string]string {
+	base := bootSettingsBaseDir()
+	for _, name := range []string{
+		"driftline-settings.dat", "driftline-settings.dat.bak",
+		".c7", "config.env", "default.c7",
+	} {
+		raw, err := os.ReadFile(filepath.Join(base, name))
+		if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
+			continue
+		}
+		plain, ok := unsealEnv(raw)
+		if !ok {
+			if !looksLikePlaintextSettings(raw) {
+				continue
+			}
+			plain = raw
+		}
+		out := make(map[string]string)
+		for _, line := range strings.Split(string(plain), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") ||
+				!strings.Contains(line, "=") {
+				continue
+			}
+			parts := strings.SplitN(line, "=", 2)
+			k := strings.TrimSpace(parts[0])
+			if k == "" {
+				continue
+			}
+			out[k] = strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return map[string]string{}
+}
+
+// lowMemDecision 是定档的纯决策：环境 LOW_MEM > 环境
+// RESOURCE_TIER > 控制台 LOW_MEM > 控制台 RESOURCE_TIER。
+// 返回 (值, 是否显式, 是否需要写回 environ)。环境 LOW_MEM
+// 本来就在 environ 里（隧道侧直接读得到），不用写回；其余
+// 来源隧道侧都看不见，必须写回 LOW_MEM=1/0 它才同档。
+func lowMemDecision(saved map[string]string) (on, explicit, publish bool) {
+	if raw := bootEnvRaw("LOW_MEM"); raw != "" {
+		if v, set := parseLowMemRaw(raw); set {
+			return v, true, false
+		}
+		// 环境里写了看不懂的值：按旧口径退回自动，不让控制台
+		// 的值悄悄顶替一个操作员以为生效了的面板变量。
+		return false, false, false
+	}
+	if v, set := parseResourceTierRaw(bootEnvRaw("RESOURCE_TIER")); set {
+		return v, true, true
+	}
+	if v, set := parseLowMemRaw(saved["LOW_MEM"]); set {
+		return v, true, true
+	}
+	if v, set := parseResourceTierRaw(saved["RESOURCE_TIER"]); set {
+		return v, true, true
+	}
+	return false, false, false
+}
+
+// lowMemExplicit 解析显式低内存决定（环境 + 控制台 settings）。
+// 返回 (值, 是否显式设置)。
+func lowMemExplicit() (bool, bool) {
+	on, explicit, _ := lowMemDecision(bootSettings())
+	return on, explicit
+}
+
+// applyBootSettingsReplay 把控制台保存的隧道决定回放到
+// environ，时机在 snapshot/scrub 之前：
+//
+//   - TUNNEL_MODE 只要出现在 settings 里就以它为准（含空墓碑
+//     ""：控制台开隧道逃生口压过面板 TUNNEL_MODE=off；也含
+//     合影只改模式、没夺 relay 所有权的保存——旧实现重启后
+//     面板旧模式复活，控制台改的 off/fixed 等于没改）。
+//   - RELAY_CONSOLE=1 时 relay 三项同样回放，空值是显式清空，
+//     连旧拼写别名一起清，免得 ARGO_* 把旧值带回来（与
+//     classic 启动器 apply_console_relay_settings 同口径，
+//     只是 classic 漏了 TUNNEL_MODE、thin 根本不回放）。
+//   - 令牌与固定域名不成对（恰有一边）时拒绝这一半：警告并
+//     把落单那边的 environ 清掉，隧道模块不会拿半套凭据去
+//     起固定隧道、公布一个永远连不上的域名。面板变量本身
+//     不动，操作员在控制台补齐成对保存即可恢复；直连节点
+//     不受影响。TUNNEL_MODE=off 时落单值是惰性的，不清。
+func applyBootSettingsReplay(saved map[string]string) {
+	setOrClear := func(key, value string) {
+		if strings.TrimSpace(value) == "" {
+			_ = envUnset(key)
+		} else {
+			_ = envSet(key, value)
+		}
+	}
+	if saved["RELAY_CONSOLE"] == "1" {
+		for _, key := range []string{
+			"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE",
+		} {
+			if v, ok := saved[key]; ok {
+				setOrClear(key, v)
+			}
+		}
+		if _, ok := saved["TUNNEL_SECRET"]; ok {
+			_ = envUnset("ARGO_AUTH")
+			_ = envUnset("TUNNEL_TOKEN")
+		}
+		if _, ok := saved["PUBLIC_HOST"]; ok {
+			_ = envUnset("ARGO_DOMAIN")
+		}
+	} else if v, ok := saved["TUNNEL_MODE"]; ok {
+		setOrClear("TUNNEL_MODE", v)
+	}
+
+	mode := strings.ToLower(bootEnvRaw("TUNNEL_MODE"))
+	if mode == "off" || mode == "none" || mode == "disabled" {
+		return
+	}
+	token := bootEnvRaw("TUNNEL_SECRET") != "" ||
+		bootEnvRaw("ARGO_AUTH") != "" || bootEnvRaw("TUNNEL_TOKEN") != ""
+	domain := bootEnvRaw("PUBLIC_HOST") != "" ||
+		bootEnvRaw("ARGO_DOMAIN") != ""
+	if token == domain {
+		return
+	}
+	operatorWarnf("tunnel token and fixed hostname must be set together; " +
+		"the unpaired value is ignored for this start " +
+		"(set both for a fixed tunnel, or clear both for a temporary one)")
+	if token {
+		_ = envUnset("TUNNEL_SECRET")
+		_ = envUnset("ARGO_AUTH")
+		_ = envUnset("TUNNEL_TOKEN")
+	} else {
+		_ = envUnset("PUBLIC_HOST")
+		_ = envUnset("ARGO_DOMAIN")
+	}
+}
+
+// lowMemWanted 决定这次启动是否进入 128 MB 专用档。顺带完成
+// 定档时机的 environ 回放（见文件头）：它只在 tuneRuntime
+// 调用一次，snapshot/scrub/loadProfile 都在它之后。
 func lowMemWanted(limit int64) bool {
-	if on, explicit := lowMemExplicit(); explicit {
+	saved := bootSettings()
+	applyBootSettingsReplay(saved)
+	if on, explicit, publish := lowMemDecision(saved); explicit {
+		if publish {
+			if on {
+				_ = envSet("LOW_MEM", "1")
+			} else {
+				_ = envSet("LOW_MEM", "0")
+			}
+		}
 		return on
 	}
 	return limit > 0 && limit <= lowMemCeiling

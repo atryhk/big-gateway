@@ -80,6 +80,9 @@ func materializeArenaAssets(baseDir string) {
 	// listing matches the served library byte for byte.
 	for i := range galleryItems {
 		data, _ := galleryPNG(galleryItems[i].Slug)
+		if len(data) == 0 {
+			continue // never materialize an empty picture
+		}
 		files[filepath.Join("gallery", galleryItems[i].Slug+".png")] = data
 	}
 	for name, body := range files {
@@ -91,7 +94,9 @@ func materializeArenaAssets(baseDir string) {
 		}
 		tmp := path + ".tmp"
 		if os.WriteFile(tmp, body, 0o644) == nil {
-			_ = os.Rename(tmp, path)
+			if os.Rename(tmp, path) != nil {
+				_ = os.Remove(tmp)
+			}
 		}
 	}
 }

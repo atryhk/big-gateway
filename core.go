@@ -169,8 +169,12 @@ type runtimeState struct {
 	connLive           map[string]*ipLiveConn
 	connLiveMu         sync.Mutex
 	connLiveGC         time.Time
-	tgNotifyOnce       sync.Once
+	tgWatcherRunning   bool
+	tgWatcherStop      <-chan struct{}
+	tgStepMu           sync.Mutex
 	tgSent             bool
+	tgSentSig          string
+	tgForceNotify      bool
 	honeypotMu         sync.Mutex
 	portAllocated      bool
 	reachSt            *reachState
@@ -766,8 +770,11 @@ func (s *runtimeState) loadProfileAndEnvFile(profileStr string) {
 	}
 	s.loadProfileLocked(profileStr, warnf)
 	for _, w := range warnings {
-		warnf("%s", w)
+		operatorWarnf("%s", w)
 	}
+	// Keep the thin fallback's plaintext game marker current with
+	// the settings just loaded, before any console save happens.
+	s.syncSimPlayersMarker()
 }
 
 func (s *runtimeState) loadProfileLocked(profileStr string,
@@ -1295,7 +1302,9 @@ func (s *runtimeState) resolveStableUUID() string {
 				debugf("ignoring %s: not a v4 UUID, falling back", k)
 				continue
 			}
-			_ = writeSealedState(idPath, []byte(v+"\n"))
+			if err := writeSealedState(idPath, []byte(v+"\n")); err != nil {
+				operatorWarnf("identity file could not be written (%v); the configured identity is in use for this run but will not be remembered", err)
+			}
 			return v
 		}
 	}
@@ -1331,7 +1340,9 @@ func (s *runtimeState) resolveStableUUID() string {
 	}
 
 	uid := uuidFromSeed(seed)
-	_ = writeSealedState(idPath, []byte(uid+"\n"))
+	if err := writeSealedState(idPath, []byte(uid+"\n")); err != nil {
+		operatorWarnf("identity file could not be written (%v); a fresh identity will be derived next start and imported clients will break", err)
+	}
 	return uid
 }
 
@@ -1436,9 +1447,18 @@ func (s *runtimeState) ensureRealityKeypair() error {
 		}
 		s.privateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
 		s.publicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
-		blob, _ := json.Marshal(map[string]string{"k": s.privateKey, "v": s.publicKey})
+		blob, err := json.Marshal(map[string]string{"k": s.privateKey, "v": s.publicKey})
+		if err != nil {
+			return err
+		}
 		enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
-		_ = writeSealedState(settingsPath, []byte(enc))
+		if err := writeSealedState(settingsPath, []byte(enc)); err != nil {
+			// Tolerated (the keys work for this boot) but never
+			// silent: next boot mints a fresh keypair and every
+			// imported client breaks, so the operator must hear
+			// about it now, not after the restart.
+			operatorWarnf("server identity state could not be written (%v); a fresh keypair will be minted next start and imported clients will break", err)
+		}
 	}
 	return nil
 }
@@ -1566,11 +1586,17 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		s.spx = s.derivedSpx()
 	}
 	if s.privateKey != "" && s.publicKey != "" {
-		blob, _ := json.Marshal(map[string]string{
+		blob, err := json.Marshal(map[string]string{
 			"k": s.privateKey, "v": s.publicKey, "s": s.shortID, "x": s.spx,
 		})
-		enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
-		_ = writeSealedState(settingsPath, []byte(enc))
+		if err != nil {
+			operatorWarnf("server identity state could not be encoded (%v); identity will not be remembered across restarts", err)
+		} else {
+			enc := "# state v1\n" + base64.StdEncoding.EncodeToString(blob) + "\n"
+			if err := writeSealedState(settingsPath, []byte(enc)); err != nil {
+				operatorWarnf("server identity state could not be written (%v); a fresh keypair will be minted next start and imported clients will break", err)
+			}
+		}
 	}
 
 	certFile := s.statePath("tls.crt")
@@ -1598,11 +1624,13 @@ func (s *runtimeState) ensureKeysAndCerts() error {
 		if err := s.generateCert(certFile, keyFile); err != nil {
 			// A certificate that cannot be generated must not take the
 			// whole site down: the VLESS node and the frontend do not
-			// need it, and the next boot retries the generation. Log
-			// (DEBUG-gated) and continue with no HY2 node; the pin stays
-			// empty, which is what keeps the HY2 entry out of the
-			// subscription and the inbound out of the engine.
-			debugf("certificate generation failed (%v), continuing without HY2", err)
+			// need it, and the next boot retries the generation.
+			// Warn the operator (not DEBUG-gated: a silently
+			// missing HY2 node is exactly the failure nobody
+			// notices) and continue; the pin stays empty, which
+			// is what keeps the HY2 entry out of the subscription
+			// and the inbound out of the engine.
+			operatorWarnf("certificate generation failed (%v); continuing without the UDP node, will retry next start", err)
 		}
 	}
 
@@ -1712,8 +1740,16 @@ func (s *runtimeState) generateCert(certFile, keyFile string) error {
 	}
 	keyBuf.WriteString("-----END EC PRIVATE KEY-----\n")
 
-	_ = writeSealedState(certFile, certBuf.Bytes())
-	_ = writeSealedState(keyFile, keyBuf.Bytes())
+	// Both writes are checked: reporting success while the pair
+	// never landed (or only half of it did) left the pin empty
+	// and the UDP node silently absent, with the mismatch only
+	// surfacing as a regeneration next boot.
+	if err := writeSealedState(certFile, certBuf.Bytes()); err != nil {
+		return fmt.Errorf("write certificate: %w", err)
+	}
+	if err := writeSealedState(keyFile, keyBuf.Bytes()); err != nil {
+		return fmt.Errorf("write certificate key: %w", err)
+	}
 	return nil
 }
 
@@ -2113,110 +2149,239 @@ func (s *runtimeState) tgNotifyEnabled() bool {
 	return chat != "" && token != ""
 }
 
+// startTelegramNotify starts the notification watcher if it is not
+// already running for the current stop channel. The watcher runs
+// whether or not notifications are currently enabled: enabling
+// them (or changing the credentials) from the console takes effect
+// on the next poll instead of needing a restart, and a stop/start
+// cycle in the same process gets a fresh watcher instead of a
+// consumed sync.Once.
 func (s *runtimeState) startTelegramNotify() {
-	if !s.tgNotifyEnabled() {
+	stop := s.stopChan()
+	s.mu.Lock()
+	if s.tgWatcherRunning && s.tgWatcherStop == stop {
+		s.mu.Unlock()
 		return
 	}
-	s.tgNotifyOnce.Do(func() {
-		go s.notifyTelegramWhenReady()
-	})
+	s.tgWatcherRunning = true
+	s.tgWatcherStop = stop
+	s.mu.Unlock()
+	go s.notifyTelegramWhenReady(stop)
 }
 
-// subHasVMess reports whether the base64 subscription carries a
-// vmess:// entry yet.
-func subHasVMess(sub string) bool {
-	if strings.Contains(sub, "vmess://") {
-		return true
+// subNodeLines decodes a base64 subscription to its node lines; a
+// plaintext list passes through unchanged.
+func subNodeLines(sub string) string {
+	if strings.Contains(sub, "://") {
+		return sub
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sub))
-	return err == nil && strings.Contains(string(raw), "vmess://")
+	if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sub)); err == nil {
+		return string(raw)
+	}
+	return sub
 }
 
-func (s *runtimeState) notifyTelegramWhenReady() {
-	// A link that takes longer than a few minutes (upstream throttling, DNS warm
-	// up) used to end this loop for good, and the notification never came back
-	// after any single failure. Keep watching for half an hour instead, and
-	// only give up once the credentials are missing and the link is down.
-	deadline := time.Now().Add(6 * time.Hour)
-	failures := 0
+// subHasVMess reports whether the subscription carries a VMess
+// entry yet.
+func subHasVMess(sub string) bool {
+	return strings.Contains(subNodeLines(sub), sProtoVmess+"://")
+}
 
-	for time.Now().Before(deadline) {
+// subHasWSNode reports whether the subscription carries any
+// tunnel WebSocket entry, whatever protocol the channel runs. The
+// old readiness gate only recognised VMess, so a deployment whose
+// single channel is VLESS or Trojan never became "ready" and the
+// notification never sent at all.
+func subHasWSNode(sub string) bool {
+	for _, line := range strings.Split(subNodeLines(sub), "\n") {
+		// VMess carries its transport inside the encoded body;
+		// every other WS channel spells type=ws in the URI. The
+		// direct entries never do (type=tcp, or no type at all).
+		if strings.HasPrefix(line, sProtoVmess+"://") ||
+			strings.Contains(line, "type=ws") {
+			return true
+		}
+	}
+	return false
+}
+
+// tgNotifyFacts is one watcher observation: whether notifications
+// are enabled, whether the publishable set is complete enough to
+// send, the subscription itself, and a signature over everything
+// the card carries (nodes, both entrances, destination, instance
+// name/form) so any later change -- a new tunnel hostname, a
+// rotated token, edited credentials -- re-notifies instead of the
+// first card being the last word forever.
+type tgNotifyFacts struct {
+	enabled, ready bool
+	sub, sig       string
+}
+
+func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
+	if !s.tgNotifyEnabled() {
+		return tgNotifyFacts{}
+	}
+	s.mu.RLock()
+	up := s.tunnelUp
+	host := strings.TrimSpace(s.argoDomain)
+	disabled := s.disableArgo
+	s.mu.RUnlock()
+	// Ready when the card would be complete: tunnel deliberately
+	// off (direct entries are the whole story), connector
+	// terminally failed (waiting cannot help; send the direct
+	// entries and let a later recovery re-notify on change), or
+	// tunnel up with its WS entry actually in the subscription
+	// (any channel protocol; panel-only and WS-off forms publish
+	// no WS entry by design).
+	ready := disabled || hardLinkFailure(s.linkFailure())
+	sub := s.refreshSubscription()
+	if !ready && up && host != "" {
+		f := s.currentForm()
+		ready = !f.runWS || f.role == rolePanelOnly ||
+			f.role == rolePanelHook || subHasWSNode(sub)
+	}
+	sig := ""
+	if sub != "" {
+		e := s.telegramEntries()
+		chat, token := s.tgCreds()
+		name, form, _ := s.notifyParts()
+		sum := sha256.Sum256([]byte(strings.Join([]string{
+			sub, e.directEntry, e.directPanel, e.directSub,
+			e.tunnelEntry, e.tunnelPanel, e.tunnelSub,
+			chat, token, name, form,
+		}, "\x00")))
+		sig = hex.EncodeToString(sum[:])
+	}
+	return tgNotifyFacts{enabled: true, ready: ready, sub: sub, sig: sig}
+}
+
+// tgWatcherState is the watcher's local bookkeeping across polls.
+type tgWatcherState struct {
+	failures     int
+	pendingSig   string
+	pendingSince time.Time
+	waitingSince time.Time
+	warnedEmpty  bool
+}
+
+// tgWarmGrace bounds how long the watcher waits for a warming
+// tunnel before sending the direct-entry card anyway. The tunnel
+// landing later changes the signature and re-notifies; waiting
+// forever (the old behaviour outside the disabled case) left the
+// operator with no notification at all.
+const tgWarmGrace = 3 * time.Minute
+
+// tgNotifyStep is one watcher poll; it returns the delay until the
+// next. Split out of the loop so the send/change/failure logic is
+// unit-testable without real time or a real Telegram endpoint.
+func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(string) error) time.Duration {
+	// Serialise steps: a stop/start overlap can briefly leave two
+	// watchers alive, and both must not send the same card.
+	s.tgStepMu.Lock()
+	defer s.tgStepMu.Unlock()
+	facts := s.tgNotifyFacts()
+	if !facts.enabled {
+		// Hot-enable is a poll away; nothing else to do.
+		w.pendingSig = ""
+		w.waitingSince = time.Time{}
+		return 5 * time.Second
+	}
+	s.mu.RLock()
+	sentSig, force := s.tgSentSig, s.tgForceNotify
+	s.mu.RUnlock()
+	if facts.sub == "" || facts.sig == "" {
+		if w.waitingSince.IsZero() {
+			w.waitingSince = now
+		}
+		if now.Sub(w.waitingSince) >= tgWarmGrace && !w.warnedEmpty {
+			w.warnedEmpty = true
+			operatorWarnf("telegram notification waiting: no publishable nodes yet; will send when nodes appear")
+		}
+		return 2 * time.Second
+	}
+	w.warnedEmpty = false
+	if !force && facts.sig == sentSig {
+		w.pendingSig = ""
+		w.waitingSince = time.Time{}
+		w.failures = 0
+		return 30 * time.Second
+	}
+	if !facts.ready {
+		if w.waitingSince.IsZero() {
+			w.waitingSince = now
+		}
+		if now.Sub(w.waitingSince) < tgWarmGrace {
+			return 2 * time.Second
+		}
+		// Grace expired: send what exists now; the tunnel entry
+		// landing later is a signature change and re-notifies.
+	} else {
+		w.waitingSince = time.Time{}
+	}
+	if sentSig != "" && !force {
+		// A changed card must be stable across one poll before it
+		// re-notifies, so a flapping candidate address cannot
+		// spam the chat with intermediate cards.
+		if w.pendingSig != facts.sig {
+			w.pendingSig = facts.sig
+			w.pendingSince = now
+			return 10 * time.Second
+		}
+		if now.Sub(w.pendingSince) < 10*time.Second {
+			return 10 * time.Second
+		}
+	}
+	if err := send(facts.sub); err != nil {
+		w.failures++
+		// A hard failure (bad token, dead network) is never
+		// silent and never terminal: warn the operator on the
+		// console surface (the one channel that still works),
+		// then keep retrying with backoff for as long as the
+		// process runs. The old loop gave up after six hours
+		// without a word. The error itself is not logged: the
+		// transport error carries the bot endpoint.
+		if w.failures == 1 || w.failures%12 == 0 {
+			operatorWarnf("telegram notification failed (attempt %d); retrying with backoff, nodes remain available in the console", w.failures)
+		}
+		delay := 15 * time.Second
+		for i := 1; i < w.failures && delay < 5*time.Minute; i++ {
+			delay *= 2
+		}
+		if delay > 5*time.Minute {
+			delay = 5 * time.Minute
+		}
+		return delay
+	}
+	w.failures = 0
+	w.pendingSig = ""
+	w.waitingSince = time.Time{}
+	s.mu.Lock()
+	s.tgSent = true
+	s.tgSentSig = facts.sig
+	s.tgForceNotify = false
+	s.mu.Unlock()
+	logf("INFO", "notify sent")
+	return 30 * time.Second
+}
+
+// notifyTelegramWhenReady is the long-lived watcher: first card
+// when the publishable set is ready (or the warm grace expires),
+// a fresh card whenever the signature changes, retries with
+// backoff and operator warnings on hard failure, and no deadline
+// after which notifications silently stop for the life of the
+// process.
+func (s *runtimeState) notifyTelegramWhenReady(stop <-chan struct{}) {
+	w := &tgWatcherState{}
+	for {
+		delay := s.tgNotifyStep(w, time.Now(), s.sendTelegramNotification)
 		select {
-		case <-s.stopChan():
-			return
-		default:
-		}
-
-		if s.tgNotifyEnabled() {
-			s.mu.RLock()
-			up := s.tunnelUp
-			host := strings.TrimSpace(s.argoDomain)
-			disabled := s.disableArgo
-			s.mu.RUnlock()
-
-			/*
-			 * Two ways to be ready, not one.
-			 *
-			 * With a link configured, the message should carry the relayed entry,
-			 * so wait for it -- that is what the old condition did and it is
-			 * right for that case.
-			 *
-			 * With the link turned off there is never going to be an address or
-			 * a vmess entry, so waiting for one meant the notification never
-			 * came at all. A deployment that deliberately publishes only its
-			 * direct entries is finished the moment it is listening, and that is
-			 * exactly the deployment that has no other way to learn its
-			 * subscription address.
-			 */
-			ready := false
-			sub := ""
-			switch {
-			case disabled:
-				ready = true
-			case up && host != "":
-				// Ready when the subscription actually carries
-				// the VMess entry (or panel-only, which must not
-				// publish one). Sending on a direct-only sub and
-				// marking sent meant the VMess entry was never
-				// notified when it landed seconds later.
-				sub = s.refreshSubscription()
-				if subHasVMess(sub) {
-					ready = true
-				}
-				if f := s.currentForm(); f.role == rolePanelOnly || f.role == rolePanelHook {
-					ready = true
-				}
+		case <-stop:
+			s.mu.Lock()
+			if s.tgWatcherStop == stop {
+				s.tgWatcherRunning = false
+				s.tgWatcherStop = nil
 			}
-			if ready {
-				if sub == "" {
-					sub = s.refreshSubscription()
-				}
-				if sub != "" {
-					if s.sendTelegramNotification(sub) == nil {
-						s.mu.Lock()
-						s.tgSent = true
-						s.mu.Unlock()
-						logf("INFO", "notify sent")
-						return
-					}
-					failures++
-					// No give-up count: a hard failure (bad
-					// token, network) retries with backoff
-					// until the deadline, so fixing the cause
-					// inside the window still notifies.
-				}
-			}
-		}
-
-		delay := 2 * time.Second
-		if failures > 0 {
-			delay = 15 * time.Second
-			for i := 1; i < failures && delay < 5*time.Minute; i++ {
-				delay *= 2
-			}
-		}
-		select {
-		case <-s.stopChan():
+			s.mu.Unlock()
 			return
 		case <-time.After(delay):
 		}
@@ -2862,14 +3027,19 @@ func (s *runtimeState) refreshSubscription() string {
 	// answer. The domain itself is kept: if the connector comes back and
 	// the host clears LINK_FAIL, adoptRelayHost re-adopts it and the node
 	// returns without a restart.
-	if reason := s.linkFailure(); hardLinkFailure(reason) {
+	if reason := s.linkFailure(); linkSuppressesRelay(reason, argo) {
+		// A suppressing verdict withholds the tunnel node: hard
+		// failure is terminal, and warming over a fixed hostname
+		// means the connector has not registered yet. Warming
+		// over a temporary hostname does not suppress -- that
+		// name exists only because registration already happened
+		// (linkSuppressesRelay) -- and falls through to the lazy
+		// inbound build below like a confirmed link.
 		argoLive = false
 		s.mu.Lock()
-		if s.tunnelUp {
-			s.tunnelUp = false
-			s.tunnelErr = reason
-		}
-		hasEngine := s.boxInst != nil
+		s.tunnelUp = false
+		s.tunnelErr = reason
+		hasEngine := s.boxInst != nil && hardLinkFailure(reason)
 		s.mu.Unlock()
 		// The relay worker listener only exists to receive tunnel
 		// traffic. A hard link failure is terminal for this process
@@ -3622,14 +3792,16 @@ func rt0(profile *C.char) *C.char {
 
 	// Lazy relay binding: build the in-ws inbound at boot only when
 	// the connector is already up -- a published domain and no
-	// LINK_FAIL verdict at all. "warming" (or a hard failure) means
-	// the tunnel has not established, and binding now would leave a
-	// short-lived loopback listener that vanishes seconds later
-	// when the failure lands, right inside the startup window.
-	// refreshSubscription adds the inbound once the tunnel is
-	// confirmed up.
+	// suppressing LINK_FAIL verdict. Warming over a fixed hostname
+	// (or a hard failure) means the tunnel has not established, and
+	// binding now would leave a short-lived loopback listener that
+	// vanishes seconds later when the failure lands, right inside
+	// the startup window. Warming over a temporary hostname is
+	// already-registered evidence, so it binds like a confirmed
+	// link. refreshSubscription adds the inbound once the tunnel
+	// is confirmed up in the remaining cases.
 	if tunnelMode != "" && strings.TrimSpace(app.argoDomain) != "" &&
-		app.linkFailure() == "" {
+		!linkSuppressesRelay(app.linkFailure(), app.argoDomain) {
 		app.mu.Lock()
 		app.argoInboundLive = true
 		app.mu.Unlock()
@@ -3668,17 +3840,22 @@ func rt0(profile *C.char) *C.char {
 	// 一个"连接器没在跑"的原因，即使配了固定域名也要压掉隧道节点。
 	// 启动器会多报一个宿主侧的原因（cpu：模块在这台机器上跑不起来），
 	// 照样公布的话，客户端拿到的节点握手永远到不了任何地方。
+	// Confirmed up only: a fixed hostname with LINK_FAIL=warming
+	// is a connector that has not registered yet, and publishing
+	// it advertises a dead node until the failure lands. A
+	// temporary hostname under warming is registration evidence
+	// and publishes (linkSuppressesRelay).
 	app.tunnelUp = tunnelMode != "" && strings.TrimSpace(app.argoDomain) != "" &&
-		!hardLinkFailure(hostReason)
+		!linkSuppressesRelay(hostReason, app.argoDomain)
 	if app.tunnelUp {
 		app.tunnelHost = strings.TrimSpace(app.argoDomain)
 		app.tunnelErr = ""
+	} else if hostReason != "" {
+		app.tunnelErr = hostReason
 	} else if tunnelMode == "fixed" {
 		// A named link with no address registers but there is no
 		// hostname to advertise; say so instead of looking healthy.
 		app.tunnelErr = "nodomain"
-	} else if hostReason != "" {
-		app.tunnelErr = hostReason
 	} else if app.disableArgo {
 		app.tunnelErr = "off"
 	} else {
@@ -3686,6 +3863,10 @@ func rt0(profile *C.char) *C.char {
 	}
 	app.mu.Unlock()
 
+	// The site serves the same assets in both shapes, so the disk
+	// copies materialize in both: the realStand branch used to
+	// skip this and its listing disagreed with the served site.
+	materializeArenaAssets(app.baseDir)
 	if app.realStand {
 		// The transport owns its own port, so the site owns the public one.
 		if err := app.listenFrontend(fmt.Sprintf(":%d", app.port)); err != nil {
@@ -3695,7 +3876,6 @@ func rt0(profile *C.char) *C.char {
 	} else {
 		// One port, one listener: the multiplexer serves both protocols and
 		// hands plain HTTP to the frontend in place.
-		materializeArenaAssets(app.baseDir)
 		if err := app.listenMultiplexer(); err != nil {
 			app.abortStart()
 			return C.CString(fmt.Sprintf("listen on :%d: %v", app.port, err))
@@ -5512,16 +5692,17 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 	// configured) is the same application 404 an unknown path gets.
 	if (req.method == "GET" || req.method == "HEAD") &&
 		s.subPath != "" && equalSubPath(req.exactPath(), s.subPath) {
-		want := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", ""))
-		if want != "" {
-			tok := queryValue(req.query, "token")
-			if tok == "" {
-				tok = req.headers["x-sub-token"]
-			}
-			if !s.subTokenAccepted(tok) {
-				s.writeError(bw, req, 404, keep)
-				return keep
-			}
+		// The token check runs unconditionally: with no
+		// ACCESS_TOKEN configured the subscription is open, but a
+		// presented honeypot token must still trip the alarm
+		// instead of being served like any other request.
+		tok := queryValue(req.query, "token")
+		if tok == "" {
+			tok = req.headers["x-sub-token"]
+		}
+		if !s.subTokenAccepted(tok) {
+			s.writeError(bw, req, 404, keep)
+			return keep
 		}
 		s.mu.RLock()
 		sub := s.cachedSub
@@ -6120,8 +6301,9 @@ var relayHeadLimit = 32 << 10
 //     control frame, absurd length) flushes what is buffered and
 //     falls back to a raw splice for the rest of the connection.
 //
-// A completed 101 also counts as one joined presence socket for the
-// lobby count, for exactly the life of this splice.
+// A completed 101 also counts as one relay socket for the lobby
+// count (relayReserve/relayLeft, room capacity 32), for exactly
+// the life of this splice.
 // relayChunkPool recycles the downstream splice's read chunks: a
 // fresh 32 KiB (filter) or 4 KiB (head scan) allocation per relay
 // connection was pure churn on the tunnel's hot path, and the pool
@@ -6205,9 +6387,27 @@ func (s *runtimeState) copyRelayDownstream(dst, src net.Conn) {
 
 	head := injectRelayHeadHeaders(buf[:headEnd])
 	rest := buf[headEnd:]
+	// Relay sockets hold no lobby session: they count through
+	// relayReserve, under the same room capacity (32) every
+	// other form enforces. At capacity the upgrade is answered
+	// room-full in the game's shape instead of splicing a
+	// thirty-third pilot the lobby never reports.
 	st := s.driftState()
-	st.socketJoined()
-	defer st.socketLeft()
+	if !st.relayReserve() {
+		_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
+		bw := frontendWriter(dst)
+		req := &requestHead{method: "GET", path: "/ws",
+			headers: map[string]string{}}
+		_ = writeResponse(bw, req, 503, jsonContent,
+			[]byte(`{"error":"room full","capacity":`+
+				strconv.Itoa(driftlineCapacity)+`}`), nil, false)
+		putFrontendWriter(bw)
+		if dst.RemoteAddr() != nil {
+			s.logRemoteAccess(dst.RemoteAddr().String(), "GET", "/ws", 503)
+		}
+		return
+	}
+	defer st.relayLeft()
 	if _, err := dst.Write(head); err != nil {
 		return
 	}

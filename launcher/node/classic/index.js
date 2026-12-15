@@ -3,11 +3,11 @@
 // 设置：改值后重启生效；面板里同名环境变量优先，留空为默认。
 
 const UUID = '';  // 节点 UUID；留空按服务器 IP 自动生成，三个节点都用它认身份；想固定就自己填一个
-const UDP_MASK = '';  // HY2 流量伪装开关，1=开（把 UDP 包伪装成普通流量），0=关；开伪装会关掉 UDP 游戏回包，默认关
+const UDP_MASK = '';  // HY2 UDP 包变换开关，1=开（给 UDP 包做变换），0=关；开变换会关掉 UDP 游戏回包，默认关
 const UDP_GAME = '';  // UDP 游戏回包，1=开（游戏端口的 UDP 包有真实回包），0=关；留空默认开
-const SIM_PLAYERS = '';  // bot 暖场，1=开（竞技场由 bot 飞行员暖场，真人优先），0=关；留空默认开
-const SIM_LEVEL = '';  // 暖场热闹程度，quiet/normal/lively；留空默认（小内存 quiet）
-const UDP_MASK_KEY = '';  // 伪装用的密钥；留空自动处理，一般不用填
+const SIM_PLAYERS = '';  // bot 陪练，1=开（竞技场由 bot 飞行员陪练，真人优先），0=关；留空默认开
+const SIM_LEVEL = '';  // 陪练热闹程度，quiet/normal/lively；留空默认（小内存 quiet）
+const UDP_MASK_KEY = '';  // 包变换用的密钥；留空自动处理，一般不用填
 const UDP_BRUTAL = '1';  // HY2 暴力拥塞控制，1=开（跑满下面设好的带宽、丢包也不减速），0=关（用默认算法，丢包就减速）
 const UDP_UP_MBPS = '100';  // Brutal 开时，手机下载速度上限（兆每秒）；其实是服务器的上行
 const UDP_DOWN_MBPS = '50';  // Brutal 开时，手机上传速度上限（兆每秒）；其实是服务器的下行
@@ -16,12 +16,12 @@ const TUNNEL_SECRET = '';  // 固定隧道（named tunnel）的密钥；用临�
 const PUBLIC_HOST = '';  // 固定隧道的域名；用临时隧道就留空，会自动分配一个
 const OFFLINE_MODE = '';  // 离线模式，填 "true"=不联网、不建隧道；平时留空
 const DEBUG_LOG = '';  // 调试日志，1=开（日志记很多，面板上也能看到）；平时留空，查完问题记得关
-const KSRT_STEALTH = '';  // 隐蔽加固，1=开（清理启动痕迹等）；一般保持默认
+const KSRT_STEALTH = '';  // 环境清理，1=开（清理启动临时文件等）；一般保持默认
 const KSRT_HARDEN = '';  // 安全加固，1=开（更严格的检查）；一般保持默认
 const API_PATH = 'zhkarc';  // 订阅地址的路径，就是 /zhkarc 那个；改了它订阅地址就跟着变
 const API_PATH_SEED = '';  // 订阅路径的随机种子；留空用默认（zhkarc）
 const ACCESS_TOKEN = '';  // 订阅口令；留空=知道地址就能拉订阅（现在就是留空）；填了就只有带对口令才能拉
-const TLS_SNI = '';  // REALITY 伪装成的目标网站域名；留空用默认
+const TLS_SNI = '';  // REALITY 目标网站域名；留空用默认
 const UDP_SNI = '';  // HY2 用的 SNI（同上）；留空用默认
 const NODE_PREFIX = '';  // 订阅里三个节点名字前面的前缀；留空用默认
 const UDP_LAX = '1';  // HY2 链接宽松模式，1=链接里加 insecure=1（兼容老客户端，但不校验证书指纹）；0=只用指纹校验，更严；默认 1
@@ -228,7 +228,6 @@ const DEFAULT_PACK_URL =
 const SETTINGS_ASSET = 'default.c7';
 
 const LINK_WAIT_MS = 3000;
-const LINK_WATCH_MS = 30 * 60 * 1000;
 const FETCH_TRIES = 3;
 
 const MAGIC = Buffer.from('RTM4'); // 仅 v4 用：留着让已下载的旧模块还能打开
@@ -350,11 +349,21 @@ function port() {
     // 端口，PORT 在不少面板上是别的东西。以前这里 PORT 优先，
     // 隧道 origin 就可能指向一个核心没在听的端口。
     const configured = PORT ? String(PORT) : '';
-    for (const value of [env('SERVER_PORT'), env('P_SERVER_PORT'),
-                         env('ALLOCATION_PORT'), env('PORT'), configured]) {
-        if (!value) continue;
-        const n = parseInt(value.split(',')[0].trim(), 10);
-        if (Number.isFinite(n) && n >= 1 && n <= 65535) return n;
+    // 与核心 initConfig 同一张表、同一种严格解析：以前这里
+    // ALLOCATION_PORT 排在 PORT 前面、还认逗号分隔与尾随垃圾，
+    // 两个变量同时在场时 origin 就指向核心没在听的端口。
+    for (const name of ['SERVER_PORT', 'P_SERVER_PORT', 'PORT', 'PROT',
+                        'WEBSITES_PORT', 'APP_PORT', 'HTTP_PORT',
+                        'WEB_PORT', 'PORT0', 'ALLOCATION_PORT']) {
+        const value = env(name) || '';
+        if (/^\d+$/.test(value)) {
+            const n = parseInt(value, 10);
+            if (n >= 1 && n <= 65535) return n;
+        }
+    }
+    if (/^\d+$/.test(configured)) {
+        const n = parseInt(configured, 10);
+        if (n >= 1 && n <= 65535) return n;
     }
     return 3000;
 }
@@ -469,7 +478,15 @@ function cgroupMemoryLimit() {
 function lowMemActive() {
     // 优先级：环境 LOW_MEM > 密封配置里的 LOW_MEM > cgroup 限额。
     let raw = (env('LOW_MEM') || '').toLowerCase();
-    if (!raw) raw = (settings().LOW_MEM || '').toLowerCase();
+    if (!raw) {
+        // RESOURCE_TIER 与核心同口径：strict=128 档、roomy=关；
+        // 控制台保存的档位重启后也要决定拉不拉隧道模块。
+        const tier = (env('RESOURCE_TIER') ||
+                      settings().RESOURCE_TIER || '').toLowerCase();
+        if (tier === 'strict' || tier === '128') return true;
+        if (tier === 'roomy' || tier === 'full') return false;
+        raw = (settings().LOW_MEM || '').toLowerCase();
+    }
     if (['1', 'true', 'yes', 'on', 'y'].includes(raw)) return true;
     if (['0', 'false', 'no', 'off', 'n'].includes(raw)) return false;
     const limit = cgroupMemoryLimit();
@@ -513,11 +530,19 @@ function noteLowMemTunnelSkip() {
     }
 }
 
+// 硬性不出网：OFFLINE/DISABLE_ARGO/PYKIT_NO_EGRESS 任一在场。
+// 初始决策与 relay.want watcher 共用：以前 watcher 只查
+// tunnelHardOff，控制台保存一次开启就能绕过 PYKIT_NO_EGRESS
+// 把连接器拉起来。
+function noEgressHard() {
+    if (tunnelHardOff()) return true;
+    const legacy = (env(_m('PYKIT_NO_EGRESS')) || '').toLowerCase();
+    return ['1', 'true', 'yes', 'on'].includes(legacy);
+}
+
 // 是否完全跳过连接器模块。
 function noEgress() {
-    if (tunnelHardOff() || tunnelModeOff()) return true;
-    const legacy = (env(_m('PYKIT_NO_EGRESS'), 'OFFLINE_MODE') || '').toLowerCase();
-    if (['1', 'true', 'yes', 'on'].includes(legacy)) return true;
+    if (noEgressHard() || tunnelModeOff()) return true;
     // 低内存档默认不拉 17 MB 的隧道模块：解压后的镜像常驻在 GOMEMLIMIT 之外，
     // 小内存里没有它的位置。环境变量明确要时照旧拉。
     if (lowMemActive() && !tunnelForcedByEnv()) return true;
@@ -599,14 +624,15 @@ function settings() {
 // 部署上传两个小文件然后启动，其余——包括容器密封用的密钥——都从分发包取。
 // 副本写在启动器旁边，下次启动就不用再下，而且写下去的是密封后的内容，
 // 不是密钥本身。
-// 控制台保存过的中继三项（RELAY_CONSOLE 标记）重启后仍以控制台为准：
+// 控制台保存过的中继四项（RELAY_CONSOLE 标记）重启后仍以控制台为准：
 // 后台直接填固定隧道凭据/域名保存就是要覆盖面板环境变量里的旧值，
 // 不写回环境重启后连接器又读到旧 token/临时域名。空值是显式清空
 // （回到临时隧道），旧拼写一并清。无标记时不动，旧顺序不变。
 function applyConsoleRelaySettings() {
     const saved = settings();
     if (saved.RELAY_CONSOLE !== '1') return;
-    for (const name of ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST']) {
+    for (const name of ['TUNNEL_ENABLE', 'TUNNEL_SECRET', 'PUBLIC_HOST',
+                        'TUNNEL_MODE']) {
         if (name in saved) {
             if (saved[name]) process.env[name] = saved[name];
             else delete process.env[name];
@@ -1742,58 +1768,63 @@ function stateOf(lib) {
     }
 }
 
-function watchTunnel(lib, pollMs, deadMs) {
-    // 只监视、不自动重启。
-    //
-    // 同一进程里 cf_stop 后再 cf_start 曾经会死——start() 每次都调
-    // metrics.RegisterBuildInfo，第二次注册同名 build_info 时直接 panic，
-    // 整个进程被带走（实测第二次调用 exit 134）。底层库侧已用 sync.Once 守卫
-    // 了这次注册（NEW-3），这道坎不在了；但自动重启仍没打开：完整二次启动
-    // （含拿到 host）还没在真实出口验证过，打开它要等那次验证。
-    //
-    // 所以只做两件事：cf_state 变 stopped 就 DEBUG 记一行，并把 LINK_FAIL
-    // 写成 stopped，记下这次失败。pollMs/deadMs 只为测试留口子。
-    if (pollMs === undefined) pollMs = 5000;
-    if (deadMs === undefined) deadMs = 60000;
-    let logged = false;
+// 连接器域名与存活的长期守护，与 thin 核心 watchHost 同口径，
+// 与 Python 版 watch_host 同一逻辑。旧版只在首发域名没拿到时
+// 启动、拿到就退出、30 分钟到点也退出：重连换了临时域名没人
+// 重写 PUBLIC_HOST，订阅一直指着死域名；连接器死后
+// LINK_FAIL=stopped 又永远不清，恢复了节点也不回来。现在无
+// 截止地守下去，只在被取代（alive 为假：控制台关闭/重启换了
+// 连接器）时退出：域名出现或变化就写 PUBLIC_HOST 并清
+// LINK_FAIL（核心下一次刷新采纳新域名重发）；cf_state=stopped
+// 写 LINK_FAIL=stopped 摘死节点但继续守，恢复时清掉；域名
+// 消失但连接器还在跑（断连重连）先宽限 graceMs，超过才摘。
+// opts 只为测试留口子。
+function watchHost(lib, published, opts) {
+    const o = opts || {};
+    const pollMs = o.pollMs === undefined ? 2000 : o.pollMs;
+    const slowMs = o.slowMs === undefined ? 10000 : o.slowMs;
+    const graceMs = o.graceMs === undefined ? 30000 : o.graceMs;
+    const alive = o.alive || null;
+    const cfHost = lib.func('const char* cf_host()');
+    let missingSince = null;
+    let loggedStopped = false;
     const tick = () => {
+        if (alive && !alive()) return;
+        let got = '';
         let state = '';
-        try { state = stateOf(lib); } catch (e) { return; }
-        if (state === 'stopped') {
-            if (!logged) {
-                debug('connector stopped (cf_state=stopped); not restarting '
-                    + 'in-process '
-                    + '-- LINK_FAIL=stopped');
-                logged = true;
+        try {
+            got = cfHost() || '';
+            state = stateOf(lib);
+        } catch (e) { return; }
+        if (alive && !alive()) return;
+        const fail = process.env.LINK_FAIL || '';
+        if (got) {
+            missingSince = null;
+            loggedStopped = false;
+            if (got !== published || fail === 'warming' || fail === 'stopped') {
+                process.env.PUBLIC_HOST = got;
+                delete process.env.LINK_FAIL;
+                published = got;
             }
-            try { process.env.LINK_FAIL = 'stopped'; } catch (e) {}
-            // 死透了就不用每几秒都看一次，退到每 deadMs 确认一次
-            // （还在死就不再重复记日志）。
-            setTimeout(tick, deadMs).unref?.();
-            return;
+        } else if (state === 'stopped') {
+            if (!loggedStopped) {
+                debug('connector stopped (cf_state=stopped); not restarting '
+                    + 'in-process -- LINK_FAIL=stopped');
+                loggedStopped = true;
+            }
+            if (fail !== 'off') process.env.LINK_FAIL = 'stopped';
+            missingSince = null;
+        } else if (published) {
+            if (missingSince === null) {
+                missingSince = Date.now();
+            } else if (Date.now() - missingSince >= graceMs &&
+                       fail !== 'off' && fail !== 'stopped') {
+                process.env.LINK_FAIL = 'stopped';
+            }
         }
-        logged = false;
-        setTimeout(tick, pollMs).unref?.();
+        setTimeout(tick, (got || state === 'stopped') ? slowMs : pollMs).unref?.();
     };
     setTimeout(tick, pollMs).unref?.();
-}
-
-function watchHost(lib) {
-    const cfHost = lib.func('const char* cf_host()');
-    const deadline = Date.now() + LINK_WATCH_MS;
-    const tick = () => {
-        if (Date.now() > deadline) return;
-        let got = '';
-        try { got = cfHost(); } catch (e) { return; }
-        if (got) {
-            process.env.PUBLIC_HOST = got;
-            // 域名到了，warming 就不再成立（与 Python 版一致）。
-            delete process.env.LINK_FAIL;
-            return;
-        }
-        setTimeout(tick, 2000).unref?.();
-    };
-    setTimeout(tick, 1000).unref?.();
 }
 
 
@@ -1933,8 +1964,14 @@ async function main() {
             } else if (failure) {
                 process.env.LINK_FAIL = failure;
             }
-            if (connector && !host) watchHost(connector);
-            if (connector) watchTunnel(connector);
+            if (connector) {
+                // 首发拿到域名也要守：重连换名、断连、死亡都在
+                // 首发之后发生，旧版这时根本没启动守护。
+                const mine = connector;
+                watchHost(connector, host, {
+                    alive: () => state.connector === mine && !state.down,
+                });
+            }
         } finally {
             relayBusy = false;
         }
@@ -1977,7 +2014,7 @@ async function main() {
             if (action === 'off') {
                 stopConnector();
             } else if (action === 'on' || action === 'restart') {
-                if (tunnelHardOff()) continue;
+                if (noEgressHard()) continue;
                 if (action === 'restart') stopConnector();
                 startConnector().catch(() => { });
             }
@@ -2072,7 +2109,7 @@ module.exports = {
     _internals: { withQuietStdio, createMemfd, coverName, libcHandle,
                   stageModule, mapStaged, releaseStaged,
                   debugEnabled, writeFatalRecord,
-                  watchTunnel, download, adopt, diskName, parseSettings },
+                  watchHost, noEgressHard, port, download, adopt, diskName, parseSettings },
 };
 
 

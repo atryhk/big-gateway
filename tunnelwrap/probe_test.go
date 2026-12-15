@@ -77,8 +77,10 @@ func TestStateRunningWithHost(t *testing.T) {
 	hostMu.Lock()
 	hostname = "example.invalid"
 	connected = false
+	connMask, connGeneric, linkDown, captureFailed = 0, false, false, false
 	hostSince = time.Now()
 	hostMu.Unlock()
+	// Preset hostname alone is not up (fixed-tunnel fake-online).
 	if got := state(); got != "connecting" {
 		t.Fatalf("state running with unregistered host: %q", got)
 	}

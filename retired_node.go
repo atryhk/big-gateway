@@ -51,6 +51,8 @@ const MAX_FRAME = 65536;          // WebSocket message cap, bytes
 const SCORE_LIMIT = 100;          // leaderboard entries kept
 const SCORE_RATE = 6;             // score submissions per minute per IP
 const JOIN_TIMEOUT_MS = 10000;
+const WS_IDLE_MS = 90000;
+const WS_PING_MS = 30000;
 const LOBBY_TTL_MS = 45000;
 const COOKIE_NAME = 'driftline_session';
 const ASSET_FILES = ['driftline-assets-1.pack',
@@ -58,7 +60,8 @@ const ASSET_FILES = ['driftline-assets-1.pack',
 // One logical file per row, legacy name as fallback.
 const STATE_FILES = [['driftline-store.json', 'driftline-store.db'],
   ['driftline-store.json.bak'],
-  ['driftline.json'], ['driftline-cache.db', '.c3'],
+  ['driftline.json'], ['driftline.json.bak'],
+  ['driftline-cache.db', '.c3'],
   ['driftline-cache-legacy.db'], ['driftline-assets.json'],
   ['session.dat'], ['driftline-settings.dat', '.c7'],
   ['driftline-settings.dat.bak']];
@@ -165,17 +168,41 @@ function sortScores() {
   scores = scores.slice(0, SCORE_LIMIT);
 }
 
+function readScores(file) {
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const rows = Array.isArray(data) ? data : data.scores;
+  if (!Array.isArray(rows)) throw new Error('scores shape');
+  return rows.map(cleanEntry).filter(Boolean);
+}
+
+// Damaged board: quarantine the original as .bad-<time> and
+// restore from .bak; never zero it and let the first save
+// overwrite the only copy. The baked-in seed board is only
+// for a deployment with no state file at all.
 function loadScores() {
   try {
     fs.chmodSync(STATE_PATH, 0o600);
-    const data = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-    const rows = Array.isArray(data) ? data : data.scores;
-    if (Array.isArray(rows)) {
-      scores = rows.map(cleanEntry).filter(Boolean);
-      sortScores();
-      return;
+    scores = readScores(STATE_PATH);
+    sortScores();
+    return;
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      try {
+        fs.renameSync(STATE_PATH,
+          STATE_PATH + '.bad-' + Math.floor(Date.now() / 1000));
+      } catch (ignored) { /* keep serving */ }
+      try {
+        scores = readScores(STATE_PATH + '.bak');
+        sortScores();
+        return;
+      } catch (ignored) { scores = []; return; }
     }
-  } catch (e) { /* no state file yet: fresh, empty leaderboard */ }
+  }
+  try {
+    scores = readScores(STATE_PATH + '.bak');
+    sortScores();
+    return;
+  } catch (ignored) { /* no backup yet */ }
   if (Array.isArray(SITE.scores)) {
     scores = SITE.scores.map(cleanEntry).filter(Boolean);
     sortScores();
@@ -185,11 +212,13 @@ function loadScores() {
 function saveScores() {
   try {
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
-    const tmp = STATE_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) }),
-      { mode: 0o600 });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, STATE_PATH);
+    const data = JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) });
+    for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
+      const tmp = file + '.tmp';
+      fs.writeFileSync(tmp, data, { mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, file);
+    }
   } catch (e) {
     log('score store write failed');
   }
@@ -238,13 +267,21 @@ function touchLobby(req, knownCookie, create) {
   return key;
 }
 
-// Distinct lobby browsers inside the TTL plus joined sockets.
+// Union of lobby browsers and joined sockets, by identity: a
+// browser's page session and its presence socket share one lobby
+// key (session cookie, else address), so lobby + sessions counted
+// that pilot twice. Internal sockets carry a per-socket key and
+// each counts once; UDP clients register in the lobby table.
 function playersOnline() {
   const now = Date.now();
   for (const [k, seen] of lobby) {
     if (now - seen > LOBBY_TTL_MS) lobby.delete(k);
   }
-  return Math.min(CAPACITY, lobby.size + sessions.size);
+  const keys = new Set(lobby.keys());
+  for (const session of sessions.values()) {
+    if (session.key) keys.add(session.key);
+  }
+  return Math.min(CAPACITY, keys.size);
 }
 
 function roomsList(players) {
@@ -883,9 +920,9 @@ const PAGE = [
   ').catch(function(){})}newGame(),requestAnimationFrame(frame),pollStatus(),setInterval(pollStatus,5e3),refreshTop(),',
   'fetch(\'/api/assets\').then(function(r){if(!r.ok)throw new Error("assets");return r.json()}).then(function(a){document.getElementById("assets").textContent="Asset pack "+a.asset_pack+": "+a.present+"/"+a.total+" verified."}',
   ').catch(function(){document.getElementById("assets").textContent="Asset pack verification unavailable."});try{',
-  'var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){',
-  'try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}},ws.onerror=function(){},ws.onclose=function(){',
-  '}}catch{}</script></body></html>',
+  'var wsRetry=1e3;function connectPresence(){var ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/api/presence");ws.onopen=function(){wsRetry=1e3;',
+  'try{ws.send(JSON.stringify({type:"join",name:"browser"}))}catch{}};ws.onerror=function(){try{ws.close()}catch{}};ws.onclose=function(){',
+  'setTimeout(connectPresence,wsRetry);wsRetry=Math.min(wsRetry*2,3e4)}}connectPresence()}catch{}</script></body></html>',
 ].join('\n');
 
 function splitPage(page) {
@@ -958,7 +995,7 @@ const ABOUT = [
   'MIT License; sprites are drawn in code. The packs carry',
   'native engine content, not browser artwork.</p>',
   '<p>Watch the arena live from <a href="/spectate">Spectate</a>: rooms, pilots online and the current top scores, refreshed every few seconds. The server also hosts a small <a href="/media">media library</a> for the owner -- direct fetch, no transcoding, playback by signed link.</p>',
-  '<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.',
+  '<p>Server state is kept in .local/state/: driftline-store.json (server store, with a driftline-store.json.bak backup), driftline.json (leaderboard, with a driftline.json.bak backup), driftline-cache.db (engine cache), driftline-assets.json (resource list) and session.dat (session export); an older engine cache may remain as driftline-cache-legacy.db.',
   'Administrator settings are kept in driftline-settings.dat in the',
   'server directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>',
   '<p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a> - <a href="/spectate">Spectate</a> - <a href="/media">Media</a> - <a href="/gallery">Gallery</a></p></body></html>',
@@ -1005,8 +1042,11 @@ function spectateObj() {
   return body;
 }
 
-// 图库：竞技场场景与壁纸，代码现场绘制为真 PNG
-// （与引擎面同一图库，字节如实计数）。
+// Gallery: the same catalogue (titles, kinds, sizes, seeds) in
+// every form of the game. Pictures are drawn by this server and
+// counted at their real encoded size; the disk copies under
+// assets/gallery/ are the same bytes this server serves. The
+// drawing matches the Python form pixel for pixel.
 const GALLERY_ITEMS = [
     ["arena-dawn", "Arena dawn patrol", "scene", 480, 640, 11],
     ["falcon-run", "Falcon run", "scene", 480, 640, 23],
@@ -1031,7 +1071,9 @@ function galleryPNG(item) {
   const rnd = (n) => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5;
     s >>>= 0; return s % n; };
   const stars = new Set();
-  for (let i = 0; i < w * h / 900; i++) stars.add(rnd(w) + ',' + rnd(h));
+  for (let i = 0; i < Math.floor(w * h / 900); i++) {
+    stars.add(rnd(w) + ',' + rnd(h));
+  }
   const raw = Buffer.alloc(h * (1 + w * 3));
   let o = 0;
   for (let y = 0; y < h; y++) {
@@ -1040,9 +1082,11 @@ function galleryPNG(item) {
       b = 38 + (y * 72 / h | 0);
     for (let x = 0; x < w; x++) {
       if (stars.has(x + ',' + y)) { raw[o++] = 220; raw[o++] = 230; raw[o++] = 255; }
-      else if (Math.abs(x - w / 2) + Math.abs(y - h * 4 / 5) < w / 14) {
+      else if (Math.abs(x - (w >> 1)) +
+          Math.abs(y - Math.floor(h * 4 / 5)) < Math.floor(w / 14)) {
         raw[o++] = 232; raw[o++] = 238; raw[o++] = 247;
-      } else if (Math.abs(x - w / 2) < 3 && y > h / 2 && y < h * 4 / 5 - 30) {
+      } else if (Math.abs(x - (w >> 1)) < 3 && y > (h >> 1) &&
+          y < Math.floor(h * 4 / 5) - 30) {
         raw[o++] = 255; raw[o++] = 240; raw[o++] = 170;
       } else { raw[o++] = r; raw[o++] = g; raw[o++] = b; }
     }
@@ -1068,7 +1112,7 @@ function galleryPNG(item) {
   const magic = Buffer.alloc(8);
   [137, 80, 78, 71, 13, 10, 26, 10].forEach((v, i) => { magic[i] = v; });
   const png = Buffer.concat([magic,
-    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw, { level: 6, memLevel: 8 })),
     chunk('IEND', Buffer.alloc(0))]);
   galleryCache[slug] = png;
   return png;
@@ -1103,6 +1147,46 @@ function galleryPage(page) {
 }
 function galleryFind(slug) {
   return GALLERY_ITEMS.find((it) => it[0] === slug) || null;
+}
+
+// Write the served asset bytes under assets/ on disk: arena/game
+// scripts, room list, favicon and every gallery picture, exactly
+// the bytes this server serves, so the disk listing and the site
+// agree. Files that already match are left alone; a read-only
+// disk just skips the copy. One file per turn of the event loop:
+// drawing the gallery must never freeze the game or delay the
+// listening line.
+function materializeAssets() {
+  const base = path.join(ASSET_DIR, 'assets');
+  const files = [
+    ['arena.css', Buffer.from(ARENA_CSS, 'utf8')],
+    ['arena.js', Buffer.from(ARENA_JS, 'utf8')],
+    ['arena.json', Buffer.from(ARENA_JSON, 'utf8')],
+    ['game.css', Buffer.from(GAME_CSS, 'utf8')],
+    ['game.js', Buffer.from(GAME_JS, 'utf8')],
+    ['favicon.ico', FAVICON],
+  ];
+  for (const item of GALLERY_ITEMS) {
+    files.push([path.join('gallery', item[0] + '.png'), null, item]);
+  }
+  let i = 0;
+  const step = () => {
+    if (i >= files.length) return;
+    const [name, body, item] = files[i++];
+    try {
+      const data = body || galleryPNG(item);
+      const target = path.join(base, name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      let same = false;
+      try { same = fs.readFileSync(target).equals(data); } catch (e) {}
+      if (!same) {
+        fs.writeFileSync(target + '.tmp', data);
+        fs.renameSync(target + '.tmp', target);
+      }
+    } catch (e) { /* read-only disk: serving continues */ }
+    setImmediate(step);
+  };
+  setImmediate(step);
 }
 
 const ROBOTS = 'User-agent: *\nDisallow: /api/\n';
@@ -1416,8 +1500,9 @@ function route(socket, req, internal, rest) {
   if (p === '/about') return sendHtml(socket, req, 200, ABOUT) ? 'open' : 'close';
   if (p === '/media') return sendHtml(socket, req, 200, MEDIA_PAGE) ? 'open' : 'close';
   if (p === '/spectate') return sendHtml(socket, req, 200, SPECTATE_PAGE) ? 'open' : 'close';
-  if (p === '/gallery') {
-    const m = /[?&]page=(\d+)/.exec(req.rawPath || '');
+  if (p === '/gallery' || /^\/gallery\/\d+$/.test(p)) {
+    const m = /[?&]page=(\d+)/.exec(req.rawPath || '') ||
+      /^\/gallery\/(\d+)$/.exec(p);
     return sendHtml(socket, req, 200, galleryPage(m ? +m[1] : 1)) ? 'open' : 'close';
   }
   if (p.startsWith('/gallery/img/') || p.startsWith('/gallery/download/')) {
@@ -1528,11 +1613,11 @@ function handleUpgrade(socket, req, rest, internal) {
   socket.write(lines.join('\r\n'));
   if (!internal) logAccess(req.remote, 'GET', '/api/presence', 101);
   socket.setTimeout(0);
-  runPresenceSocket(socket, req, rest);
+  runPresenceSocket(socket, req, rest, internal);
   return 'upgraded';
 }
 
-function runPresenceSocket(socket, req, rest) {
+function runPresenceSocket(socket, req, rest, internal) {
   let buf = rest && rest.length ? Buffer.from(rest) : Buffer.alloc(0);
   let sessionId = null;
   let closeSent = false;
@@ -1545,9 +1630,22 @@ function runPresenceSocket(socket, req, rest) {
   const idleTimer = { t: null };
   function armIdle() {
     clearTimeout(idleTimer.t);
-    idleTimer.t = setTimeout(() => sendClose(1001, 'idle'), 120000);
+    idleTimer.t = setTimeout(() => sendClose(1001, 'idle'), WS_IDLE_MS);
     if (idleTimer.t.unref) idleTimer.t.unref();
   }
+  // Server ping well inside the idle deadline: the browser pongs
+  // on its own, and that pong re-arms the idle timer, so a healthy
+  // silent socket no longer idle-drops. The lobby entry is
+  // refreshed only inside its TTL (never revived past it); the
+  // joined socket itself keeps the pilot in the union.
+  const pingTimer = setInterval(() => {
+    if (sessionId === null || finished || closeSent) return;
+    try {
+      if (socket.writable) socket.write(wsFrame(9, Buffer.alloc(0)));
+    } catch (e) { socket.destroy(); return; }
+    touchLobby(req, null, false);
+  }, WS_PING_MS);
+  if (pingTimer.unref) pingTimer.unref();
   const joinTimer = setTimeout(() => {
     if (sessionId === null) sendClose(1008, 'join timeout');
   }, JOIN_TIMEOUT_MS);
@@ -1573,6 +1671,7 @@ function runPresenceSocket(socket, req, rest) {
     finished = true;
     clearTimeout(joinTimer);
     clearTimeout(idleTimer.t);
+    clearInterval(pingTimer);
     if (sessionId !== null) {
       sessions.delete(sessionId);
       sessionId = null;
@@ -1589,13 +1688,29 @@ function runPresenceSocket(socket, req, rest) {
     try { msg = JSON.parse(text); } catch (e) { return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.type !== 'join' || sessionId !== null) return;
-    if (sessions.size >= CAPACITY) {   // capacity rechecked at join
+    const cookie = cookieValue(req);
+    const id = nextSessionId++;
+    const key = cookie ? 'cookie:' + cookie
+      : internal ? 'ws:' + id : 'ip:' + req.remote;
+    // Refresh-only: an expired lobby entry is not revived by the
+    // socket; the union counts it by key while it lives.
+    touchLobby(req, null, false);
+    const nowMs = Date.now();
+    for (const [k, seen] of lobby) {
+      if (nowMs - seen > LOBBY_TTL_MS) lobby.delete(k);
+    }
+    const known = new Set(lobby.keys());
+    for (const other of sessions.values()) {
+      if (other.key) known.add(other.key);
+    }
+    if (sessions.size >= CAPACITY ||
+        (!known.has(key) && known.size >= CAPACITY)) {
       sendClose(1013, 'room full');
       return;
     }
-    sessionId = nextSessionId++;
+    sessionId = id;
     const name = sanitizeName(msg.name);
-    sessions.set(sessionId, { name: name, joinedAt: Date.now() });
+    sessions.set(sessionId, { name: name, joinedAt: Date.now(), key: key });
     clearTimeout(joinTimer);
   }
 
@@ -2394,6 +2509,7 @@ function main() {
             log('listening on http://' + bind + ':' + port +
               ' (tcp+udp), capacity ' + CAPACITY);
             startupDone = true;
+            materializeAssets();
             for (const socket of pendingMain) {
               handleConnection(socket, false);
             }

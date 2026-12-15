@@ -558,6 +558,16 @@ func (s *runtimeState) logStartup() {
 		{s.baseDir, []string{"driftline-settings.dat"}},
 		{s.baseDir, []string{"driftline-settings.dat.bak"}},
 	} {
+		if shard.dir == "" {
+			// No directory configured: filepath.Join would make
+			// the name cwd-relative and count whatever same-named
+			// files happen to sit in the working directory --
+			// files this deployment never wrote (a materialized
+			// settings pair beside the launcher source counted
+			// as verified game files). An unset home claims
+			// nothing, exactly as verifyAssetPack treats it.
+			continue
+		}
 		for _, name := range shard.names {
 			size, _, err := hashFile(filepath.Join(shard.dir, name))
 			if err != nil {

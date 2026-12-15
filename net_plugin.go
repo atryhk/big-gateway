@@ -46,6 +46,25 @@ type netManager struct {
 	running bool
 	runID   int
 	lastGen string
+	// needsStop: a start succeeded and no stop has run since.
+	// A connector that dies on its own leaves stdio redirected
+	// into its capture pipe (fd 1/2, drain goroutine, saved
+	// console descriptors) until cf_stop restores it; starting
+	// again without that stop redirects the pipe into a second
+	// pipe and loses the real console descriptors for good
+	// (stdio套娃: fd/drain leak per cycle, console silenced).
+	// Every start therefore stops first when needsStop, and
+	// watchHost stops the moment it sees the self-death.
+	needsStop bool
+	// lastPublishedHost is the hostname watchHost last wrote
+	// into PUBLIC_HOST, so off/death can clear exactly that
+	// residue instead of leaving a dead domain in the environ
+	// for a later LINK_FAIL clear to resurrect.
+	lastPublishedHost string
+	// watchWake interrupts watchHost's poll sleep on
+	// off/restart/death so the goroutine exits promptly
+	// instead of lingering up to one slow poll.
+	watchWake chan struct{}
 	// applyMu serialises relay actions: the initial start runs in its
 	// own goroutine (staggered on low-memory panels) while the
 	// relay.want watcher can fire concurrently.
@@ -95,6 +114,21 @@ func manifestDigest(body []byte, name string) string {
 		}
 	}
 	return ""
+}
+
+// validSHA256Hex reports whether v is a full sha256 hex digest.
+func validSHA256Hex(v string) bool {
+	if len(v) != 64 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (s *runtimeState) assetBase() string {
@@ -161,17 +195,29 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 	}
 	name := "net-" + arch + ".so"
 	manifestURL := strings.TrimSuffix(base, "/lib") + "/assets.json"
-	want := ""
-	if body, err := fetchBytes(manifestURL, 15*time.Second); err == nil {
-		if len(releaseKeys) > 0 {
-			sig, serr := fetchBytes(manifestURL+".sig", 15*time.Second)
-			if serr != nil || !verifyManifest(body, sig) {
-				return nil, "", "refused"
-			}
+	// Fail closed on the manifest in every era: no manifest,
+	// no module download, no dlopen. The old path treated a
+	// missing manifest (or a manifest without this asset) as
+	// want="" and dlopened whatever the asset base served --
+	// signature verification only gated the manifest when it
+	// happened to arrive. While releaseKeys is empty the
+	// digest is hash-only (declared unsigned era); the digest
+	// itself is never optional. A manifest fetch failure is
+	// "download" (watchdog retries with backoff); a manifest
+	// that arrives but does not vouch for this asset is
+	// "refused".
+	body, err := fetchBytes(manifestURL, 15*time.Second)
+	if err != nil {
+		return nil, "", "download"
+	}
+	if len(releaseKeys) > 0 {
+		sig, serr := fetchBytes(manifestURL+".sig", 15*time.Second)
+		if serr != nil || !verifyManifest(body, sig) {
+			return nil, "", "refused"
 		}
-		want = manifestDigest(body, name)
-	} else if len(releaseKeys) > 0 {
-		// Keys configured: no manifest, no unverified module.
+	}
+	want := manifestDigest(body, name)
+	if !validSHA256Hex(want) {
 		return nil, "", "refused"
 	}
 	client := &http.Client{Timeout: 120 * time.Second}
@@ -188,6 +234,46 @@ func (s *runtimeState) openNetPluginStream() (io.ReadCloser, string, string) {
 		return nil, "", "download"
 	}
 	return resp.Body, want, ""
+}
+
+// stopPluginLocked calls cf_stop whenever a previous start
+// has not been stopped, even if the connector already died on
+// its own (running=false): cf_stop is what restores stdio and
+// closes the capture pipe. Caller holds applyMu.
+func (m *netManager) stopPluginLocked() {
+	if m.plugin != nil && (m.needsStop || m.running) {
+		m.plugin.stop()
+	}
+	m.needsStop = false
+	m.running = false
+	m.wakeWatchLocked()
+}
+
+func (m *netManager) wakeWatchLocked() {
+	if m.watchWake != nil {
+		close(m.watchWake)
+		m.watchWake = nil
+	}
+}
+
+// clearPublishedHostLocked removes the hostname this manager
+// published from the environ and from core state. A configured
+// fixed hostname is the operator's, not residue: it stays in
+// the environ for the next start, but core state still stops
+// claiming the link is up.
+func (m *netManager) clearPublishedHostLocked() {
+	host := m.lastPublishedHost
+	m.lastPublishedHost = ""
+	if host != "" && m.s.configuredRelayValue("PUBLIC_HOST") != host {
+		_ = envUnset("PUBLIC_HOST")
+	}
+	m.s.mu.Lock()
+	m.s.tunnelUp = false
+	if host != "" && m.s.argoDomain == host {
+		m.s.argoDomain = ""
+		m.s.tunnelHost = ""
+	}
+	m.s.mu.Unlock()
 }
 
 func (m *netManager) setLinkFail(reason string) {
@@ -207,15 +293,30 @@ func (m *netManager) apply(action string) {
 	switch action {
 	case "off":
 		m.runID++
-		if m.plugin != nil && m.running {
-			m.plugin.stop()
-		}
-		m.running = false
+		// Stop even when running is already false: a
+		// self-dead connector still holds redirected stdio
+		// until cf_stop, and off is a valid moment to
+		// restore the console.
+		m.stopPluginLocked()
+		m.clearPublishedHostLocked()
 		m.setLinkFail("off")
 		m.s.refreshSubscription()
 	case "on", "restart":
 		if m.s.tunnelIntent().offline {
+			m.stopPluginLocked()
+			m.clearPublishedHostLocked()
 			m.setLinkFail("off")
+			return
+		}
+		if m.s.relayPairCleared() && !m.s.currentForm().wantConnector {
+			// The credential pair that was the tunnel's only
+			// reason was just cleared in the console. A
+			// staggered initial "on" or a stale relay.want
+			// must not resurrect it as a quick tunnel.
+			m.stopPluginLocked()
+			m.clearPublishedHostLocked()
+			m.setLinkFail("off")
+			m.s.refreshSubscription()
 			return
 		}
 		if m.s.connectorSoftOffBlocked() {
@@ -227,10 +328,8 @@ func (m *netManager) apply(action string) {
 			// and passes. A running connector is stopped, not left
 			// up under an explicit off.
 			wasRunning := m.running
-			if m.plugin != nil && m.running {
-				m.plugin.stop()
-			}
-			m.running = false
+			m.stopPluginLocked()
+			m.clearPublishedHostLocked()
 			m.runID++
 			m.setLinkFail("off")
 			if wasRunning {
@@ -238,12 +337,21 @@ func (m *netManager) apply(action string) {
 			}
 			return
 		}
-		if action == "restart" && m.plugin != nil && m.running {
-			m.plugin.stop()
-			m.running = false
-		}
-		if m.running {
+		if action == "restart" {
+			// Stop first even after a self-death (running
+			// already false): starting over a still-
+			// redirected stdio is the套娃 leak. The old
+			// published hostname is residue until the new
+			// run registers its own.
+			m.stopPluginLocked()
+			m.clearPublishedHostLocked()
+		} else if m.running {
 			return
+		} else {
+			// "on" after a self-death the watcher has not
+			// processed yet: same stop-before-start rule.
+			m.stopPluginLocked()
+			m.clearPublishedHostLocked()
 		}
 		m.setLinkFail("warming")
 		if m.plugin == nil {
@@ -265,8 +373,10 @@ func (m *netManager) apply(action string) {
 			return
 		}
 		m.running = true
+		m.needsStop = true
 		m.runID++
-		go m.watchHost(m.runID)
+		m.watchWake = make(chan struct{})
+		go m.watchHost(m.runID, m.watchWake)
 	}
 }
 
@@ -307,18 +417,30 @@ var (
 	watchPollSlow = 10 * time.Second
 )
 
-func (m *netManager) watchHost(runID int) {
+func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 	publishedHost := ""
 	for {
 		plugin, current := m.watchSnapshot(runID)
 		if !current || plugin == nil {
 			return
 		}
-		if plugin.state() == "stopped" {
+		if state := plugin.state(); state == "stopped" || state == "idle" {
+			// Self-death (or an external cf_stop): stop the
+			// module NOW, not at the next start. cf_stop is
+			// what restores fd 1/2 and closes the capture
+			// pipe; leaving it redirected silences the host
+			// console (only whitelisted lines are forwarded)
+			// and makes the next start redirect pipe-into-
+			// pipe, leaking the saved console descriptors
+			// and a drain goroutine per cycle. The published
+			// hostname is residue from here on: cf_host
+			// keeps returning it after death, so clear it
+			// from the environ/core state before refreshing.
 			m.applyMu.Lock()
 			if m.running && m.runID == runID {
-				m.running = false
 				m.runID++
+				m.stopPluginLocked()
+				m.clearPublishedHostLocked()
 				m.setLinkFail("stopped")
 				m.s.refreshSubscription()
 			}
@@ -328,10 +450,14 @@ func (m *netManager) watchHost(runID int) {
 		// A quick tunnel that reconnects registers a NEW hostname
 		// under the same run: republish whenever the host changes,
 		// or the subscription keeps pointing at the dead domain.
-		if host := strings.TrimSpace(plugin.host()); host != "" && host != publishedHost {
+		// Only a syntactically valid relay hostname is published:
+		// a truncated or garbled cf_host must not become a
+		// healthy-looking dead node.
+		if host := normalizeRelayHost(plugin.host()); host != "" && host != publishedHost {
 			m.applyMu.Lock()
 			if m.running && m.runID == runID {
 				_ = envSet("PUBLIC_HOST", host)
+				m.lastPublishedHost = host
 				m.setLinkFail("")
 				m.s.refreshSubscription()
 				publishedHost = host
@@ -341,10 +467,14 @@ func (m *netManager) watchHost(runID int) {
 				return
 			}
 		}
+		poll := watchPollFast
 		if publishedHost != "" {
-			time.Sleep(watchPollSlow)
-		} else {
-			time.Sleep(watchPollFast)
+			poll = watchPollSlow
+		}
+		select {
+		case <-wake:
+			return
+		case <-time.After(poll):
 		}
 	}
 }

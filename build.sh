@@ -130,6 +130,7 @@ if [ -n "${BUILD_DEFAULTS_B64:-}" ]; then
 	python3 - "$BUILD_DEFAULTS_B64" >"$DEFAULTS_FILE" <<'PY'
 import base64
 import json
+import re
 import sys
 
 try:
@@ -142,6 +143,47 @@ if not isinstance(values, dict):
 for key, value in values.items():
     if not isinstance(key, str) or not isinstance(value, str):
         raise SystemExit("FATAL: BUILD_DEFAULTS_B64 keys and values must be strings")
+
+# Build defaults are compiled into a publicly published artifact, so
+# this is an allowlist with a shape per key, not a denylist of secret
+# names (a renamed secret input walked straight past the name check).
+# Only the non-secret dispatch inputs main.yml produces may compile
+# in; anything else -- a token, a tunnel credential, free text pasted
+# into the domain/path fields -- fails the build here, before it can
+# ship. Secrets belong in panel environment variables / the console.
+HOSTNAME = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+API_PATH = re.compile(r"^/?[A-Za-z0-9_-]{1,32}(/[A-Za-z0-9_-]{1,32})?$")
+SECRET_SHAPES = (
+    re.compile(r"\d{8,10}:[A-Za-z0-9_-]{30,}"),       # telegram bot token
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),        # github token
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+)
+SHAPES = {
+    "OFFLINE_MODE": lambda v: v.lower() in ("true", "false", "1", "0"),
+    "TUNNEL_ENABLE": lambda v: v.lower() in ("true", "false", "1", "0"),
+    "CDN_PROTOCOL": lambda v: v.lower() in ("http2", "quic", "auto"),
+    "PUBLIC_HOST": lambda v: bool(HOSTNAME.match(v.lower())),
+    "API_PATH": lambda v: len(v) <= 65 and bool(API_PATH.match(v)),
+}
+for key, value in values.items():
+    value = value.strip()
+    if key not in SHAPES:
+        raise SystemExit(
+            "FATAL: BUILD_DEFAULTS_B64 key %r is not a build-default "
+            "key; secrets and free-form settings must not compile "
+            "into the published artifact" % key)
+    if not value or len(value) > 253 or any(ord(c) < 0x21 for c in value):
+        raise SystemExit("FATAL: BUILD_DEFAULTS_B64 %s has an invalid value" % key)
+    if any(p.search(value) for p in SECRET_SHAPES):
+        raise SystemExit(
+            "FATAL: BUILD_DEFAULTS_B64 %s looks like a credential; "
+            "refusing to compile it into the artifact" % key)
+    if not SHAPES[key](value):
+        raise SystemExit(
+            "FATAL: BUILD_DEFAULTS_B64 %s value does not match its "
+            "expected shape (hostname / path / enum)" % key)
 print("package main")
 print()
 print("func init() {")
@@ -289,6 +331,14 @@ if [ "$PLAIN_ENGINE" = "1" ]; then
 	bash tools/gate_cgo_avx.sh --expect-stripped "$OUT" driftline_engine_boot
 else
 	bash tools/gate_cgo_avx.sh --expect-stripped "$OUT"
+fi
+
+# Credential-shape scan of the shipped artifact: a secret that got
+# compiled in (build defaults, a stray literal) must fail the build,
+# not publish. Shapes only -- the scan never prints a match.
+if grep -aqE '[0-9]{8,10}:[A-Za-z0-9_-]{35}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----' "$OUT"; then
+	echo "FATAL: credential-shaped string found in $OUT; refusing to ship" >&2
+	exit 1
 fi
 
 # The C ABI is what the launchers bind to; make sure obfuscation kept it.

@@ -689,6 +689,19 @@ func writeSealedState(path string, raw []byte) error {
 	return os.Rename(name, path)
 }
 
+// warnStateResealOnce reports a failed in-place re-seal once per
+// path per process: readStateFile runs several times per boot for
+// the same files, and a read-only layer must be loud without
+// flooding the operator log.
+var stateResealWarned sync.Map
+
+func warnStateResealOnce(path string, err error) {
+	if _, loaded := stateResealWarned.LoadOrStore(path, true); loaded {
+		return
+	}
+	operatorWarnf("state file %s could not be re-sealed (%v); it stays in its previous form until a write succeeds", filepath.Base(path), err)
+}
+
 // readStateFile reads path and returns the plaintext.
 //
 // Four cases, all of which occur on a real deployment:
@@ -732,7 +745,9 @@ func readStateFile(path string) ([]byte, bool) {
 	if plain, _, _, ok := unsealStateDetailed(raw); ok {
 		// Migrate into the store (also refreshes legacy/fallback
 		// forms); writeSealedState removes the fragment on success.
-		_ = writeSealedState(path, plain)
+		if err := writeSealedState(path, plain); err != nil {
+			warnStateResealOnce(path, err)
+		}
 		return plain, true
 	}
 	// Not sealed, or sealed and damaged. The legacy prefix is unambiguous
@@ -746,7 +761,11 @@ func readStateFile(path string) ([]byte, bool) {
 		return nil, false
 	}
 	// Plaintext from an older build. Seal it now so the next `cat` shows
-	// opaque bytes instead of the key.
-	_ = writeSealedState(path, raw)
+	// opaque bytes instead of the key. A failed seal leaves identity
+	// material in plaintext on disk: tolerated for this boot, never
+	// silent.
+	if err := writeSealedState(path, raw); err != nil {
+		warnStateResealOnce(path, err)
+	}
 	return raw, true
 }
