@@ -30,6 +30,7 @@ import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 
 # The shape of a quick-tunnel hostname. Used as the default the launcher would
@@ -136,6 +137,41 @@ def http_get(port, path, timeout=10):
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+
+def http_get_ready(port, path, timeout=30):
+    """GET until the endpoint is ready, then return the 200 response.
+
+    wait_port only proves the socket accepts: the listener is up before
+    the background refresh fills the subscription cache, and until it
+    does the subscription endpoint answers 503 with Retry-After by
+    design (a placeholder node list would be worse). A single-shot GET
+    therefore races boot -- the tunnel-disabled phase has no diag poll
+    in front of it, so it reaches the endpoint first and loses most
+    often. Poll through the not-ready window like the workflow's other
+    boot checks do; the caller still asserts the final 200 body in
+    full, and a subscription that never fills still fails here, with
+    the last answer attached.
+    """
+    deadline = time.time() + timeout
+    last = "no response"
+    while True:
+        try:
+            status, headers, body = http_get(port, path, timeout=5)
+            if status == 200:
+                return status, headers, body
+            last = "HTTP %d: %r" % (status, body[:80])
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503:
+                raise SystemExit("%s returned HTTP %d" % (path, exc.code))
+            last = "HTTP 503: %r" % (exc.read()[:80],)
+        except (urllib.error.URLError, OSError) as exc:
+            last = repr(exc)
+        if time.time() >= deadline:
+            raise SystemExit(
+                "timeout waiting for %s to become ready (last=%s)"
+                % (path, last))
+        time.sleep(0.25)
 
 
 def mask_host(host):
@@ -279,9 +315,12 @@ def main():
                   % (info.get("tunnel_mode"), info.get("tunnel_host")))
 
         def subscription():
-            status, _headers, body = http_get(args.port, "/selftest")
-            if status != 200:
-                raise SystemExit("subscription returned HTTP %d" % status)
+            # Ready-wait, not single-shot: see http_get_ready. The quick
+            # phase's wait_for below cannot absorb the not-ready 503 on
+            # its own -- http_get raises HTTPError for it instead of
+            # returning a falsy value -- and the disabled phase calls
+            # this directly with no poll in front at all.
+            _status, _headers, body = http_get_ready(args.port, "/selftest")
             return base64.b64decode(body).decode("utf-8", "replace")
 
         decoded = "" if args.disable_argo else wait_for(
