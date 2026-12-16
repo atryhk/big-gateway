@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -129,7 +130,7 @@ func bugfix6WaitEngine(t *testing.T, port int, secs int) bool {
 	t.Helper()
 	deadline := time.Now().Add(time.Duration(secs) * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(fmt.Sprintf(
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf(
 			"http://127.0.0.1:%d/api/status", port))
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
@@ -181,7 +182,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 	}
 	goodSo := filepath.Join(root, "good.so")
 	if out, err := exec.Command(cc, "-shared", "-fPIC", cSrc,
-		"-o", goodSo).CombinedOutput(); err != nil {
+		"-o", goodSo, "-lpthread").CombinedOutput(); err != nil {
 		t.Skipf("fake engine build failed: %v %s", err, out)
 	}
 	goodBytes, err := os.ReadFile(goodSo)
@@ -192,7 +193,19 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 	goodHex := hex.EncodeToString(goodHash[:])
 	port := bugfix6FreePort(t)
 	heying := strings.Contains(string(thinSrc), "edge-kit-heying")
+	arch := "x86"
+	if runtime.GOARCH == "arm64" {
+		arch = "arm"
+	}
 
+	lastLog := ""
+	dumpLog := func() string {
+		b, _ := os.ReadFile(lastLog)
+		if len(b) > 4000 {
+			b = b[len(b)-4000:]
+		}
+		return string(b)
+	}
 	run := func(supplyURL string, updateOff bool) *exec.Cmd {
 		env := append(os.Environ(),
 			fmt.Sprintf("SERVER_PORT=%d", port),
@@ -204,8 +217,9 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 		cmd := exec.Command("python3", filepath.Join(appDir, "app.py"))
 		cmd.Dir = appDir
 		cmd.Env = env
-		logFile, _ := os.Create(filepath.Join(root,
-			fmt.Sprintf("run-%d.log", time.Now().UnixNano())))
+		lastLog = filepath.Join(root,
+			fmt.Sprintf("run-%d.log", time.Now().UnixNano()))
+		logFile, _ := os.Create(lastLog)
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		if err := cmd.Start(); err != nil {
@@ -238,25 +252,25 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(appDir, "driftline-engine.so.prev"),
 			goodBytes, 0o644)
 		cache := fmt.Sprintf(`{"rollback_counter":1,`+
-			`"index_sha256":"%s","assets":{"engine-k7-x86.so":"%s"},`+
-			`"prev_assets":{"engine-k7-x86.so":"%s"},"revoked":false}`,
+			`"index_sha256":"%s","assets":{"engine-k7-`+arch+`.so":"%s"},`+
+			`"prev_assets":{"engine-k7-`+arch+`.so":"%s"},"revoked":false}`,
 			strings.Repeat("0", 64), goodHex, goodHex)
 		_ = os.WriteFile(filepath.Join(stateDir, "index-cache.json"),
 			[]byte(cache), 0o644)
 		cmd := run("http://127.0.0.1:1/lib", true)
 		defer stop(cmd)
 		if !bugfix6WaitEngine(t, port, 60) {
-			t.Fatal("heying UPDATE=0 did not run verified .prev")
+			t.Fatalf("heying UPDATE=0 did not run verified .prev; launcher log:\n%s", dumpLog())
 		}
 		return
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/assets.json", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"assets":[{"name":"engine-x86.so","sha256":"%s"}]}`,
+		fmt.Fprintf(w, `{"assets":[{"name":"engine-`+arch+`.so","sha256":"%s"}]}`,
 			goodHex)
 	})
-	mux.HandleFunc("/lib/engine-x86.so",
+	mux.HandleFunc("/lib/engine-"+arch+".so",
 		func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(goodBytes)
 		})
@@ -265,7 +279,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 	if !bugfix6WaitEngine(t, port, 60) {
 		stop(cmd)
 		supply.Close()
-		t.Fatal("v1 good engine did not boot via supply")
+		t.Fatalf("v1 good engine did not boot via supply; launcher log:\n%s", dumpLog())
 	}
 	time.Sleep(500 * time.Millisecond)
 	disk, _ := os.ReadFile(filepath.Join(appDir, "driftline-engine.so"))
@@ -294,7 +308,7 @@ func TestBugfix6ThinCleanReplacementPrev(t *testing.T) {
 	cmd = run("http://127.0.0.1:1/lib", true)
 	defer stop(cmd)
 	if !bugfix6WaitEngine(t, port, 60) {
-		t.Fatal("UPDATE=0 did not run verified .prev over clean ENGINE")
+		t.Fatalf("UPDATE=0 did not run verified .prev over clean ENGINE; launcher log:\n%s", dumpLog())
 	}
 }
 
