@@ -2,6 +2,7 @@ name: Build runtime
 # defaults plain rebuild
 # thin/classic rename rebuild
 # bugfix2 rebuild
+# bugfix7 rebuild
 
 on:
   push:
