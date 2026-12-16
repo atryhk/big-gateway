@@ -43,7 +43,7 @@ func (s *runtimeState) nodeBlockedReason(proto string) string {
 		case in.intent.offline:
 			return "隧道被 OFFLINE/DISABLE_ARGO 硬关闭，任何开关压不过；改面板变量并重启后才能启动"
 		case in.intent.explicitOff:
-			return "隧道已显式关闭（TUNNEL_ENABLE=0 或 TUNNEL_MODE=off），先开隧道接入/改隧道模式再启动"
+			return "隧道已显式关闭（TUNNEL_ENABLE=0），先开隧道接入再启动"
 		case in.offlineForm:
 			return "当前配置无隧道组件，启动不了"
 		case s.fixedTunnelHalfPairReason() != "":
@@ -421,7 +421,7 @@ func (s *runtimeState) reachNodeControls(base, csrf, proto, cur string, run bool
 		`<select name="value"` + disabled + `>`)
 	autoLabel, onLabel := "开（默认·跟随）", "开（固定）"
 	if proto == "ws" {
-		autoLabel, onLabel = "随隧道开关", "开（固定起隧道）"
+		autoLabel, onLabel = "随隧道开关", "开（起隧道）"
 	}
 	for _, opt := range []struct{ v, label string }{
 		{"auto", autoLabel}, {"on", onLabel}, {"off", "停用"},

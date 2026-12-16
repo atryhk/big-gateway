@@ -136,7 +136,9 @@ func TestBugfix7FRestartTimeoutOrphan(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	// Changed config: restart in place, old exit > wait.
+	// Changed config (complete pair; lone host = half pair =
+	// same quick config): restart in place, old exit > wait.
+	t.Setenv("TUNNEL_SECRET", "pair-dummy")
 	t.Setenv("PUBLIC_HOST", "other.example.test")
 	if rc := start("http://127.0.0.1:3000"); rc != 1 {
 		t.Fatalf("restart timeout rc=%d want 1", rc)

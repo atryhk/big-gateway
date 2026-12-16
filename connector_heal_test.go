@@ -220,10 +220,6 @@ func TestConnectorHealWatchdogRespectsHardOff(t *testing.T) {
 			setReachEnv(s, "OFFLINE_MODE", "1")
 			setReachEnv(s, "NODE_WS", "on")
 		},
-		"mode-off": func(s *runtimeState) {
-			setReachEnv(s, "TUNNEL_MODE", "off")
-			setReachEnv(s, "TUNNEL_ENABLE", "1")
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := reachTestState(t)
@@ -245,6 +241,31 @@ func TestConnectorHealWatchdogRespectsHardOff(t *testing.T) {
 				t.Fatalf("relay.want on against hard/explicit off: %q", want)
 			}
 		})
+	}
+}
+
+// 2b2. Simple logic: stock TUNNEL_MODE=off is NOT a hard
+// off -- watchdog heals a requested tunnel under it.
+func TestConnectorHealWatchdogIgnoresStockModeOff(t *testing.T) {
+	s := reachTestState(t)
+	setReachEnv(s, "TUNNEL_MODE", "off")
+	setReachEnv(s, "TUNNEL_ENABLE", "1")
+	t.Setenv("LINK_FAIL", "off")
+	r := s.reach()
+	var actions []string
+	r.mu.Lock()
+	r.connectorActionFn = func(a string) { actions = append(actions, a) }
+	r.mu.Unlock()
+	s.connectorWatchdog()
+	s.applyForm(true)
+	found := false
+	for _, a := range actions {
+		if a == "on" || a == "restart" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("watchdog did not heal under stock mode=off: %v", actions)
 	}
 }
 
@@ -301,17 +322,25 @@ func TestConnectorHealHardOffReleaseSignals(t *testing.T) {
 		t.Fatalf("offline release relay.want = %q, want on", want)
 	}
 
-	// TUNNEL_MODE off -> cleared with the tunnel switch on.
+	// Simple logic: stock TUNNEL_MODE=off never closed the
+	// tunnel, so clearing it is no transition -- requested
+	// before and after, and no "off" signal is written.
 	s2 := reachTestState(t)
 	setReachEnv(s2, "TUNNEL_MODE", "off")
 	setReachEnv(s2, "TUNNEL_ENABLE", "1")
+	if !s2.tunnelIntent().requested {
+		t.Fatal("stock mode=off suppressed requested tunnel")
+	}
 	if _, err := s2.adminSave("secret", url.Values{
 		"TUNNEL_MODE": {""},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if want := healRelayWant(t, s2); !strings.HasPrefix(want, "on") {
-		t.Fatalf("mode-off release relay.want = %q, want on", want)
+	if !s2.tunnelIntent().requested {
+		t.Fatal("clearing stock mode=off turned tunnel off")
+	}
+	if want := healRelayWant(t, s2); strings.HasPrefix(want, "off") {
+		t.Fatalf("mode clear wrote off signal: %q", want)
 	}
 
 	// Release into explicit off: no "on" resurrection.

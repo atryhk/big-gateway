@@ -2415,7 +2415,7 @@ func adminCookieValue(req *requestHead) string {
 
 func adminSetCookie(id string) headerPair {
 	return headerPair{"Set-Cookie", adminSessionCookie + "=" + id +
-		"; Path=/; HttpOnly; SameSite=Strict"}
+		"; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"}
 }
 
 // adminPage is the shared shell for every page outside the
@@ -2836,8 +2836,8 @@ func adminFields(scope string) []adminField {
 		// game settings only, so probing it reveals a game backend
 		// and nothing about how entries are published.
 		return []adminField{
-			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=临时域名隧道节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。隧道模式为 off 时隧道实际关闭、开关显示关，把开关拨到开并保存会自动清除 off。", false},
-			{"TUNNEL_MODE", "隧道模式", "select", []string{"", "quick", "fixed", "off"}, "fixed=固定域名（需凭据+域名成对）；quick=临时域名；off=关隧道（压过隧道开关，开关显示关）；留空跟随隧道开关。存量设置里的旧模式可在此清除；把隧道开关拨到开并保存也会自动清除 off。重启后生效。", true},
+			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=起隧道（填凭据+固定域名成对则固定域名，否则临时域名）；保存即下载/拆除，约几秒生效。存量隧道模式不再决定开关，离线硬关闭时压不过。", false},
+			{"TUNNEL_MODE", "隧道模式", "select", []string{"", "quick", "fixed", "off"}, "存量兼容项：隧道由上方开关决定，成对凭据+固定域名=固定，否则临时；此项不再压过开关，可留空或清除。重启后生效。", true},
 			{"OFFLINE_MODE", "离线模式", "select", []string{"", "1", "0"}, "1=硬关闭隧道（任何开关压不过）；0=明确不离线；留空不设。存量设置里的旧离线标记可在此清除。重启后生效。", true},
 			{"TUNNEL_SECRET", "隧道令牌", "secret", nil, "固定隧道令牌（推荐长期用：域名不变、不用每次重导订阅）。三步：①Cloudflare Zero Trust 建 Tunnel 复制 token 填这里；②下面填绑定的固定域名；③保存即自动切换重连。清空并保存回到临时隧道。", false},
 			{"PUBLIC_HOST", "隧道固定域名", "text", nil, "固定隧道域名，与上面令牌成对（在 Cloudflare 给隧道绑的那个域名）。填好保存即切换；清空并保存回到临时域名（每次重启会变）。", false},
@@ -3426,8 +3426,8 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 			} else {
 				b.WriteString("<p class=\"note\">隧道已显式关闭，此开关压不过它；先开隧道接入（或改隧道模式）再调它。</p>")
 			}
-		} else if secret && f.key == "TUNNEL_ENABLE" && reachTunnelModeOff(s) {
-			b.WriteString("<p class=\"note\">隧道模式为 off，隧道实际关闭，开关按实际状态显示为关（即使已保存的开关值是开）；把开关拨到开并保存会自动清除 off 并启动隧道。离线硬关闭时还须先解除离线。</p>")
+		} else if secret && f.key == "TUNNEL_ENABLE" && s.getEnv("TUNNEL_MODE", "") != "" {
+			b.WriteString("<p class=\"note\">存量隧道模式已忽略：隧道由上方开关决定，成对凭据+固定域名=固定，否则临时；可在隧道模式项清除。离线硬关闭时还须先解除离线。</p>")
 		} else if secret && f.key == "TUNNEL_ENABLE" && s.tunnelIntent().offline {
 			b.WriteString("<p class=\"note\">隧道被 OFFLINE/DISABLE_ARGO 硬关闭，此开关现在压不过它；上方显示的是已保存的开关值，离线解除后将按它生效，可在此先改好。</p>")
 		} else if secret && (f.key == "TUNNEL_SECRET" || f.key == "PUBLIC_HOST") &&

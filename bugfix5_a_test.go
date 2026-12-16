@@ -417,7 +417,8 @@ func TestBugfix5UUIDClearRefused(t *testing.T) {
 }
 
 // Pair clear in the same save as an explicit off must not pin
-// TUNNEL_ENABLE=1 latently; a pre-existing TUNNEL_MODE=off neither.
+// TUNNEL_ENABLE=1 latently; a pre-existing stock TUNNEL_MODE=off
+// is ignored, so that clear pins the quick tunnel on instead.
 func TestBugfix5PairClearExplicitOffNoPin(t *testing.T) {
 	bugfix5Unset(t, "TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST",
 		"TUNNEL_MODE", "OFFLINE_MODE", "DISABLE_ARGO")
@@ -448,9 +449,12 @@ func TestBugfix5PairClearExplicitOffNoPin(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if plain := bugfix2SettingsPlain(t, s2, ""); strings.Contains(
+	if plain := bugfix2SettingsPlain(t, s2, ""); !strings.Contains(
 		plain, "TUNNEL_ENABLE=1") {
-		t.Fatalf("mode-off pair clear pinned tunnel on:\n%s", plain)
+		t.Fatalf("stock mode-off pair clear did not pin quick on:\n%s", plain)
+	}
+	if !s2.tunnelIntent().requested {
+		t.Fatal("stock mode-off pair clear turned tunnel off")
 	}
 }
 

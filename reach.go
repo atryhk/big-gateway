@@ -741,28 +741,12 @@ func linkConfigDeadGuidance(reason string) string {
 	return ""
 }
 
-// fixedTunnelHalfPairReason judges the configured pair the way
-// the connector start does (fixed mode requires token+host
-// together, never degrades to quick): "" = complete or not
-// fixed mode, else the nodomain/notoken/nopair word for the
-// missing half. Judged on configured values only -- a running
-// connector's temporary hostname is not a pair half.
+// fixedTunnelHalfPairReason: simple logic (2026-12-16) -- a
+// half pair degrades to a quick tunnel, it is never a
+// config-dead refusal, so there is no missing-half word.
 func (s *runtimeState) fixedTunnelHalfPairReason() string {
-	if !strings.EqualFold(strings.TrimSpace(s.getEnv("TUNNEL_MODE", "")), "fixed") {
-		return ""
-	}
-	token := strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET")) != ""
-	host := relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false) != ""
-	switch {
-	case token && host:
-		return ""
-	case token:
-		return "nodomain"
-	case host:
-		return "notoken"
-	default:
-		return "nopair"
-	}
+	// Simple logic: half pair degrades to quick, never config-dead.
+	return ""
 }
 
 // relayPairCleared is the thin manager's resurrection gate: the

@@ -278,7 +278,7 @@ func consoleOptionLabel(key, opt string) string {
 	labels := map[string]map[string]string{
 		"NODE_TCP":         {"auto": "开（默认·跟随）", "on": "开（固定）", "off": "停用"},
 		"NODE_UDP":         {"auto": "开（默认·跟随）", "on": "开（固定）", "off": "停用"},
-		"NODE_WS":          {"auto": "随隧道开关", "on": "开（固定起隧道）", "off": "停用"},
+		"NODE_WS":          {"auto": "随隧道开关", "on": "开（起隧道）", "off": "停用"},
 		"LOW_MEM":          {"": "自动", "1": "开", "0": "关"},
 		"DEBUG_LOG":        {"": "关（默认）", "1": "开", "0": "关"},
 		"API_PATH_SEED":    {"": "默认固定路径", "0": "默认固定路径", "1": "派生不可猜路径"},

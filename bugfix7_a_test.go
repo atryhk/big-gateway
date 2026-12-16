@@ -265,8 +265,13 @@ func TestBugfix7TunnelModeOnlyTakesOwnership(t *testing.T) {
 	if !strings.Contains(plain, "TUNNEL_MODE=off") {
 		t.Fatalf("unrelated save stripped console mode:\n%s", plain)
 	}
-	if !s.tunnelIntent().explicitOff {
-		t.Fatal("console mode=off not explicit off")
+	// Simple logic: saved mode=off is stock config, ignored;
+	// with no switch/pair the tunnel is simply not requested.
+	if s.tunnelIntent().explicitOff {
+		t.Fatal("console mode=off still explicit off")
+	}
+	if s.tunnelIntent().requested {
+		t.Fatal("mode=off alone requested tunnel without switch")
 	}
 }
 
@@ -328,7 +333,7 @@ func TestBugfix7PlaintextEmptyAndDeadKeys(t *testing.T) {
 // team05 P2-1 + P3-1: under OFFLINE, a credential pair with no
 // explicit TUNNEL_ENABLE displays the switch ON (it will start
 // when offline lifts) and can be turned off while offline;
-// mode=off+pair displays OFF, matching the explicit-off intent.
+// mode=off+pair displays ON: stock mode ignored, pair decides.
 func TestBugfix7OfflinePairLatentDisplay(t *testing.T) {
 	bugfix7Unset(t, "TUNNEL_ENABLE", "TUNNEL_MODE", "OFFLINE_MODE",
 		"DISABLE_ARGO", "TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_AUTH",
@@ -359,13 +364,14 @@ func TestBugfix7OfflinePairLatentDisplay(t *testing.T) {
 	if s.tunnelRequested() || s.tunnelIntent().requested {
 		t.Fatal("pair tunnel resurrected after offline toggle-off + lift")
 	}
+	t.Setenv("TUNNEL_ENABLE", "")
 	s2 := bugfix3State(t, map[string]string{
 		"TUNNEL_MODE":   "off",
 		"TUNNEL_SECRET": "fixed-token-123",
 		"PUBLIC_HOST":   "fixed.example.com",
 	})
-	if got := s2.adminFieldCurrent(f); got != "0" {
-		t.Fatalf("mode=off pair switch displays %q, want 0", got)
+	if got := s2.adminFieldCurrent(f); got != "1" {
+		t.Fatalf("mode=off pair switch displays %q, want 1 (mode ignored)", got)
 	}
 }
 

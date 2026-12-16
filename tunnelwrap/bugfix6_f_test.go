@@ -245,7 +245,9 @@ func TestBugfix6FStartAdoptAndRestart(t *testing.T) {
 		t.Fatalf("adopt churned connector: calls=%d gen %d->%d",
 			callCount(), genAfterFirst, currentGen())
 	}
-	// Changed configuration: restart in place.
+	// Changed configuration (complete pair appears; a lone
+	// hostname is a half pair = same quick config): restart.
+	t.Setenv("TUNNEL_SECRET", "pair-dummy")
 	t.Setenv("PUBLIC_HOST", "other.example.test")
 	if rc := start("http://127.0.0.1:3000"); rc != 0 {
 		t.Fatalf("restart-in-place rc=%d want 0", rc)

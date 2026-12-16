@@ -1,10 +1,9 @@
 package main
 
 // Fix group H2 regression pins (100-seat hunt):
-//  1. TUNNEL_ENABLE=1 + TUNNEL_MODE=off displayed the switch
-//     on while the tunnel was off, and an unchanged whole-form
-//     save compared equal on both fields so the toggle-on
-//     escape hatch (mode tombstone) could never fire.
+//  1. Simple logic (2026-12-16): stock TUNNEL_MODE=off is
+//     ignored -- display follows the switch, toggling the
+//     switch off/on decides, mode never overrides.
 //  2. A whole-form save applies synchronously before the
 //     response is written; the 30s write deadline set before
 //     routing expired during a slow rebuild, adminWrite
@@ -62,22 +61,22 @@ func TestH2ModeOffDisplayMatrix(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"enable=1 mode=off shows actual off",
-			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "off"}, "0"},
-		{"enable=1 mode=none shows actual off",
-			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "none"}, "0"},
-		{"enable=1 mode=disabled shows actual off",
-			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "disabled"}, "0"},
+		{"enable=1 mode=off shows switch on (mode ignored)",
+			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "off"}, "1"},
+		{"enable=1 mode=none shows switch on",
+			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "none"}, "1"},
+		{"enable=1 mode=disabled shows switch on",
+			map[string]string{"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "disabled"}, "1"},
 		{"enable=1 no mode shows on",
 			map[string]string{"TUNNEL_ENABLE": "1"}, "1"},
 		{"enable=1 offline still shows stored on",
 			map[string]string{"TUNNEL_ENABLE": "1", "OFFLINE_MODE": "1"}, "1"},
-		{"enable=1 offline+mode=off shows off",
+		{"enable=1 offline+mode=off shows stored on",
 			map[string]string{"TUNNEL_ENABLE": "1", "OFFLINE_MODE": "1",
-				"TUNNEL_MODE": "off"}, "0"},
-		{"pair mode=off shows off",
+				"TUNNEL_MODE": "off"}, "1"},
+		{"pair mode=off shows on (pair decides fixed)",
 			map[string]string{"TUNNEL_SECRET": "tok",
-				"PUBLIC_HOST": "fixed.example.test", "TUNNEL_MODE": "off"}, "0"},
+				"PUBLIC_HOST": "fixed.example.test", "TUNNEL_MODE": "off"}, "1"},
 		{"enable=0 mode=off shows off",
 			map[string]string{"TUNNEL_ENABLE": "0", "TUNNEL_MODE": "off"}, "0"},
 	}
@@ -94,63 +93,60 @@ func TestH2ModeOffDisplayMatrix(t *testing.T) {
 		"TUNNEL_ENABLE": "1", "TUNNEL_MODE": "off",
 	})
 	form := s.adminSettingsFormMsg("secret", "/x", "csrf", "")
-	if !strings.Contains(form, "隧道模式为 off，隧道实际关闭") ||
-		!strings.Contains(form, "拨到开并保存会自动清除 off") {
-		t.Fatal("mode=off form note missing")
+	if !strings.Contains(form, "存量隧道模式已忽略") ||
+		!strings.Contains(form, "隧道由上方开关决定") {
+		t.Fatal("stock-mode-ignored form note missing")
 	}
 }
 
-// Panel TUNNEL_ENABLE=1 + TUNNEL_MODE=off: an unchanged save
-// stays honestly off (no ownership grab), then toggling the
-// displayed-off switch on fires the escape hatch: mode
-// tombstone sealed, relay ownership taken, tunnel requested.
-func TestH2ModeOffToggleOnEscape(t *testing.T) {
+// Panel TUNNEL_ENABLE=1 + stock TUNNEL_MODE=off: display and
+// intent follow the switch (on); an unchanged save stays on
+// without taking ownership; toggling the switch off decides
+// off, toggling back on decides on -- mode never overrides.
+func TestH2ModeOffSwitchDecides(t *testing.T) {
 	replayPairClearEnv(t)
 	bugfix2UnsetEnv(t, "NODE_WS")
 	bugfix2SetEnv(t, "TUNNEL_ENABLE", "1")
 	bugfix2SetEnv(t, "TUNNEL_MODE", "off")
 	s := bugfix3State(t, nil)
 	f := adminField{key: "TUNNEL_ENABLE", kind: "toggle"}
-	if got := s.adminFieldCurrent(f); got != "0" {
-		t.Fatalf("display = %q, want 0 (actual off)", got)
+	if got := s.adminFieldCurrent(f); got != "1" {
+		t.Fatalf("display = %q, want 1 (switch decides, mode ignored)", got)
 	}
-	if s.tunnelIntent().requested {
-		t.Fatal("mode=off tunnel requested")
+	if !s.tunnelIntent().requested {
+		t.Fatal("stock mode=off suppressed requested tunnel")
 	}
-	// Unchanged whole-form values as displayed.
+	if _, err := s.adminSave("secret", url.Values{
+		"TUNNEL_ENABLE": {"1"}, "TUNNEL_MODE": {"off"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.tunnelIntent().requested || s.adminFieldCurrent(f) != "1" {
+		t.Fatal("unchanged save turned the tunnel off")
+	}
+	if s.relayConsoleOwned() {
+		t.Fatal("unchanged save took relay ownership")
+	}
+	// Switch off decides off, even with mode left at off.
 	if _, err := s.adminSave("secret", url.Values{
 		"TUNNEL_ENABLE": {"0"}, "TUNNEL_MODE": {"off"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if s.tunnelIntent().requested || s.adminFieldCurrent(f) != "0" {
-		t.Fatal("unchanged save turned the tunnel on")
+		t.Fatal("switch-off did not decide off")
 	}
-	if s.relayConsoleOwned() {
-		t.Fatal("unchanged save took relay ownership")
-	}
-	// Toggle on, mode field left at off as displayed.
+	// Switch back on decides on; no mode tombstone needed.
 	if _, err := s.adminSave("secret", url.Values{
 		"TUNNEL_ENABLE": {"1"}, "TUNNEL_MODE": {"off"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	plain := bugfix2SettingsPlain(t, s, "")
-	for _, want := range []string{
-		"TUNNEL_ENABLE=1", "TUNNEL_MODE=\n", "RELAY_CONSOLE=1",
-	} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("settings missing %q:\n%s", want, plain)
-		}
-	}
-	if got := os.Getenv("TUNNEL_MODE"); got != "" {
-		t.Fatalf("environ TUNNEL_MODE = %q, want cleared", got)
-	}
 	if !s.tunnelIntent().requested {
-		t.Fatal("escape hatch did not request the tunnel")
+		t.Fatal("switch-on under stock mode=off did not request tunnel")
 	}
 	if got := s.adminFieldCurrent(f); got != "1" {
-		t.Fatalf("display after escape = %q, want 1", got)
+		t.Fatalf("display after switch-on = %q, want 1", got)
 	}
 }
 
@@ -370,4 +366,21 @@ func TestH2CDNPublish(t *testing.T) {
 			t.Fatalf("transport-only save took relay ownership:\n%s", plain)
 		}
 	})
+}
+
+// Simple-logic pins: admin cookie persists 30 days (restart
+// must not force re-login via a session cookie), and the WS
+// on-label says 起隧道, not 固定起隧道.
+func TestH2CookieMaxAgeAndWSLabel(t *testing.T) {
+	h := adminSetCookie("test-session-id")
+	if h.name != "Set-Cookie" || !strings.Contains(h.value, "Max-Age=2592000") ||
+		!strings.Contains(h.value, "Path=/") || !strings.Contains(h.value, "HttpOnly") {
+		t.Fatalf("admin cookie = %v, want 30d persistent cookie", h)
+	}
+	s := reachTestState(t)
+	_, nodes, _ := s.reachConsoleParts("/x", "csrf")
+	if !strings.Contains(nodes, "开（起隧道）") ||
+		strings.Contains(nodes, "开（固定起隧道）") {
+		t.Fatalf("WS on-label wrong:\\n%s", nodes)
+	}
 }

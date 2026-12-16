@@ -202,41 +202,32 @@ func TestBugfix2BGenericDisconnectKeepsKnown(t *testing.T) {
 	}
 }
 
-// A named tunnel token with no hostname is refused up front
-// instead of warming forever with nothing publishable.
-func TestBugfix2BTokenWithoutDomainRefused(t *testing.T) {
+// Simple logic: a named tunnel token with no hostname (half
+// pair) degrades to a quick tunnel instead of refusing.
+func TestBugfix2BTokenWithoutDomainDegradesQuick(t *testing.T) {
+	resetStartStateForTest(t)
+	_, captured := bugfix9Stub(t)
 	for _, k := range []string{"TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH",
 		"PUBLIC_HOST", "ARGO_DOMAIN", "TUNNEL_MODE"} {
-		prev, had := os.LookupEnv(k)
-		t.Cleanup(func() {
-			if had {
-				_ = os.Setenv(k, prev)
-			} else {
-				_ = os.Unsetenv(k)
-			}
-		})
-		_ = os.Unsetenv(k)
+		t.Setenv(k, "")
 	}
-	_ = os.Setenv("TUNNEL_SECRET", "dummy")
-	if rc := start("http://127.0.0.1:3000"); rc != 1 {
-		t.Fatalf("start with token but no domain rc=%d, want refusal", rc)
+	t.Setenv("TUNNEL_SECRET", "dummy")
+	if rc := start("http://127.0.0.1:3000"); rc != 0 {
+		t.Fatalf("start with token but no domain rc=%d, want quick start", rc)
 	}
-	// Dedicated reason, distinct from download/load failure.
-	if got := state(); got != "nodomain" {
-		t.Fatalf("state after orphan-token refusal=%q, want nodomain", got)
+	c := bugfix9WaitCapture(t, captured)
+	if !bugfix9ArgsContain(c.args, "--url") || bugfix9ArgsContain(c.args, "run") {
+		t.Fatalf("orphan-token args=%v, want --url quick tunnel", c.args)
 	}
-	errMu.Lock()
-	le := lastErr
-	errMu.Unlock()
-	if le != "nodomain" {
-		t.Fatalf("lastErr after orphan-token refusal=%q, want nodomain", le)
+	if got := state(); got == "nodomain" {
+		t.Fatal("orphan token still latched nodomain refusal")
 	}
-	mu.Lock()
-	refuseReason = ""
-	mu.Unlock()
-	errMu.Lock()
-	lastErr = ""
-	errMu.Unlock()
+	if le := bugfix9LastErr(); le == "nodomain" {
+		t.Fatal("orphan token still latched nodomain lastErr")
+	}
+	if rc := cf_stop(); rc != 0 {
+		t.Fatalf("cf_stop rc=%d", rc)
+	}
 }
 
 // RESOURCE_TIER sizes this runtime too; explicit LOW_MEM wins.

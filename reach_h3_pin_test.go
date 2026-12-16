@@ -12,9 +12,8 @@ package main
 //     half-pair refusals print no dead entrance.
 //  3. LINK_FAIL=off while the form wants the connector reads
 //     as enabled/reconnecting, not closed.
-//  4. Fixed mode with an incomplete pair disables 启动,
-//     rejects a forged on, and names the missing half
-//     (nodomain/notoken/nopair) in plain words.
+//  4. Simple logic: fixed mode with an incomplete pair
+//     degrades to quick -- 启动 enabled, ws-on accepted.
 
 import (
 	"strings"
@@ -199,9 +198,10 @@ func TestReachH3StatusCardLiveGate(t *testing.T) {
 	}
 }
 
-// 4. Fixed half-pair: 启动 disabled, forged on rejected,
-// missing half named for all three shapes.
-func TestReachH3FixedHalfPairBlocked(t *testing.T) {
+// 4. Simple logic: fixed half-pair degrades to quick --
+// 启动 enabled, ws-on accepted and signalled, no refusal word.
+func TestReachH3HalfPairDegradesNotBlocked(t *testing.T) {
+	h3ShortSignalDelay(t)
 	for _, tc := range []struct {
 		name  string
 		setup func(*runtimeState)
@@ -219,33 +219,32 @@ func TestReachH3FixedHalfPairBlocked(t *testing.T) {
 		setReachEnv(s, "TUNNEL_MODE", "fixed")
 		setReachEnv(s, "NODE_WS", "off")
 		tc.setup(s)
-		if got := s.fixedTunnelHalfPairReason(); got != tc.word {
-			t.Fatalf("%s half-pair = %q, want %q", tc.name, got, tc.word)
+		if got := s.fixedTunnelHalfPairReason(); got != "" {
+			t.Fatalf("%s half-pair = %q, want empty (degrades to quick)", tc.name, got)
 		}
-		blocked := s.nodeBlockedReason("ws")
-		if !strings.Contains(blocked, tc.word) ||
-			!strings.Contains(blocked, "补齐") {
-			t.Fatalf("%s blocked reason = %q", tc.name, blocked)
+		if blocked := s.nodeBlockedReason("ws"); blocked != "" {
+			t.Fatalf("%s blocked reason = %q, want none", tc.name, blocked)
 		}
 		_, nodes, status := s.reachConsoleParts("/x", "csrf")
-		if !strings.Contains(nodes, "disabled>启动</button>") {
-			t.Fatalf("%s 启动 not disabled:\n%s", tc.name, nodes)
+		if strings.Contains(nodes, "disabled>启动</button>") {
+			t.Fatalf("%s 启动 disabled:\n%s", tc.name, nodes)
 		}
-		if !strings.Contains(nodes+status, tc.word) {
-			t.Fatalf("%s console does not name %s:\n%s\n%s",
+		if strings.Contains(nodes+status, tc.word) {
+			t.Fatalf("%s console still names refusal %s:\n%s\n%s",
 				tc.name, tc.word, nodes, status)
 		}
 		secret, cookie, csrf := consoleLoginCSRF(t, s)
 		resp := driftRespond(t, s, "POST", secret+"/reach",
 			"192.0.2.71:1", map[string]string{"Cookie": cookie},
 			"csrf="+csrf+"&action=node&proto=ws&value=on")
-		if !strings.Contains(statusLine(resp), " 409 ") ||
-			!strings.Contains(respBody(resp), tc.word) {
-			t.Fatalf("%s forged on = %q, want 409 naming %s\n%s",
-				tc.name, statusLine(resp), tc.word, respBody(resp))
+		if strings.Contains(statusLine(resp), " 409 ") {
+			t.Fatalf("%s ws-on refused 409:\n%s", tc.name, respBody(resp))
+		}
+		if f := s.currentForm(); !f.wantConnector || !f.runWS {
+			t.Fatalf("%s ws-on form does not want connector: %+v", tc.name, f)
 		}
 	}
-	// Complete pair: not blocked.
+	// Complete pair: not blocked either.
 	s := reachTestState(t)
 	setReachEnv(s, "TUNNEL_MODE", "fixed")
 	setReachEnv(s, "TUNNEL_SECRET", "test-token")

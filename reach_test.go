@@ -360,20 +360,20 @@ func TestReachExplicitOffCore(t *testing.T) {
 	if f := s.applyForm(true); f.wantConnector || f.role != roleOff {
 		t.Fatalf("hard off overridden: %+v", f)
 	}
-	// TUNNEL_MODE=off: core recognises the soft off in every repo
-	// (hard assertion; the conditional form hid the xiao/day gap).
+	// Simple logic: stock TUNNEL_MODE=off is ignored in every
+	// repo; the switch decides (hard off above still refuses).
 	s2 := reachTestState(t)
 	t.Setenv("DISABLE_ARGO", "")
 	t.Setenv("TUNNEL_MODE", "off")
-	if !reachTunnelModeOff(s2) {
-		t.Fatal("core does not recognise TUNNEL_MODE=off")
+	if reachTunnelModeOff(s2) {
+		t.Fatal("stock TUNNEL_MODE=off still recognised as soft off")
 	}
 	s2.applyRelayToggle(true, false)
 	s2.mu.RLock()
 	disabled = s2.disableArgo
 	s2.mu.RUnlock()
-	if !disabled {
-		t.Fatal("toggle-on under TUNNEL_MODE=off enabled argo")
+	if disabled {
+		t.Fatal("toggle-on under stock TUNNEL_MODE=off refused")
 	}
 }
 
@@ -745,28 +745,20 @@ func reachPoll(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timeout waiting for %s", what)
 }
 
-// 丙: TUNNEL_MODE=off soft off recognised by the core in every
-// repo -- auto-fallback, node toggle and watchdog all refuse;
-// console panel-relay is the one sanctioned override.
-// 丙: TUNNEL_MODE=off soft off recognised by the core in every
-// repo -- auto-fallback, node toggle and watchdog all refuse;
-// console panel-relay is the one sanctioned override.
-func TestReachTunnelModeOffCoreMatrix(t *testing.T) {
-	for _, v := range []string{"off", "none", "disabled", "OFF", " Off "} {
-		s := reachTestState(t)
-		t.Setenv("TUNNEL_MODE", v)
-		if !reachTunnelModeOff(s) {
-			t.Fatalf("TUNNEL_MODE=%q not recognised as soft off", v)
-		}
-	}
-	for _, v := range []string{"", "quick", "fixed", "bogus"} {
+// Simple logic matrix: stock TUNNEL_MODE (any spelling) is
+// ignored in every repo -- NODE_WS/switch/watchdog/thin boot
+// all follow the switch; only explicit switch-off and
+// OFFLINE/DISABLE_ARGO hard-off refuse.
+func TestReachTunnelModeIgnoredCoreMatrix(t *testing.T) {
+	for _, v := range []string{"off", "none", "disabled", "OFF", " Off ",
+		"", "quick", "fixed", "bogus"} {
 		s := reachTestState(t)
 		t.Setenv("TUNNEL_MODE", v)
 		if reachTunnelModeOff(s) {
-			t.Fatalf("TUNNEL_MODE=%q wrongly recognised as soft off", v)
+			t.Fatalf("TUNNEL_MODE=%q still recognised as soft off", v)
 		}
 	}
-	// NODE_WS=on must not start it under the soft off.
+	// NODE_WS=on starts it under stock mode=off.
 	s := reachTestState(t)
 	t.Setenv("TUNNEL_MODE", "off")
 	t.Setenv("NODE_WS", "on")
@@ -777,12 +769,11 @@ func TestReachTunnelModeOffCoreMatrix(t *testing.T) {
 			starts++
 		}
 	}
-	if f := s.applyForm(true); f.wantConnector || f.role != roleOff || starts != 0 {
-		t.Fatalf("ws-on under TUNNEL_MODE=off: form=%+v starts=%d", f, starts)
+	if f := s.applyForm(true); !f.wantConnector || f.role == roleOff {
+		t.Fatalf("ws-on under stock TUNNEL_MODE=off refused: form=%+v starts=%d", f, starts)
 	}
 	t.Setenv("NODE_WS", "")
-	// Watchdog must not re-assert on under soft off (pair: without
-	// the soft off the same watchdog does retry).
+	// Watchdog retries under stock mode=off exactly as without.
 	r.mu.Lock()
 	r.form = reachForm{role: rolePanelOnly, wantConnector: true}
 	r.formInit = true
@@ -790,52 +781,24 @@ func TestReachTunnelModeOffCoreMatrix(t *testing.T) {
 	r.connectorNextTry = time.Now().Add(-time.Minute)
 	r.mu.Unlock()
 	t.Setenv("LINK_FAIL", "download")
+	before := starts
 	s.connectorWatchdog()
-	if starts != 0 {
-		t.Fatal("watchdog restarted connector under TUNNEL_MODE=off")
+	if starts != before+1 {
+		t.Fatalf("watchdog under stock mode=off starts=%d, want retry", starts)
 	}
-	t.Setenv("TUNNEL_MODE", "")
-	s.connectorWatchdog()
-	if starts != 1 {
-		t.Fatalf("watchdog pair case starts=%d, want 1", starts)
-	}
-	// No override exists any more: soft off is simply off.
-	s2 := reachTestState(t)
-	t.Setenv("LINK_FAIL", "")
-	t.Setenv("TUNNEL_MODE", "off")
-	starts2 := 0
-	s2.reach().connectorFn = func(on bool) {
-		if on {
-			starts2++
-		}
-	}
-	if f := s2.applyForm(true); f.role != roleOff || f.runWS || starts2 != 0 {
-		t.Fatalf("soft off form: form=%+v starts=%d", f, starts2)
-	}
-	// Node toggle pair: off refuses, quick allows.
+	// Node toggle-on under stock mode=off enables; explicit
+	// switch-off still refuses (survival assertion kept).
 	s3 := reachTestState(t)
 	t.Setenv("TUNNEL_MODE", "off")
 	s3.applyRelayToggle(true, false)
 	s3.mu.RLock()
 	disabled := s3.disableArgo
 	s3.mu.RUnlock()
-	if !disabled {
-		t.Fatal("node toggle-on under TUNNEL_MODE=off enabled argo")
-	}
-	t.Setenv("TUNNEL_MODE", "quick")
-	s3.applyRelayToggle(true, false)
-	s3.mu.RLock()
-	disabled = s3.disableArgo
-	s3.mu.RUnlock()
 	if disabled {
-		t.Fatal("node toggle-on under TUNNEL_MODE=quick refused")
+		t.Fatal("node toggle-on under stock TUNNEL_MODE=off refused")
 	}
-	// Thin form (丙残口): the connector lives in-core, so the boot
-	// decision and netManager.apply must honour the soft off even
-	// when a tunnel-wanting signal coexists -- tunnelRequested()
-	// alone does not recognise TUNNEL_MODE. Paired cases: every
-	// off combination refuses initial+on+restart, the console
-	// panel-only override and plain TUNNEL_ENABLE=1 still start.
+	// Thin form: boot decision + netManager.apply follow the
+	// switch under stock mode=off; switch-off/hard-off refuse.
 	thin := func(env map[string]string) (*runtimeState, *netManager, *fakeNetPlugin) {
 		s := reachTestState(t)
 		for k, v := range env {
@@ -846,88 +809,53 @@ func TestReachTunnelModeOffCoreMatrix(t *testing.T) {
 		return s, m, fake
 	}
 	for name, env := range map[string]map[string]string{
-		"off alone":       {"TUNNEL_MODE": "off"},
 		"off+ENABLE=1":    {"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "1"},
 		"off+SECRET":      {"TUNNEL_MODE": "off", "TUNNEL_SECRET": "dummy"},
 		"off+PUBLIC_HOST": {"TUNNEL_MODE": "off", "PUBLIC_HOST": "node.example.test"},
+		"off+NODE_WS":     {"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "1", "NODE_WS": "on"},
+	} {
+		s, m, fake := thin(env)
+		if !s.connectorInitialStart() {
+			t.Fatalf("%s: thin initial decision refuses under stock mode=off", name)
+		}
+		m.apply("on")
+		if fake.started != 1 || !m.running {
+			t.Fatalf("%s: m.apply started=%d running=%v, want started", name, fake.started, m.running)
+		}
+		if got := os.Getenv("LINK_FAIL"); got == "off" {
+			t.Fatalf("%s: LINK_FAIL=off latched under stock mode=off", name)
+		}
+		m.apply("off")
+	}
+	// Stock mode=off alone (no switch/pair): nothing requested,
+	// nothing starts -- the switch still decides.
+	s0, m0, fake0 := thin(map[string]string{"TUNNEL_MODE": "off",
+		"TUNNEL_ENABLE": "", "TUNNEL_SECRET": "", "PUBLIC_HOST": ""})
+	if s0.tunnelRequested() {
+		// Build-default enable may legitimately request it;
+		// then initial start must agree, not refuse on mode.
+		if !s0.connectorInitialStart() {
+			t.Fatal("mode=off alone + build-default enable: initial refuses")
+		}
+	} else if s0.connectorInitialStart() {
+		t.Fatal("mode=off alone: initial starts without any switch request")
+	}
+	_ = m0
+	_ = fake0
+	// Explicit switch-off and hard-off still refuse everything.
+	for name, env := range map[string]map[string]string{
+		"enable=0": {"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "0", "NODE_WS": "on"},
+		"offline":  {"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "1", "OFFLINE_MODE": "1"},
 	} {
 		s, m, fake := thin(env)
 		if s.connectorInitialStart() {
-			t.Fatalf("%s: thin initial decision starts connector", name)
+			t.Fatalf("%s: thin initial starts against explicit/hard off", name)
 		}
 		m.apply("on")
 		m.apply("restart")
 		if fake.started != 0 || m.running {
 			t.Fatalf("%s: m.apply started=%d running=%v, want refused", name, fake.started, m.running)
 		}
-		if got := os.Getenv("LINK_FAIL"); got != "off" {
-			t.Fatalf("%s: LINK_FAIL=%q, want off", name, got)
-		}
-	}
-	// enable_argo build default: TUNNEL_ENABLE=1 compiled in, env
-	// silent, TUNNEL_MODE=off on top -- still refused.
-	func() {
-		prev, had := buildDefaultValue("TUNNEL_ENABLE")
-		setBuildDefault("TUNNEL_ENABLE", "1")
-		defer func() {
-			if had {
-				setBuildDefault("TUNNEL_ENABLE", prev)
-			} else {
-				setBuildDefault("TUNNEL_ENABLE", "")
-			}
-		}()
-		s, m, fake := thin(map[string]string{"TUNNEL_MODE": "off"})
-		// Premise: the compiled-in enable is visible to config.
-		// (Heying's tunnelRequested already vetoes TUNNEL_MODE=off;
-		// the soft gate is the second layer there, the only layer
-		// in xiaoying/daying.)
-		if s.getEnv("TUNNEL_ENABLE", "") != "1" {
-			t.Fatal("build-default TUNNEL_ENABLE=1 not visible (pair premise)")
-		}
-		if s.connectorInitialStart() {
-			t.Fatal("off+build-default ENABLE=1: thin initial starts")
-		}
-		m.apply("on")
-		if fake.started != 0 || m.running {
-			t.Fatal("off+build-default ENABLE=1: m.apply started")
-		}
-	}()
-	// Stale cached form wanting a connector must not resurrect it,
-	// and a running connector is stopped by on/restart under off.
-	s4, m4, fake4 := thin(map[string]string{"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "1"})
-	r4 := s4.reach()
-	r4.mu.Lock()
-	r4.form = reachForm{role: roleNodePanel, runWS: true, wantConnector: true}
-	r4.formInit = true
-	r4.mu.Unlock()
-	if s4.connectorInitialStart() {
-		t.Fatal("stale wantConnector form resurrects connector under off")
-	}
-	m4.plugin, m4.running = fake4, true
-	m4.apply("restart")
-	if fake4.started != 0 || fake4.stopped != 1 || m4.running {
-		t.Fatalf("running under off: started=%d stopped=%d running=%v",
-			fake4.started, fake4.stopped, m4.running)
-	}
-	// Pair: TUNNEL_ENABLE=1 without the off still starts.
-	s5, m5, fake5 := thin(map[string]string{"TUNNEL_ENABLE": "1"})
-	if !s5.connectorInitialStart() {
-		t.Fatal("ENABLE=1 pair case: thin initial refuses")
-	}
-	m5.apply("on")
-	if fake5.started != 1 || !m5.running {
-		t.Fatalf("ENABLE=1 pair case: started=%d running=%v", fake5.started, m5.running)
-	}
-	m5.apply("off")
-	// Soft off has no console override: initial refuses, apply
-	// refuses, even with NODE_WS=on.
-	s6, m6, fake6 := thin(map[string]string{"TUNNEL_MODE": "off", "TUNNEL_ENABLE": "1", "NODE_WS": "on"})
-	if s6.connectorInitialStart() {
-		t.Fatal("soft off + ws on: thin initial starts")
-	}
-	m6.apply("on")
-	if fake6.started != 0 || m6.running {
-		t.Fatalf("soft off apply: started=%d running=%v", fake6.started, m6.running)
 	}
 }
 
@@ -1295,15 +1223,18 @@ func TestReachActionHonestAsync(t *testing.T) {
 		body, err = os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
 		return err == nil && strings.HasPrefix(string(body), "restart")
 	})
-	// Plain soft off: WS restart honestly 409s, writes nothing.
+	// Stock TUNNEL_MODE=off is ignored: WS restart still works.
 	t.Setenv("TUNNEL_MODE", "off")
 	resp = post("action=restart&proto=ws")
-	if !strings.Contains(statusLine(resp), " 409 ") {
-		t.Fatalf("ws restart under soft off = %q, want 409", statusLine(resp))
+	if !strings.Contains(statusLine(resp), " 200 ") {
+		t.Fatalf("ws restart under stock mode=off = %q, want 200", statusLine(resp))
 	}
-	body2, err := os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
-	if err != nil || string(body2) != string(body) {
-		t.Fatalf("refused ws restart rewrote relay.want: %q -> %q", body, body2)
+	// Explicit switch-off: WS restart honestly 409s.
+	t.Setenv("TUNNEL_ENABLE", "0")
+	t.Setenv("NODE_WS", "off")
+	resp = post("action=restart&proto=ws")
+	if !strings.Contains(statusLine(resp), " 409 ") {
+		t.Fatalf("ws restart under explicit off = %q, want 409", statusLine(resp))
 	}
 }
 

@@ -976,56 +976,26 @@ func tunnelToken() string {
 }
 func tunnelDomain() string { return firstEnv("PUBLIC_HOST", "ARGO_DOMAIN") }
 
-// resolveTunnelStart applies TUNNEL_MODE at the execution layer
-// (G2: the mode was honoured by the panel/core decision but not
-// by the connector start itself, so quick+credential-pair still
-// ran fixed, fixed+no-pair still ran quick, and quick+orphan
-// token was refused). It returns the effective token/domain to
-// run with, or a dedicated refusal reason:
-//
-//	quick            ignore token and domain entirely: temporary
-//	                 tunnel, even with a complete pair or an
-//	                 orphan token configured.
-//	fixed            require the complete pair; an incomplete
-//	                 pair is refused, never degraded to quick:
-//	                 token-only "nodomain", domain-only
-//	                 "notoken", neither "nopair".
-//	off/none/disabled  refuse with "off": do not start.
-//	anything else    (empty, "on", unknown spellings) legacy
-//	                 inference from the pair: token+domain
-//	                 fixed, domain-only or neither quick, and
-//	                 an orphan token refused as "nodomain" --
-//	                 a named tunnel with no hostname can never
-//	                 publish an entry and would warm forever.
-//
-// The reason vocabulary is deliberately distinct from the
-// download/load/start failures the host records for a module it
-// could not fetch, map, or launch: these refusals are
-// configuration verdicts, and retrying the download cannot fix
-// them. start() latches the reason into cf_state/cf_lasterr.
+// resolveTunnelStart: simple logic (2026-12-16 user ruling).
+// The tunnel switch (caller) decides whether a tunnel runs;
+// TUNNEL_MODE is ignored. A complete credential pair
+// (token + non-temporary domain) runs fixed; anything else
+// (half pair, no pair, stock quick/fixed/off) runs quick.
+// It never refuses: refusal words nodomain/notoken/nopair/off
+// are legacy vocabulary only, for stale LINK_FAIL diagnosis.
 func resolveTunnelStart(mode, token, domain string) (string, string, string) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "quick":
-		return "", "", ""
-	case "fixed":
-		switch {
-		case token != "" && domain != "":
-			return token, domain, ""
-		case token != "":
-			return "", "", "nodomain"
-		case domain != "":
-			return "", "", "notoken"
-		default:
-			return "", "", "nopair"
-		}
-	case "off", "none", "disabled":
-		return "", "", "off"
-	default:
-		if token != "" && domain == "" {
-			return "", "", "nodomain"
-		}
+	// Simple logic (2026-12-16 user ruling): the tunnel switch
+	// decides whether a tunnel runs; a complete credential pair
+	// (token+domain) means fixed, anything else means quick
+	// temporary tunnel. TUNNEL_MODE quick/fixed no longer
+	// overrides the pair, and a half pair degrades to quick
+	// instead of refusing to start. The switch (caller) alone
+	// decides whether start is asked at all.
+	_ = mode
+	if token != "" && domain != "" && !strings.HasSuffix(strings.ToLower(strings.TrimSuffix(domain, ".")), ".trycloudflare.com") {
 		return token, domain, ""
 	}
+	return "", "", ""
 }
 
 // tunnelProtocol is the transport the connector should use.
@@ -1107,9 +1077,9 @@ func registerBuildInfoOnce() {
 
 // start runs the tunnel client inside the calling process.
 //
-// TUNNEL_MODE is resolved first (resolveTunnelStart): quick
-// ignores any configured pair, fixed requires the complete
-// pair, off refuses. Without an explicit mode the pair decides:
+// Simple logic (resolveTunnelStart): TUNNEL_MODE is ignored;
+// a complete credential pair decides fixed, anything else
+// (half pair included) degrades to quick:
 //
 //	fixed  a named tunnel. The connector runs `tunnel run` with TUNNEL_TOKEN in
 //	       the environment and never prints a hostname; the operator's public
@@ -1124,10 +1094,9 @@ func registerBuildInfoOnce() {
 var startPrevWait = 60 * time.Second
 
 // refuseStart records a configuration refusal and makes sure
-// no connector keeps running under a mode/configuration that
-// no longer permits it: a start asked under TUNNEL_MODE=off,
-// or with a fixed pair that has since been broken, must not
-// leave the previous connector publishing behind the refusal.
+// no connector keeps running under a configuration that no
+// longer permits it. Simple logic no longer produces config
+// refusals from resolveTunnelStart; kept for stale callers.
 // cf_stop also latches any in-flight start, so a concurrent
 // start that resolved the old configuration aborts instead of
 // resurrecting the connector. The reason is latched for
@@ -1147,11 +1116,9 @@ func refuseStart(reason string) int {
 
 func start(localURL string) int {
 	proto := tunnelProtocol()
-	// TUNNEL_MODE is read here, at the execution layer, not
-	// only by the panel/core decision that asked for a start:
-	// a caller that still asks (watchdog adopt, stale intent,
-	// classic launcher) must not resurrect a fixed tunnel
-	// under quick/off or degrade fixed to quick (G2).
+	// TUNNEL_MODE is passed through but ignored by
+	// resolveTunnelStart: the caller's switch decision plus
+	// the credential pair alone decide fixed vs quick.
 	token, domain, refuse := resolveTunnelStart(
 		getenvAny("TUNNEL_MODE"), tunnelToken(), tunnelDomain())
 	if refuse != "" {

@@ -371,9 +371,9 @@ func TestAuditLogScrubBoundaries(t *testing.T) {
 	}
 }
 
-// P1-5/P1-6 (heying): OFFLINE beats TUNNEL_MODE=quick in display;
-// an illegal env combination does not block unrelated saves, but
-// touching the combination still rejects.
+// P1-5/P1-6 (heying): OFFLINE hard-off beats the switch;
+// simple logic: stock TUNNEL_MODE is ignored, fixed half-pair
+// degrades to quick and blocks no save.
 func TestAuditHeyingOfflineAndValidateTouched(t *testing.T) {
 	// TUNNEL_MODE 三仓都有，合影专属字段是 DISGUISE。
 	hasDisguise := false
@@ -387,29 +387,28 @@ func TestAuditHeyingOfflineAndValidateTouched(t *testing.T) {
 	}
 	s := reachTestState(t)
 	t.Setenv("TUNNEL_MODE", "quick")
+	t.Setenv("TUNNEL_ENABLE", "1")
 	t.Setenv("OFFLINE_MODE", "1")
 	if s.tunnelRequested() {
-		t.Fatal("OFFLINE must beat TUNNEL_MODE=quick")
+		t.Fatal("OFFLINE must beat the tunnel switch")
 	}
-	// hunt9 team05: the saved/derived switch stays visible
-	// under OFFLINE (form note says hard-off wins now, the
-	// switch applies when offline lifts); hiding it as 0
-	// made TUNNEL_MODE=quick latent and unclearable there.
+	// The saved switch stays visible under OFFLINE (hard-off
+	// wins now, switch applies when offline lifts).
 	for _, f := range adminFields("secret") {
 		if f.key == "TUNNEL_ENABLE" && s.adminFieldCurrent(f) != "1" {
-			t.Fatal("latent relay switch hidden under OFFLINE")
+			t.Fatal("saved relay switch hidden under OFFLINE")
 		}
 	}
 	t.Setenv("OFFLINE_MODE", "")
-	t.Setenv("TUNNEL_MODE", "fixed") // illegal: no secret/host pair
+	t.Setenv("TUNNEL_MODE", "fixed") // half pair: degrades to quick
 	form := browserForm(s, "secret")
 	form["NOTIFY_NAME"] = []string{"x"}
 	if _, err := s.adminSave("secret", form); err != nil {
-		t.Fatalf("unrelated save blocked by env combination: %v", err)
+		t.Fatalf("unrelated save blocked by stock mode: %v", err)
 	}
 	form = browserForm(s, "secret")
 	form["DISGUISE"] = []string{"webhook"}
-	if _, err := s.adminSave("secret", form); err == nil {
-		t.Fatal("touching the illegal combination was accepted")
+	if _, err := s.adminSave("secret", form); err != nil {
+		t.Fatalf("touching save blocked by stock fixed half-pair: %v", err)
 	}
 }

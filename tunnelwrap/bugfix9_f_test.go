@@ -1,11 +1,10 @@
 package main
 
-// fix9 F 组隧道侧回归钉（G2）：令牌别名序与核心对齐
-// （TUNNEL_SECRET > ARGO_AUTH > TUNNEL_TOKEN）、TUNNEL_MODE
-// 在执行层被遵守（quick 忽略凭据对/落单令牌、fixed 无完整
-// 对拒绝、off/none/disabled 不启动）、落单/不完整对拒绝
-// reason 专用化（nodomain/notoken/nopair/off，与下载/加载
-// 失败区分，经 cf_state + cf_lasterr 暴露）。
+// fix9 F 组隧道侧回归钉（G2）+ 简单逻辑（2026-12-16 用户
+// 裁定）：令牌别名序与核心对齐（TUNNEL_SECRET > ARGO_AUTH >
+// TUNNEL_TOKEN）；开关决定起不起隧道，TUNNEL_MODE 被忽略，
+// 成对凭据+域名=固定，否则（含半对）降级临时，永不因
+// 模式/半对拒绝启动。
 
 import (
 	"strings"
@@ -92,28 +91,27 @@ func TestBugfix9FResolveTunnelStart(t *testing.T) {
 		wantDomain          string
 		wantRefuse          string
 	}{
-		// quick ignores pair and orphan alike.
-		{"quick", "tok", "fixed.example.test", "", "", ""},
-		{"QUICK", "tok", "", "", "", ""},
-		{" quick ", "", "fixed.example.test", "", "", ""},
-		{"quick", "", "", "", "", ""},
-		// fixed requires the complete pair, never degrades.
+		// Complete pair = fixed, whatever the stock mode says.
+		{"quick", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
 		{"fixed", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
-		{"fixed", "tok", "", "", "", "nodomain"},
-		{"fixed", "", "fixed.example.test", "", "", "notoken"},
-		{"fixed", "", "", "", "", "nopair"},
-		// off spellings refuse.
-		{"off", "tok", "fixed.example.test", "", "", "off"},
-		{"none", "", "", "", "", "off"},
-		{"disabled", "tok", "", "", "", "off"},
-		{" Off ", "", "", "", "", "off"},
-		// Legacy inference without an explicit mode.
+		{"off", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
 		{"", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
-		{"", "tok", "", "", "", "nodomain"},
-		{"", "", "fixed.example.test", "", "fixed.example.test", ""},
-		{"", "", "", "", "", ""},
 		{"on", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
-		{"bogus", "tok", "", "", "", "nodomain"},
+		{"bogus", "tok", "fixed.example.test", "tok", "fixed.example.test", ""},
+		// Half pair / no pair = quick, never a refusal.
+		{"fixed", "tok", "", "", "", ""},
+		{"fixed", "", "fixed.example.test", "", "", ""},
+		{"fixed", "", "", "", "", ""},
+		{"quick", "tok", "", "", "", ""},
+		{" QUICK ", "", "fixed.example.test", "", "", ""},
+		{"none", "", "", "", "", ""},
+		{"disabled", "tok", "", "", "", ""},
+		{" Off ", "", "", "", "", ""},
+		{"", "tok", "", "", "", ""},
+		{"", "", "fixed.example.test", "", "", ""},
+		{"", "", "", "", "", ""},
+		// A temporary hostname is not a fixed pair half.
+		{"fixed", "tok", "abc.trycloudflare.com", "", "", ""},
 	}
 	for _, c := range cases {
 		tok, dom, refuse := resolveTunnelStart(c.mode, c.token, c.domain)
@@ -125,9 +123,9 @@ func TestBugfix9FResolveTunnelStart(t *testing.T) {
 	}
 }
 
-// G2-2: quick+pair and quick+orphan both run temporary;
-// legacy domain-only also degrades to quick, not refusal.
-func TestBugfix9FQuickIgnoresPairAndOrphan(t *testing.T) {
+// Simple logic: stock mode=quick + complete pair runs FIXED
+// (pair decides); orphan token / domain-only run quick.
+func TestBugfix9FPairMeansFixedModeIgnored(t *testing.T) {
 	resetStartStateForTest(t)
 	_, captured := bugfix9Stub(t)
 
@@ -138,23 +136,23 @@ func TestBugfix9FQuickIgnoresPairAndOrphan(t *testing.T) {
 		t.Fatalf("quick+pair start rc=%d, want 0", rc)
 	}
 	c := bugfix9WaitCapture(t, captured)
-	if !bugfix9ArgsContain(c.args, "--url") || bugfix9ArgsContain(c.args, "run") {
-		t.Fatalf("quick+pair args=%v, want --url quick tunnel, no run", c.args)
+	if !bugfix9ArgsContain(c.args, "run") || bugfix9ArgsContain(c.args, "--url") {
+		t.Fatalf("quick+pair args=%v, want tunnel run (fixed), no --url", c.args)
 	}
-	if c.tokenEnv == "pair-dummy" {
-		t.Fatal("quick+pair published the fixed token into TUNNEL_TOKEN")
+	if c.tokenEnv != "pair-dummy" {
+		t.Fatal("quick+pair did not publish the fixed token into TUNNEL_TOKEN")
 	}
 	hostMu.Lock()
 	preset := hostname
 	hostMu.Unlock()
-	if preset != "" {
-		t.Fatalf("quick+pair preset hostname=%q, want none (temporary name pending)", preset)
+	if preset != "fixed.example.test" {
+		t.Fatalf("quick+pair preset hostname=%q, want configured fixed domain", preset)
 	}
 	if rc := cf_stop(); rc != 0 {
 		t.Fatalf("cf_stop rc=%d", rc)
 	}
 
-	// Quick with an orphan token: previously refused.
+	// Orphan token (half pair): degrades to quick.
 	t.Setenv("PUBLIC_HOST", "")
 	if rc := start("http://127.0.0.1:3000"); rc != 0 {
 		t.Fatalf("quick+orphan-token start rc=%d, want 0", rc)
@@ -170,6 +168,7 @@ func TestBugfix9FQuickIgnoresPairAndOrphan(t *testing.T) {
 	// Legacy (no mode) domain-only: quick, not refused.
 	t.Setenv("TUNNEL_MODE", "")
 	t.Setenv("TUNNEL_SECRET", "")
+	t.Setenv("TUNNEL_TOKEN", "") // published by the fixed start above
 	t.Setenv("PUBLIC_HOST", "fixed.example.test")
 	if rc := start("http://127.0.0.1:3000"); rc != 0 {
 		t.Fatalf("legacy domain-only start rc=%d, want 0", rc)
@@ -183,51 +182,45 @@ func TestBugfix9FQuickIgnoresPairAndOrphan(t *testing.T) {
 	}
 }
 
-// G2-2/3: fixed without the complete pair is refused with a
-// dedicated reason in both cf_state and cf_lasterr, and the
-// connector never launches.
-func TestBugfix9FFixedIncompleteRefused(t *testing.T) {
+// Simple logic: fixed with a half/no pair degrades to a
+// quick tunnel and launches; no refusal word is latched.
+func TestBugfix9FHalfPairDegradesToQuick(t *testing.T) {
 	resetStartStateForTest(t)
-	calls, _ := bugfix9Stub(t)
+	calls, captured := bugfix9Stub(t)
 	t.Setenv("TUNNEL_MODE", "fixed")
-
-	cases := []struct {
-		token, domain, want string
-	}{
-		{"tok-dummy", "", "nodomain"},
-		{"", "fixed.example.test", "notoken"},
-		{"", "", "nopair"},
+	cases := []struct{ token, domain string }{
+		{"tok-dummy", ""},
+		{"", "fixed.example.test"},
+		{"", ""},
 	}
 	for _, c := range cases {
 		t.Setenv("TUNNEL_SECRET", c.token)
 		t.Setenv("PUBLIC_HOST", c.domain)
-		if rc := start("http://127.0.0.1:3000"); rc != 1 {
-			t.Fatalf("fixed token=%q domain=%q rc=%d, want refusal",
-				c.token, c.domain, rc)
+		if rc := start("http://127.0.0.1:3000"); rc != 0 {
+			t.Fatalf("fixed half-pair start rc=%d, want quick start", rc)
 		}
-		if got := state(); got != c.want {
-			t.Fatalf("fixed token=%q domain=%q state=%q, want %q",
-				c.token, c.domain, got, c.want)
+		got := bugfix9WaitCapture(t, captured)
+		if !bugfix9ArgsContain(got.args, "--url") || bugfix9ArgsContain(got.args, "run") {
+			t.Fatalf("fixed half-pair args=%v, want --url quick tunnel", got.args)
 		}
-		if got := bugfix9LastErr(); got != c.want {
-			t.Fatalf("fixed token=%q domain=%q lastErr=%q, want %q",
-				c.token, c.domain, got, c.want)
+		for _, word := range []string{"nodomain", "notoken", "nopair", "off"} {
+			if state() == word || bugfix9LastErr() == word {
+				t.Fatalf("half-pair latched refusal %q", word)
+			}
 		}
-		// The caller's cleanup cf_stop must not erase the
-		// diagnosis.
-		_ = cf_stop()
-		if got := state(); got != c.want {
-			t.Fatalf("state after cleanup cf_stop=%q, want %q preserved", got, c.want)
+		if rc := cf_stop(); rc != 0 {
+			t.Fatalf("cf_stop rc=%d", rc)
 		}
 	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("connector launched %d times under fixed-incomplete refusal", n)
+	if n := calls.Load(); n != int32(len(cases)) {
+		t.Fatalf("connector launches=%d, want %d quick starts", n, len(cases))
 	}
 }
 
-// G2-2: off/none/disabled never start, and a start asked
-// under off stops a connector that is already running.
-func TestBugfix9FOffRefusesAndStopsRunning(t *testing.T) {
+// Simple logic: stock TUNNEL_MODE=off/none/disabled does not
+// override the switch -- a start asked (switch on) runs, pair
+// = fixed; dropping the pair restarts as quick.
+func TestBugfix9FModeOffIgnoredSwitchDecides(t *testing.T) {
 	resetStartStateForTest(t)
 	calls, captured := bugfix9Stub(t)
 	t.Setenv("TUNNEL_SECRET", "pair-dummy")
@@ -235,42 +228,33 @@ func TestBugfix9FOffRefusesAndStopsRunning(t *testing.T) {
 
 	for _, mode := range []string{"off", "none", "disabled", "Off"} {
 		t.Setenv("TUNNEL_MODE", mode)
-		if rc := start("http://127.0.0.1:3000"); rc != 1 {
-			t.Fatalf("TUNNEL_MODE=%s start rc=%d, want refusal", mode, rc)
+		if rc := start("http://127.0.0.1:3000"); rc != 0 {
+			t.Fatalf("TUNNEL_MODE=%s start rc=%d, want start (mode ignored)", mode, rc)
 		}
-		if got := state(); got != "off" {
-			t.Fatalf("TUNNEL_MODE=%s state=%q, want off", mode, got)
-		}
-		if got := bugfix9LastErr(); got != "off" {
-			t.Fatalf("TUNNEL_MODE=%s lastErr=%q, want off", mode, got)
+		if state() == "off" || bugfix9LastErr() == "off" {
+			t.Fatalf("TUNNEL_MODE=%s latched off refusal", mode)
 		}
 	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("connector launched %d times under off", n)
-	}
-
-	// Running connector + mode flips to off + a stale start
-	// ask: refusal stops the old connector.
-	t.Setenv("TUNNEL_MODE", "quick")
-	if rc := start("http://127.0.0.1:3000"); rc != 0 {
-		t.Fatalf("quick start rc=%d", rc)
-	}
-	_ = bugfix9WaitCapture(t, captured)
-	t.Setenv("TUNNEL_MODE", "off")
-	if rc := start("http://127.0.0.1:3000"); rc != 1 {
-		t.Fatalf("off start over running rc=%d, want refusal", rc)
-	}
-	mu.Lock()
-	stillRunning := running
-	mu.Unlock()
-	if stillRunning {
-		t.Fatal("connector still running after off refusal")
-	}
-	if got := state(); got != "off" {
-		t.Fatalf("state after off refusal=%q, want off", got)
+	c := bugfix9WaitCapture(t, captured)
+	if !bugfix9ArgsContain(c.args, "run") {
+		t.Fatalf("mode=off+pair args=%v, want tunnel run (fixed)", c.args)
 	}
 	if n := calls.Load(); n != 1 {
-		t.Fatalf("connector launches=%d, want 1 (off launched nothing)", n)
+		t.Fatalf("connector launches=%d, want 1 (same config adopted)", n)
+	}
+	// Pair dropped under mode=off: restart in place as quick.
+	t.Setenv("TUNNEL_SECRET", "")
+	t.Setenv("PUBLIC_HOST", "")
+	t.Setenv("TUNNEL_MODE", "off")
+	if rc := start("http://127.0.0.1:3000"); rc != 0 {
+		t.Fatalf("mode=off no-pair start rc=%d, want quick start", rc)
+	}
+	c = bugfix9WaitCapture(t, captured)
+	if !bugfix9ArgsContain(c.args, "--url") {
+		t.Fatalf("mode=off no-pair args=%v, want --url quick tunnel", c.args)
+	}
+	if rc := cf_stop(); rc != 0 {
+		t.Fatalf("cf_stop rc=%d", rc)
 	}
 }
 
@@ -308,10 +292,10 @@ func TestBugfix9FFixedPairUsesNewSecretOverStaleToken(t *testing.T) {
 	}
 }
 
-// Quick adopt: a pair appearing in the environ while mode
-// stays quick is not a configuration change -- the running
-// temporary connector is adopted, not churned into fixed.
-func TestBugfix9FQuickAdoptIgnoresPairAppearance(t *testing.T) {
+// Simple logic: a complete pair appearing while a quick
+// connector runs is a configuration change -- restart in
+// place as fixed, whatever the stock mode says.
+func TestBugfix9FPairAppearanceRestartsFixed(t *testing.T) {
 	resetStartStateForTest(t)
 	calls, captured := bugfix9Stub(t)
 	t.Setenv("TUNNEL_MODE", "quick")
@@ -322,10 +306,14 @@ func TestBugfix9FQuickAdoptIgnoresPairAppearance(t *testing.T) {
 	t.Setenv("TUNNEL_SECRET", "pair-dummy")
 	t.Setenv("PUBLIC_HOST", "fixed.example.test")
 	if rc := start("http://127.0.0.1:3000"); rc != 0 {
-		t.Fatalf("quick adopt start rc=%d, want 0", rc)
+		t.Fatalf("pair-appearance start rc=%d, want 0", rc)
 	}
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("quick adopt churned connector: launches=%d, want 1", n)
+	c := bugfix9WaitCapture(t, captured)
+	if !bugfix9ArgsContain(c.args, "run") || bugfix9ArgsContain(c.args, "--url") {
+		t.Fatalf("pair-appearance args=%v, want tunnel run (fixed)", c.args)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("pair appearance launches=%d, want 2 (restart to fixed)", n)
 	}
 	if rc := cf_stop(); rc != 0 {
 		t.Fatalf("cf_stop rc=%d", rc)
