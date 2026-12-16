@@ -105,9 +105,19 @@ func TestMediaDefaultOnAndSign(t *testing.T) {
 	if !s.mediaVerify("entry", "desk", u.Query().Get("sig"), exp2) {
 		t.Fatal("division card entry sig does not verify")
 	}
+	// New scope: the desk list is public without login, but
+	// adding items and revoking entry links stay operator-only
+	// and still answer 404 without a session.
 	resp = driftRespond(t, s, "GET", "/media/desk", "192.0.2.40:1", nil, "")
-	if !strings.Contains(resp, "404") {
-		t.Fatal("desk without auth not 404")
+	if !strings.HasPrefix(resp, "HTTP/1.1 200") {
+		t.Fatalf("desk without auth not public 200: %.80q", resp)
+	}
+	for _, path := range []string{"/media/add", "/media/entry/rotate"} {
+		resp = driftRespond(t, s, "POST", path, "192.0.2.40:1", nil,
+			"csrf=x&url=https%3A%2F%2Fexample.com%2Fx.mp4")
+		if !strings.HasPrefix(resp, "HTTP/1.1 404") {
+			t.Fatalf("POST %s without auth not 404: %.80q", path, resp)
+		}
 	}
 }
 
@@ -182,10 +192,18 @@ func TestVisibleFacesNavAndSpectate(t *testing.T) {
 			t.Errorf("media face leaks %q", banned)
 		}
 	}
-	// Desk stays gated without a session/entry cookie.
+	// The desk list is public without a session/entry cookie;
+	// add/rotate POSTs stay operator-only (404 without auth).
 	desk := driftRespond(t, s, "GET", "/media/desk", "192.0.2.41:1", nil, "")
-	if !strings.Contains(desk, "404") {
-		t.Fatal("desk without auth not 404")
+	if !strings.HasPrefix(desk, "HTTP/1.1 200") {
+		t.Fatalf("desk without auth not public 200: %.80q", desk)
+	}
+	for _, path := range []string{"/media/add", "/media/entry/rotate"} {
+		resp := driftRespond(t, s, "POST", path, "192.0.2.41:1", nil,
+			"csrf=x&url=https%3A%2F%2Fexample.com%2Fx.mp4")
+		if !strings.HasPrefix(resp, "HTTP/1.1 404") {
+			t.Fatalf("POST %s without auth not 404: %.80q", path, resp)
+		}
 	}
 	page := driftRespond(t, s, "GET", "/spectate", "192.0.2.41:1", nil, "")
 	if !strings.Contains(page, "Driftline spectate") ||

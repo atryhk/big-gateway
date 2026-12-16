@@ -15,6 +15,7 @@ package main
 // manual NODE_HOST > panel allocation > egress candidate.
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -540,6 +541,20 @@ type reachState struct {
 	stopped bool
 	loopGen int
 
+	// Deferred connector drive (tunnel-origin console save):
+	// while driveDeferred is set, driveConnector records the
+	// relay.want action it would have written instead of
+	// writing it, so the save response can flush through the
+	// connector before the signal stops/restarts that same
+	// connector (self-cut 502). drivePendingGen invalidates
+	// timers from superseded saves; a newer deferred save
+	// inherits the pending action and reschedules it after
+	// its own response, a synchronous save that drives the
+	// connector cancels it outright.
+	driveDeferred      bool
+	drivePendingAction string // "", "off", "on", "restart"
+	drivePendingGen    uint64
+
 	// test seams
 	nowFn              func() time.Time
 	connectorFn        func(on bool)
@@ -754,12 +769,39 @@ func (s *runtimeState) recordRebuildSuccess() {
 // superseded loop to pick up, not queued behind the build
 // it supersedes -- holding the lock across the build
 // deadlocked exactly that path.
+// rebuildOutcome is what one applyForm's engine rebuild
+// actually did, so a console save can answer honestly
+// instead of saved=1 over a failed/queued build.
+type rebuildOutcome int
+
+const (
+	rebuildNone rebuildOutcome = iota
+	rebuildOK
+	rebuildFailed
+	rebuildQueued
+)
+
 func (s *runtimeState) applyForm(manual bool) reachForm {
+	f, _ := s.applyFormOutcome(manual)
+	return f
+}
+
+func (s *runtimeState) applyFormOutcome(manual bool) (reachForm, rebuildOutcome) {
+	return s.applyFormOutcomeHeal(manual, false)
+}
+
+// applyFormOutcomeHeal is applyFormOutcome with the manual
+// connector heal optionally suppressed: a console save that
+// already signalled the connector itself (toggle on,
+// credential restart, hard-off release) still re-applies the
+// form, but must not signal a second on/restart for the same
+// press.
+func (s *runtimeState) applyFormOutcomeHeal(manual bool, suppressHeal bool) (reachForm, rebuildOutcome) {
 	if s.reachStopped() {
 		// rt1 latch: a late console save / watchdog apply must
 		// not drive the connector or rebuild behind a stopped
 		// runtime (driveConnector had no stopped check).
-		return s.currentForm()
+		return s.currentForm(), rebuildNone
 	}
 	r := s.reach()
 	r.formApplyMu.Lock()
@@ -767,7 +809,7 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 		// Queued behind formApplyMu while rt1 latched: the
 		// entry check above already passed (team19 P2-2).
 		r.formApplyMu.Unlock()
-		return s.currentForm()
+		return s.currentForm(), rebuildNone
 	}
 	in := s.currentFormInput()
 	f := deriveForm(in)
@@ -811,17 +853,38 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 	// nothing because the launcher-owned connector never set
 	// started -- the old token/domain stayed online behind a
 	// roleOff tunnel gate that lets everything through.
-	s.driveConnector(f, in, pairCleared)
+	s.driveConnector(f, in, pairCleared, manual, suppressHeal)
 	// A hot settings change that does not move the form
 	// (heying CHANNEL_*/DIRECT_ENABLE with nodes already
 	// off) still changes the inbound set; if its rebuild
 	// was dropped behind a busy claim, rebuild here and
 	// in the periodic reconcile instead of dropping it.
+	//
+	// The WS leg compares EFFECTIVE inbounds, not the raw
+	// runWS flag: in-ws is only built while the connector
+	// is confirmed up (syncArgoInboundLive), so flipping
+	// NODE_WS while the tunnel is down changes no inbound
+	// and must not rebuild the whole engine; the lazy
+	// inbound build in refreshSubscription adds in-ws
+	// when the connector actually connects. Against a
+	// built engine the actual liveWS is the baseline;
+	// before any build, the previous form's effective WS
+	// under current tunnel facts is.
+	r.mu.Lock()
+	engineBuilt, liveWS := r.engineBuilt, r.liveWS
+	r.mu.Unlock()
+	effWS := s.effectiveWSInbound(f)
+	prevEffWS := s.effectiveWSInbound(prev)
+	if engineBuilt {
+		prevEffWS = liveWS
+	}
 	rebuild := s.engineSettingsStale() ||
 		changed && (!hadPrev || prev.runTCP != f.runTCP ||
-			prev.runUDP != f.runUDP || prev.runWS != f.runWS)
+			prev.runUDP != f.runUDP || prevEffWS != effWS) ||
+		engineBuilt && prevEffWS != effWS
 	r.formApplyMu.Unlock()
 
+	outcome := rebuildNone
 	if rebuild {
 		// HY2 taking the UDP port back: release the
 		// standalone heartbeat socket before the engine
@@ -834,13 +897,27 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 		if f.runUDP {
 			s.stopUDPHeartbeat()
 		}
-		s.rebuildEngineDesired(prev, gen, in)
+		outcome = s.rebuildEngineDesired(prev, gen, in)
 	}
 	if changed {
 		go s.refreshSubscription()
 	}
 	s.syncUDPHeartbeat()
-	return f
+	return f, outcome
+}
+
+// effectiveWSInbound reports whether form f's WS node would
+// actually be built as an engine inbound right now: runWS
+// alone builds nothing until the connector is confirmed up
+// and not disabled (mirrors syncArgoInboundLive + the
+// startEmbeddedEngine argoLive gate).
+func (s *runtimeState) effectiveWSInbound(f reachForm) bool {
+	if !f.runWS {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tunnelUp && !s.disableArgo
 }
 
 // engineSettingsStale reports whether the running engine was
@@ -864,7 +941,132 @@ func (s *runtimeState) engineSettingsStale() bool {
 // invert the operator's switch with no self-heal.
 var relayDecisionMu sync.Mutex
 
-func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleared bool) {
+// --- deferred connector drive (response-first save) ---
+
+// beginDeferredConnectorDrive opens a deferral window for
+// one tunnel-origin console save and returns its
+// generation. A pending action from an earlier save is
+// inherited, not dropped: this save's timer (scheduled
+// after its own response flushes) becomes the one that
+// executes it, and the earlier timer is invalidated by
+// the generation bump so it cannot fire mid-save and cut
+// this save's response.
+func (s *runtimeState) beginDeferredConnectorDrive() uint64 {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.drivePendingGen++
+	r.driveDeferred = true
+	return r.drivePendingGen
+}
+
+// recordDeferredConnectorDrive merges one relay.want action
+// into the pending slot. Restart dominates (it also starts
+// a stopped connector); otherwise the latest specific
+// action wins. Returns false when no deferral window is
+// open and the caller must drive synchronously.
+func (s *runtimeState) recordDeferredConnectorDrive(action string) bool {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.driveDeferred {
+		return false
+	}
+	if action == "restart" || r.drivePendingAction != "restart" {
+		r.drivePendingAction = action
+	}
+	return true
+}
+
+// pendingDeferredConnectorDrive reports the recorded action
+// ("" = nothing will be signalled) without consuming it.
+func (s *runtimeState) pendingDeferredConnectorDrive() string {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.drivePendingAction
+}
+
+// cancelDeferredConnectorDrive drops any pending action and
+// closes the window: a synchronous save that is about to
+// drive the connector itself has taken over the final
+// state, and the older timer must not re-drive afterwards.
+func (s *runtimeState) cancelDeferredConnectorDrive() {
+	r := s.reach()
+	r.mu.Lock()
+	r.drivePendingGen++
+	r.driveDeferred = false
+	r.drivePendingAction = ""
+	r.mu.Unlock()
+}
+
+// executeDeferredConnectorDrive runs one deferred action
+// after the save response has flushed. The action is
+// revalidated against current settings: an intervening
+// change that was not itself a driving save (environment
+// flip, reconcile) must not be inverted by a stale
+// recorded action, while a recorded restart still
+// restarts onto the newest credentials.
+func (s *runtimeState) executeDeferredConnectorDrive(gen uint64) {
+	r := s.reach()
+	r.mu.Lock()
+	if r.drivePendingGen != gen || !r.driveDeferred {
+		r.mu.Unlock()
+		return // superseded or already taken over
+	}
+	action := r.drivePendingAction
+	r.driveDeferred = false
+	r.drivePendingAction = ""
+	r.mu.Unlock()
+	if action == "" {
+		return
+	}
+	in := s.currentFormInput()
+	f := deriveForm(in)
+	switch {
+	case in.intent.offline || in.intent.explicitOff || !f.wantConnector:
+		s.applyRelayToggle(false, false)
+	case action == "restart":
+		s.applyRelayToggle(true, true)
+	default: // "on", or a stale "off" the settings no longer ask for
+		s.applyRelayToggle(true, false)
+	}
+}
+
+// manualConnectorRestartReason reports whether a LINK_FAIL
+// verdict earns a connector restart on a manual save/apply:
+// warming that never connected, stopped/download/refused,
+// and every hard failure (arch/libc/noexec/cpu/manifest/
+// load/start). The watchdog retries some of these on a long
+// ladder and terminal hard failures never; an operator
+// pressing 应用/保存 is the rescue either way, and used to
+// signal nothing at all for every reason except off.
+// Empty/unknown verdicts keep the watchdog's warming clock
+// (no verdict, no bounce), and off keeps its "on" heal.
+func manualConnectorRestartReason(reason string) bool {
+	return reason == "warming" ||
+		(hardLinkFailure(reason) && reason != "off")
+}
+
+// connectorHealSignalReason reports whether a manual apply
+// in this verdict state signals the connector at all (the
+// off "on" heal or a restart heal). adminSave uses it to
+// decide whether a synchronous heal save takes over from a
+// pending deferred signal.
+func connectorHealSignalReason(reason string) bool {
+	return reason == "off" || manualConnectorRestartReason(reason)
+}
+
+// driveConnector drives the connector toward form f.
+// manual marks an operator-initiated apply (console save /
+// node apply): it may force the LINK_FAIL=off heal below
+// immediately instead of waiting out the watchdog ladder,
+// and it restarts a warming/stopped/hard-failed connector
+// instead of leaving the press without any signal.
+// suppressHeal marks a save that already signalled the
+// connector itself, so the form re-apply does not signal
+// twice for one press.
+func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleared bool, manual bool, suppressHeal bool) {
 	relayDecisionMu.Lock()
 	defer relayDecisionMu.Unlock()
 	if s.reachStopped() && !in.intent.offline && !in.intent.explicitOff {
@@ -876,6 +1078,16 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 	actionHook := r.connectorActionFn
 	r.mu.Unlock()
 	drive := func(action string) {
+		// Response-first window (tunnel-origin save): record
+		// the signal instead of writing it, so it cannot
+		// stop/restart the connector carrying this save's
+		// own response. Bookkeeping in the caller still
+		// runs synchronously; only the relay.want write
+		// (and the disableArgo clear that pairs with an
+		// on/restart) waits for the deferred executor.
+		if s.recordDeferredConnectorDrive(action) {
+			return
+		}
 		if actionHook != nil {
 			actionHook(action)
 			return
@@ -890,6 +1102,84 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 			s.mu.Unlock()
 		}
 		s.writeRelayWant(action)
+	}
+	// healOff re-asserts a LINK_FAIL=off verdict: the form wants a
+	// connector, nothing hard-off forbids it, yet the
+	// launcher verdict says off (stale off from an earlier
+	// toggle, a low-memory skip, a dead connector). The
+	// requested branch used to early-return as
+	// launcher-owned and the NODE_WS branch was gated by
+	// the started flag, so pressing 应用 did nothing and
+	// the card sat at 等连接器连通 forever. Re-assert "on"
+	// on the watchdog ladder; a manual apply forces it now
+	// but still arms the ladder so the watchdog does not
+	// immediately duplicate the signal.
+	healOff := func() {
+		if suppressHeal || s.linkFailure() != "off" {
+			return
+		}
+		r.mu.Lock()
+		now := r.now()
+		if !manual && now.Before(r.connectorNextTry) {
+			r.mu.Unlock()
+			return
+		}
+		r.connectorAttempt++
+		r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
+		r.started = true
+		r.connectorMayRun = true
+		r.mu.Unlock()
+		s.republishConfiguredFixedHost()
+		drive("on")
+	}
+	// healRestart is the manual-press rescue for the other
+	// dead verdicts: warming with no live tunnel, stopped,
+	// download, refused and the hard failures. "restart",
+	// not "on": stopped is also the wedged shape (connector
+	// process still running, hostname gone) where a classic
+	// launcher's "on" early-returns on its running flag, and
+	// for a connector that is simply down restart is the
+	// same fresh start. Warming over a live tunnel is a
+	// registered link (the name was assigned), never bounced;
+	// a hard verdict outranks a stale tunnelUp flag. The
+	// ladder is armed like healOff so the watchdog does not
+	// immediately duplicate the signal -- refused keeps its
+	// long rung. The signal itself goes through drive(), so
+	// a tunnel-origin save still records it response-first
+	// and cannot cut its own answer.
+	healRestart := func() bool {
+		if !manual || suppressHeal {
+			return false
+		}
+		reason := s.linkFailure()
+		if !manualConnectorRestartReason(reason) {
+			return false
+		}
+		if reason == "warming" {
+			s.mu.RLock()
+			up := s.tunnelUp
+			s.mu.RUnlock()
+			if up {
+				return false
+			}
+		}
+		r.mu.Lock()
+		now := r.now()
+		r.connectorAttempt++
+		r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
+		if reason == "refused" &&
+			r.connectorNextTry.Before(now.Add(15*time.Minute)) {
+			r.connectorNextTry = now.Add(15 * time.Minute)
+		}
+		// Fresh registration clock: the restart just asked
+		// for is the new warming episode's start.
+		r.warmingSince = now
+		r.started = true
+		r.connectorMayRun = true
+		r.mu.Unlock()
+		s.republishConfiguredFixedHost()
+		drive("restart")
+		return true
 	}
 	if in.intent.offline || in.intent.explicitOff {
 		// Explicit off wins: write want-off once (double insurance
@@ -940,10 +1230,26 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 		}
 		if in.intent.requested {
 			// User-requested tunnel is owned by the
-			// launcher/thin manager; don't rewrite relay.want.
+			// launcher/thin manager; don't rewrite relay.want
+			// -- unless the verdict says the connector is
+			// dead (off, or a manual press over warming/
+			// stopped/hard failure) while the form wants it
+			// and no hard off forbids it: then nobody owns
+			// the restart and the tunnel stays dead until
+			// re-asserted.
+			if !healRestart() {
+				healOff()
+			}
 			return
 		}
 		// NODE_WS=on asked for the tunnel: start it ourselves.
+		// A manual press over a dead verdict restarts instead
+		// of "on" even on the first start we drive: the
+		// connector may be wedged behind a launcher that
+		// no-ops "on" while it believes it is running.
+		if healRestart() {
+			return
+		}
 		r.mu.Lock()
 		already := r.started
 		if !already {
@@ -953,6 +1259,11 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 		r.mu.Unlock()
 		if !already {
 			drive("on")
+		} else {
+			// Already started once, but the verdict fell
+			// back to off: the started flag alone used to
+			// make every later apply a no-op.
+			healOff()
 		}
 		return
 	}
@@ -984,9 +1295,14 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 	}
 }
 
-func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in reachFormInput) {
+// rebuildEngineDesired reports what the rebuild did:
+// rebuildOK/Failed when it ran synchronously under the
+// claim, rebuildQueued when the claim was busy and a
+// coalesced retry will build the latest form, rebuildNone
+// when there is no engine to rebuild (or rt1 latched).
+func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in reachFormInput) rebuildOutcome {
 	if s.reachStopped() {
-		return // rt1: never build an engine behind a stopped runtime
+		return rebuildNone // rt1: never build an engine behind a stopped runtime
 	}
 	r := s.reach()
 	r.mu.Lock()
@@ -1005,14 +1321,14 @@ func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in r
 		hasEngine := s.boxInst != nil
 		s.mu.RUnlock()
 		if !hasEngine {
-			return
+			return rebuildNone
 		}
 	}
 	if !s.claimArgoRebuild() {
 		r.mu.Lock()
 		if r.rebuildPending {
 			r.mu.Unlock()
-			return // one coalesced retry already queued; it builds latest
+			return rebuildQueued // one coalesced retry already queued; it builds latest
 		}
 		r.rebuildPending = true
 		r.mu.Unlock()
@@ -1040,9 +1356,12 @@ func (s *runtimeState) rebuildEngineDesired(prevForm reachForm, gen uint64, in r
 			}
 			s.rebuildExhausted(prevForm)
 		}()
-		return
+		return rebuildQueued
 	}
-	s.rebuildClaimed(prevForm, gen, in)
+	if err := s.rebuildClaimed(prevForm, gen, in); err != nil {
+		return rebuildFailed
+	}
+	return rebuildOK
 }
 
 // rebuildExhausted: claim never freed within the bound. Say so
@@ -1068,7 +1387,7 @@ func (s *runtimeState) rebuildExhausted(prevForm reachForm) {
 	// re-save that adminSave would treat as unchanged.
 	s.recordRebuildFailure()
 	if built {
-		s.driveConnector(engineForm, s.currentFormInput(), false)
+		s.driveConnector(engineForm, s.currentFormInput(), false, false, false)
 	}
 	s.syncUDPHeartbeat()
 	go s.refreshSubscription()
@@ -1079,8 +1398,11 @@ func (s *runtimeState) rebuildExhausted(prevForm reachForm) {
 // and a desired form that changed during the build is rebuilt
 // under the same claim (bounded), instead of being coalesced
 // into a pending retry nobody runs. A failed build never rolls
-// back over a newer desired form.
-func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFormInput) {
+// back over a newer desired form. The returned error is the
+// desired-form build failure (nil on success), so callers
+// that answer an operator save can report it honestly
+// instead of a false saved=1.
+func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFormInput) error {
 	defer func() {
 		s.mu.Lock()
 		s.argoRebuildBusy = false
@@ -1095,7 +1417,7 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 	r := s.reach()
 	for loop := 0; ; loop++ {
 		if s.reachStopped() {
-			return
+			return fmt.Errorf("engine rebuild stopped")
 		}
 		r.mu.Lock()
 		buildFn := r.engineBuildFn
@@ -1129,14 +1451,19 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		}
 		err := build()
 		r.mu.Lock()
+		newerForm := r.form
+		genNow := r.formGen
+		r.mu.Unlock()
 		// Superseded only matters when the newer desired form
 		// actually changes the inbound set; a publish-flag-only
 		// generation bump must not rebuild the engine again.
-		superseded := r.formGen != genAtBuild &&
-			(r.form.runTCP != desired.runTCP ||
-				r.form.runUDP != desired.runUDP ||
-				r.form.runWS != desired.runWS)
-		r.mu.Unlock()
+		// The WS leg is effective-inbound based: a NODE_WS
+		// flip while the tunnel is down builds no in-ws
+		// either way and must not force a second build.
+		superseded := genNow != genAtBuild &&
+			(newerForm.runTCP != desired.runTCP ||
+				newerForm.runUDP != desired.runUDP ||
+				s.effectiveWSInbound(newerForm) != s.effectiveWSInbound(desired))
 		if s.engineSettingsFingerprint() != fpAtBuild {
 			// Engine-affecting settings changed mid-build:
 			// noteEngineBuilt captured the new fingerprint
@@ -1165,11 +1492,12 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 				r.engineErr = "rebuild-exhausted"
 				r.mu.Unlock()
 				s.recordRebuildFailure()
-			} else {
-				s.recordRebuildSuccess()
+				go s.refreshSubscription()
+				return fmt.Errorf("engine rebuild superseded repeatedly")
 			}
+			s.recordRebuildSuccess()
 			go s.refreshSubscription()
-			return
+			return nil
 		}
 		debugf("engine rebuild for desired form failed: %v", err)
 		if superseded && loop < 2 {
@@ -1183,7 +1511,7 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		r.formInit = true
 		r.formGen++
 		r.mu.Unlock()
-		s.driveConnector(rollback, s.currentFormInput(), false)
+		s.driveConnector(rollback, s.currentFormInput(), false, false, false)
 		if rollback.runUDP {
 			s.stopUDPHeartbeat()
 		}
@@ -1191,7 +1519,7 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 			// rt1 landed during the failed build: the
 			// rollback build must not resurrect an
 			// engine behind the stopped runtime.
-			return
+			return err
 		}
 		if err2 := build(); err2 != nil {
 			debugf("engine rollback rebuild failed: %v", err2)
@@ -1214,7 +1542,7 @@ func (s *runtimeState) rebuildClaimed(prevForm reachForm, gen uint64, in reachFo
 		// else (re-saving the same value is a no-op).
 		s.recordRebuildFailure()
 		go s.refreshSubscription()
-		return
+		return err
 	}
 }
 
@@ -1478,7 +1806,10 @@ func (s *runtimeState) connectorWatchdog() {
 			// be back in the environ before cf_start reads
 			// it, or the restart dies on the missing half.
 			s.republishConfiguredFixedHost()
-			if actionHook != nil {
+			if s.recordDeferredConnectorDrive("restart") {
+				// Response-first window: the executor
+				// restarts after the save response flushes.
+			} else if actionHook != nil {
 				actionHook("restart")
 			} else if err := s.writeRelayWant("restart"); err != nil {
 				// The signal never landed: do not consume
@@ -1497,7 +1828,55 @@ func (s *runtimeState) connectorWatchdog() {
 	r.mu.Lock()
 	r.warmingSince = time.Time{}
 	r.mu.Unlock()
-	if reason == "off" || (hardConnectorFailure(reason) && reason != "refused") {
+	if reason == "off" {
+		// LINK_FAIL=off while the form wants a connector and
+		// no hard offline/explicit off forbids it is a stale
+		// verdict, not an operator decision: the watchdog
+		// used to return here, driveConnector early-returned
+		// as launcher-owned, and the tunnel stayed dead with
+		// the card at 等连接器连通 forever. Re-assert "on" on
+		// the backoff ladder (debounced; a launcher that
+		// genuinely cannot run the connector, e.g. a
+		// low-memory skip, is retried at most hourly).
+		if in.intent.offline || in.intent.explicitOff || !f.wantConnector {
+			return
+		}
+		r.mu.Lock()
+		if now.Before(r.connectorNextTry) {
+			r.mu.Unlock()
+			return
+		}
+		prevAttempt := r.connectorAttempt
+		r.connectorAttempt++
+		r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
+		r.connectorStableSince = time.Time{}
+		r.started = true
+		r.connectorMayRun = true
+		hook := r.connectorFn
+		actionHook := r.connectorActionFn
+		r.mu.Unlock()
+		s.republishConfiguredFixedHost()
+		if s.recordDeferredConnectorDrive("on") {
+			return // response-first window: executor signals after flush
+		}
+		s.mu.Lock()
+		s.disableArgo = false
+		s.linkGen++
+		s.mu.Unlock()
+		if actionHook != nil {
+			actionHook("on")
+		} else if hook != nil {
+			hook(true)
+		} else if err := s.writeRelayWant("on"); err != nil {
+			// Signal never landed: do not consume the ladder.
+			r.mu.Lock()
+			r.connectorAttempt = prevAttempt
+			r.connectorNextTry = now.Add(time.Minute)
+			r.mu.Unlock()
+		}
+		return
+	}
+	if hardConnectorFailure(reason) && reason != "refused" {
 		return
 	}
 	if in.intent.explicitOff {
@@ -1552,7 +1931,9 @@ func (s *runtimeState) connectorWatchdog() {
 	// Republish a mis-cleared fixed pair first (see the
 	// warming escalation above).
 	s.republishConfiguredFixedHost()
-	if actionHook != nil {
+	if s.recordDeferredConnectorDrive("restart") {
+		// Response-first window: executor restarts after flush.
+	} else if actionHook != nil {
 		actionHook("restart")
 	} else if hook != nil {
 		hook(true)

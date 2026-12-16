@@ -1276,17 +1276,25 @@ func TestReachActionHonestAsync(t *testing.T) {
 	s.mu.Lock()
 	s.argoRebuildBusy = false
 	s.mu.Unlock()
-	// WS restart is a queued signal, labelled as such. (Tunnel
+	// WS restart answers a 200 intermediate page first (no
+	// Location back to the entrance the restart is about to
+	// move); the queued signal lands in relay.want only
+	// after the response flush + settling delay. (Tunnel
 	// must be requested: restarting a stopped WS node is a 409.)
 	t.Setenv("TUNNEL_ENABLE", "1")
 	resp = post("action=restart&proto=ws")
-	if !strings.Contains(statusLine(resp), " 303 ") || !strings.Contains(resp, "saved=queued") {
-		t.Fatalf("ws restart response dishonest: %q", statusLine(resp))
+	if !strings.Contains(statusLine(resp), " 200 ") {
+		t.Fatalf("ws restart = %q, want 200 intermediate page", statusLine(resp))
 	}
-	body, err := os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
-	if err != nil || !strings.HasPrefix(string(body), "restart") {
-		t.Fatalf("relay.want = %q err=%v, want restart", body, err)
+	if head, _, _ := strings.Cut(resp, "\r\n\r\n"); strings.Contains(head, "Location:") {
+		t.Fatalf("ws restart redirects back to dying entrance:\n%s", head)
 	}
+	var body []byte
+	reachPoll(t, "delayed ws restart signal", func() bool {
+		var err error
+		body, err = os.ReadFile(filepath.Join(s.runtimeDir, relayWantName))
+		return err == nil && strings.HasPrefix(string(body), "restart")
+	})
 	// Plain soft off: WS restart honestly 409s, writes nothing.
 	t.Setenv("TUNNEL_MODE", "off")
 	resp = post("action=restart&proto=ws")

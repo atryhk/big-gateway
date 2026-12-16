@@ -140,7 +140,7 @@ func TestBugfix6FStopLatchAbortsStart(t *testing.T) {
 		mu.Unlock()
 	})
 	for _, k := range []string{"TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH",
-		"PUBLIC_HOST", "ARGO_DOMAIN"} {
+		"PUBLIC_HOST", "ARGO_DOMAIN", "TUNNEL_MODE"} {
 		t.Setenv(k, "")
 	}
 	rc := make(chan int, 1)
@@ -186,7 +186,8 @@ func TestBugfix6FStopLatchAbortsStart(t *testing.T) {
 func TestBugfix6FStartAdoptAndRestart(t *testing.T) {
 	dir := resetSingletonForTest(t)
 	for _, k := range []string{"TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH",
-		"PUBLIC_HOST", "ARGO_DOMAIN", "CDN_PROTOCOL", "ARGO_PROTOCOL"} {
+		"PUBLIC_HOST", "ARGO_DOMAIN", "CDN_PROTOCOL", "ARGO_PROTOCOL",
+		"TUNNEL_MODE"} {
 		t.Setenv(k, "")
 	}
 	var stubMu sync.Mutex

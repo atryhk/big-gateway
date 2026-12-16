@@ -2310,6 +2310,30 @@ func (s *runtimeState) applyRelayToggle(on bool, restart bool) {
 		on = false
 		restart = false
 	}
+	// Response-first window (tunnel-origin console save):
+	// record the signal instead of writing relay.want, so
+	// stopping/restarting the connector cannot cut the
+	// save response travelling through that connector.
+	// The deferred executor revalidates and signals after
+	// the response flushes. An on/restart still clears
+	// disableArgo now (form/subscription state), but
+	// tunnelUp is left for the connector's own report.
+	action := "on"
+	switch {
+	case !on:
+		action = "off"
+	case restart:
+		action = "restart"
+	}
+	if s.recordDeferredConnectorDrive(action) {
+		if on {
+			s.mu.Lock()
+			s.disableArgo = false
+			s.linkGen++
+			s.mu.Unlock()
+		}
+		return
+	}
 	s.mu.Lock()
 	s.disableArgo = !on
 	s.linkGen++
@@ -2387,22 +2411,54 @@ func adminSetCookie(id string) headerPair {
 		"; Path=/; HttpOnly; SameSite=Strict"}
 }
 
+// adminPage is the shared shell for every page outside the
+// secret console's main screen: the ordinary game backend, both
+// doors' login forms, error pages and save/logout receipts. It
+// uses the same dark card style as the secret console (page
+// #0d1117, card #161b22, border #30363d, accent #1f6feb) so
+// moving between doors never changes visual language. The shell
+// itself carries no operator vocabulary: the ordinary door and
+// the login forms must read as a plain game backend.
 func adminPage(title, body string) []byte {
 	return []byte("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">" +
-		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+		"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">" +
+		"<meta name=\"color-scheme\" content=\"dark\">" +
 		"<title>" + html.EscapeString(title) + " · Driftline</title>" +
-		"<style>body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;" +
-		"max-width:640px;margin:40px auto;padding:0 16px 96px}label{display:block;margin:14px 0 4px}" +
-		"input,select,textarea{width:100%;padding:8px;box-sizing:border-box}button{margin-top:18px;" +
-		"padding:10px 22px}.note{color:#9fb3c8;font-size:14px}.err{color:#ff9c9c}" +
+		"<style>body{background:#0d1117;color:#e6edf3;" +
+		"font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;" +
+		"margin:0;padding:0 0 calc(96px + max(env(safe-area-inset-bottom,0px),0px))}" +
+		".wrap{max-width:640px;margin:20px auto;padding:0 14px 20px}" +
+		"h1{font-size:20px;margin:0 0 12px;line-height:1.5}" +
+		".badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;" +
+		"background:#30363d;color:#e6edf3;vertical-align:2px;white-space:nowrap}" +
+		".badge.on{background:#1f6feb;color:#fff}" +
+		".card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px;margin:12px 0}" +
+		"label{display:block;font-size:13px;color:#8b949e;margin:10px 0 4px;line-height:1.6}" +
+		"label:first-child{margin-top:0}" +
+		"input,select,textarea{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;" +
+		"border:1px solid #30363d;border-radius:6px;padding:8px;font-size:14px;font-family:inherit;outline:none}" +
+		"input:focus,select:focus,textarea:focus{border-color:#1f6feb}" +
+		"input:disabled,select:disabled,textarea:disabled{opacity:.55}" +
+		"button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:9px 16px;" +
+		"font-size:14px;cursor:pointer;margin:14px 8px 8px 0;font-family:inherit}" +
+		"button:hover{filter:brightness(1.12)}" +
+		"button.ghost{background:#30363d}" +
+		"a{color:#58a6ff}" +
+		".note{color:#8b949e;font-size:12px;line-height:1.6}" +
+		".err{color:#ff9c9c;font-size:14px;line-height:1.6}" +
+		".ok{color:#9fe8b1;font-size:14px;line-height:1.6}" +
 		// Floating save: the settings list is long, so the save
 		// button stays pinned to the viewport corner instead of
 		// forcing a scroll to the very bottom. Body bottom
 		// padding above keeps the last fields clear of it.
-		".savebar{position:fixed;right:16px;bottom:16px;z-index:10;margin:0;" +
-		"padding:12px 28px;border:0;border-radius:999px;background:#2f6fed;color:#fff;" +
-		"font-size:16px;box-shadow:0 4px 16px rgba(0,0,0,.45);cursor:pointer}</style></head>" +
-		"<body><h1>" + html.EscapeString(title) + "</h1>" + body + "</body></html>")
+		".savebar{position:fixed;right:16px;bottom:calc(16px + max(env(safe-area-inset-bottom,0px),0px));" +
+		"z-index:10;margin:0;padding:12px 28px;border:1px solid #30363d;border-radius:999px;" +
+		"background:#1f6feb;color:#fff;font-size:16px;box-shadow:0 4px 16px rgba(0,0,0,.45);cursor:pointer}" +
+		"@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms !important}}" +
+		"</style></head>" +
+		"<body><div class=\"wrap\"><h1>" + html.EscapeString(title) +
+		" <span class=\"badge\">Driftline</span></h1>" +
+		"<div class=\"card\">" + body + "</div></div></body></html>")
 }
 
 func (s *runtimeState) adminWrite(bw *bufio.Writer, req *requestHead, status int, body []byte, extras []headerPair, keep bool) bool {
@@ -2515,7 +2571,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			}
 		}
 		adminState.mu.Unlock()
-		return s.adminWrite(bw, req, 303, adminPage("已登录", "<p>正在进入后台…</p>"),
+		return s.adminWrite(bw, req, 303, adminPage("已登录", "<p class=\"ok\">正在进入后台…</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case rest == "/logout" && req.method == "POST":
 		// Only a session valid for THIS door, with CSRF, is
@@ -2532,7 +2588,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			delete(adminState.sessions, sessID)
 			adminState.mu.Unlock()
 		}
-		return s.adminWrite(bw, req, 303, adminPage("已退出", "<p>已退出登录。</p>"),
+		return s.adminWrite(bw, req, 303, adminPage("已退出", "<p class=\"ok\">已退出登录。</p>"),
 			[]headerPair{{"Set-Cookie", adminSessionCookie + "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"},
 				{"Location", base}}, keep)
 	}
@@ -2552,7 +2608,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 		if req.method != "GET" && req.method != "HEAD" {
 			return s.adminWrite(bw, req, 405, adminPage("登录", adminLoginForm(base)), nil, keep)
 		}
-		return s.adminWrite(bw, req, 200, adminPage("Driftline Admin · 服务器后台",
+		return s.adminWrite(bw, req, 200, adminPage("Driftline Admin",
 			"<p class=\"note\">Administrator sign-in · 管理员登录。</p>"+adminLoginForm(base)), nil, keep)
 	}
 
@@ -2613,7 +2669,7 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			return s.adminWrite(bw, req, 500, adminPage("已修改",
 				"<p class=\"err\">口令已修改，但会话创建失败，请重新登录。</p>"), nil, keep)
 		}
-		return s.adminWrite(bw, req, 303, adminPage("已修改", "<p>口令已修改。</p>"),
+		return s.adminWrite(bw, req, 303, adminPage("已修改", "<p class=\"ok\">口令已修改。</p>"),
 			[]headerPair{adminSetCookie(id), {"Location", base}}, keep)
 	case (rest == "" || rest == "/") && (req.method == "GET" || req.method == "HEAD"):
 		msg := ""
@@ -2622,16 +2678,16 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 		} else if q == "restart" {
 			msg = "已保存，部分设置重启后生效。"
 		} else if q == "queued" {
-			msg = "已排队执行（连接器重启进行中），稍后刷新本页确认结果。"
+			msg = "已排队执行（引擎/连接器处理中），稍后刷新本页确认结果。"
 		}
 		if scope == "secret" {
 			return s.adminWrite(bw, req, 200,
 				consolePage(s.adminSettingsFormMsg(scope, base, sess.csrf, msg)), nil, keep)
 		}
 		if msg != "" {
-			msg = "<p>" + msg + "</p>"
+			msg = "<p><span class=\"badge on\">" + html.EscapeString(msg) + "</span></p>"
 		}
-		return s.adminWrite(bw, req, 200, adminPage("Driftline 服务器后台",
+		return s.adminWrite(bw, req, 200, adminPage("Driftline Admin",
 			msg+s.adminSettingsForm(scope, base, sess.csrf)), nil, keep)
 	case rest == "/reach" && req.method == "POST" && scope == "secret":
 		return s.respondReachAction(bw, req, body, keep, base, sess)
@@ -2646,24 +2702,64 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 		if !s.adminCSRFOK(sess, form) {
 			return s.adminWrite(bw, req, 403, adminPage("已拒绝", "<p class=\"err\">表单已过期，请刷新重试。</p>"), nil, keep)
 		}
-		restart, err := s.adminSaveEpoch(scope, form, &sess.epoch)
+		// Response-first connector signal: a save arriving
+		// through the tunnel defers relay.want until after
+		// this response flushes (see adminSavePlan), so
+		// stopping/restarting the connector cannot cut the
+		// panel connection carrying the answer.
+		result, err := s.adminSaveHTTP(scope, form, &sess.epoch,
+			s.tunnelOrigin(req))
+		scheduleDeferred := func() {
+			if result.deferred != nil {
+				fn := result.deferred
+				delay := adminSaveConnectorDelay
+				go func() {
+					time.Sleep(delay)
+					fn()
+				}()
+			}
+		}
 		if err == nil && scope == "secret" {
 			consoleLogPush("[ok] 控制台配置已保存")
 		}
 		if err != nil {
 			msg := err.Error()
-			if !strings.Contains(msg, "未保存") {
+			if !strings.Contains(msg, "未保存") &&
+				!strings.Contains(msg, "已保存") {
 				msg += "（未保存）"
 			}
-			return s.adminWrite(bw, req, 500, adminPage("保存失败",
+			// adminWrite flushes inside writeResponse; only
+			// then may the deferred connector signal land.
+			keepOut := s.adminWrite(bw, req, 500, adminPage("保存失败",
 				"<p class=\"err\">保存失败："+html.EscapeString(msg)+"</p>"), nil, keep)
+			scheduleDeferred()
+			return keepOut
+		}
+		if result.disrupt {
+			// The connector carrying this panel is about to
+			// stop/restart: answer 200 with an intermediate
+			// page and no redirect, instead of a 303 back to
+			// the old (possibly dead/renamed) domain. Close
+			// the connection so the browser does not reuse
+			// the tunnel connection that is going away.
+			keepOut := s.adminWrite(bw, req, 200, adminPage("已保存",
+				"<p class=\"ok\">设置已保存，连接器正在按新设置停止/重启。</p>"+
+					"<p class=\"note\">本页不会自动跳转，避免跳回已失效的旧地址。"+
+					"临时域名可能变化；请稍等几秒后用直连入口或新域名重新打开控制台确认。</p>"),
+				nil, false)
+			scheduleDeferred()
+			return keepOut
 		}
 		loc := base + "?saved=1"
-		if restart {
+		if result.queued {
+			loc = base + "?saved=queued"
+		} else if result.restart {
 			loc = base + "?saved=restart"
 		}
-		return s.adminWrite(bw, req, 303, adminPage("已保存", "<p>已保存。</p>"),
+		keepOut := s.adminWrite(bw, req, 303, adminPage("已保存", "<p class=\"ok\">已保存。</p>"),
 			[]headerPair{{"Location", loc}}, keep)
+		scheduleDeferred()
+		return keepOut
 	default:
 		s.writeError(bw, req, 404, keep)
 		return keep
@@ -2718,8 +2814,11 @@ func adminFields(scope string) []adminField {
 			{"NODE_UDP", "直连UDP节点", "select", []string{"auto", "on", "off"}, "HY2 节点手动开关，auto/on=开（默认全开），off=停用，保存即生效且重启不擅自恢复。", false},
 			{"NODE_WS", "隧道WS节点", "select", []string{"auto", "on", "off"}, "隧道 WS 节点手动开关，auto=随隧道开关，on=请求起隧道，off=不建不公布（隧道开时面板仍可走隧道）。保存即生效。", false},
 			{"MEDIA_ENABLE", "媒体库", "toggle", nil, "私人媒体库开关（默认开，首页导航可见）；/media 页面公开，管理页需入口链接或本控制台会话，播放走签名链接；显式关才下线。保存即生效。", false},
+			{"MEDIA_PUBLIC_FETCH", "公开转发", "toggle", nil, "公开转发开关（默认开）；开=任何人可在 /media/fetch 粘贴直链生成签名转发链接并播放，关=只关公开转发（已生成的转发链接一并停播），媒体库不受影响。保存即生效。", false},
 			{"MEDIA_PUBLIC_IMG", "公开贴图代理", "toggle", nil, "公开图片代理开关（默认关）；仅图片、限流、SSRF 防护。保存即生效。", false},
 			{"MEDIA_MAX_STREAMS", "媒体并发路数", "text", nil, "同时播放路数 1-4，默认 2。保存即生效。", false},
+			{"TRAFFIC_MANUAL_TOTAL_BYTES", "全站汇总流量真值", "text", nil, "手工填写的全站汇总流量，单位字节，非负整数；流量卡与本站流量区按此显示并标注为后台填写。留空不设（清空保存即撤下）。保存即生效。", false},
+			{"TRAFFIC_MANUAL_NOTE", "全站汇总说明", "text", nil, "全站汇总流量的说明文字（如统计口径或更新时间），随上面真值一起显示；留空不显示。保存即生效。", false},
 			{"NOTIFY_ON", "启动通知", "toggle", nil, "启动通知开关，推送订阅地址与节点。", false},
 			{"NOTIFY_TOKEN", "通知令牌", "secret", nil, "通知机器人令牌。", false},
 			{"NOTIFY_CHAT", "通知频道", "text", nil, "通知接收频道/会话编号。", false},
@@ -2756,9 +2855,9 @@ func adminFields(scope string) []adminField {
 		}
 	}
 	return []adminField{
-		{"SIM_PLAYERS", "机器人陪练", "toggle", nil, "陪练机器人 填充房间，声明身份。", false},
+		{"SIM_PLAYERS", "机器人陪练", "toggle", nil, "陪练机器人填充房间，声明身份。", false},
 		{"SIM_LEVEL", "陪练强度", "select", []string{"quiet", "normal", "lively"}, "", false},
-		{"UDP_GAME", "UDP 游戏回包", "toggle", nil, "关闭时 UDP 只走数据面。", false},
+		{"UDP_GAME", "UDP 游戏回包", "toggle", nil, "关闭时不回 UDP 游戏包。", false},
 		{"SIM_MAX", "陪练人数上限", "text", nil, "机器人陪练最多人数；留空按强度档位。保存即生效。", false},
 		{"SIM_TZ", "陪练时区", "text", nil, "昼夜曲线时区（如 Asia/Shanghai）；留空跟随服务器。保存即生效。", false},
 	}
@@ -2992,6 +3091,19 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 			// and an unchanged save would pin the lie.
 			return "0"
 		}
+		if val != "" && (f.key == "MEDIA_ENABLE" ||
+			f.key == "MEDIA_PUBLIC_FETCH" ||
+			f.key == "MEDIA_PUBLIC_IMG") {
+			// The media readers accept enable/disable and
+			// fail CLOSED on any other unrecognised spelling
+			// (a typo must not leave a face the operator
+			// believed disabled open): display that truth,
+			// not the default-on the empty case follows.
+			if strings.ToLower(val) == "enable" {
+				return "1"
+			}
+			return "0"
+		}
 		if val == "" && f.key == "UDP_BRUTAL" {
 			// Variant code default (big-mouse on, others off),
 			// invisible to a plain env read.
@@ -3034,6 +3146,11 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 	// Numeric text fields display in canonical decimal so an
 	// env spelling like "0443" or "+443" compares equal to what
 	// the form submits and an unchanged save stays a no-op.
+	if f.key == "TRAFFIC_MANUAL_TOTAL_BYTES" {
+		if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+			return strconv.FormatUint(n, 10)
+		}
+	}
 	switch f.key {
 	case "NODE_PORT", "EDGE_PORT", "TLS_PORT", "UDP_PORT",
 		"UDP_UP_MBPS", "UDP_DOWN_MBPS", "CONN_LIMIT", "SIM_MAX",
@@ -3079,8 +3196,8 @@ func (s *runtimeState) adminSettingsForm(scope, base, csrf string) string {
 // adminSettingsFormMsg renders the settings page body. The secret
 // door is the reskinned console (dark single page: copy row, node
 // rows, status card, config card with every variable, output
-// card, floating save bar). The ordinary door keeps its plain
-// game-backend rendering byte for byte in structure.
+// card, floating save bar). The ordinary door renders the same
+// dark card style through adminPage, with game fields only.
 func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) string {
 	var b strings.Builder
 	snap, uptime := s.snapshotValues()
@@ -3097,10 +3214,15 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 		fmt.Fprintf(&b, "<p class=\"note\">在线 %d · 房间 %d · 运行 %d 秒</p>",
 			snap.players, len(snap.rooms), uptime)
 	} else {
-		fmt.Fprintf(&b, "<p class=\"note\">在线 %d · 房间 %d · 运行 %d 秒</p>",
+		fmt.Fprintf(&b, "<p><span class=\"badge on\">在线 %d</span> "+
+			"<span class=\"badge\">房间 %d</span> "+
+			"<span class=\"badge\">运行 %d 秒</span></p>",
 			snap.players, len(snap.rooms), uptime)
 	}
-	if warn := s.adminPathWarning(); warn != "" {
+	// The path warning names operator variables, so it renders
+	// on the secret door only; the ordinary door stays a plain
+	// game backend with no operator vocabulary.
+	if warn := s.adminPathWarning(); secret && warn != "" {
 		b.WriteString("<p class=\"note\">" + html.EscapeString(warn) + "</p>")
 	}
 	if secret {
@@ -3284,6 +3406,7 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 		b.WriteString(consoleSaveBar(base, msg))
 		b.WriteString("</form></div>")
 		b.WriteString(s.mediaDivisionCard())
+		b.WriteString(s.trafficCardHTML())
 		b.WriteString(s.consoleOutputCard())
 	} else {
 		b.WriteString("<button class=\"savebar\" type=\"submit\">保存</button></form>")
@@ -3501,6 +3624,16 @@ func (s *runtimeState) validateAdminFieldValue(f adminField, v string) (string, 
 		if len(v) < 8 || strings.ContainsAny(v, " \t") {
 			return "", fmt.Errorf("%s 格式不正确（至少 8 位、无空格），未保存", f.label)
 		}
+	case "TRAFFIC_MANUAL_TOTAL_BYTES":
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("全站汇总流量真值须为非负整数（单位字节），未保存")
+		}
+		return strconv.FormatUint(n, 10), nil
+	case "TRAFFIC_MANUAL_NOTE":
+		if len([]rune(v)) > 200 {
+			return "", fmt.Errorf("全站汇总说明太长（最多 200 字），未保存")
+		}
 	case "MEDIA_MAX_STREAMS":
 		if n, err := strconv.Atoi(v); err != nil || n < 1 || n > 4 {
 			return "", fmt.Errorf("媒体并发路数须为 1-4 的数字")
@@ -3603,13 +3736,84 @@ func (s *runtimeState) adminSave(scope string, form url.Values) (bool, error) {
 	return s.adminSaveEpoch(scope, form, nil)
 }
 
+// adminSavePlan carries the HTTP save path's response-first
+// connector handling. A save that arrives through the
+// tunnel must not write relay.want before its own response
+// flushes: stopping/restarting the connector first cuts
+// the panel connection and the 303 lands on a dead domain
+// (502). Persist still happens synchronously; only the
+// connector signal is deferred ~1s past the flush, and a
+// disruptive (off/restart) deferred signal answers with a
+// 200 intermediate page instead of a redirect to the old
+// domain. Direct-origin saves keep the synchronous signal
+// (their response does not travel the connector, and the
+// operator gets immediate effect).
+type adminSavePlan struct {
+	deferConnector bool
+	gen            uint64
+	disrupt        bool // deferred signal stops/restarts the connector
+	queued         bool // engine rebuild queued behind the claim
+	deferred       func()
+}
+
+type adminSaveResult struct {
+	restart  bool
+	disrupt  bool
+	queued   bool
+	deferred func()
+}
+
+// adminSaveConnectorDelay is how long after the response
+// flush the deferred connector signal lands: long enough
+// for the intermediate page to reach the browser through
+// the connector it is about to stop/restart.
+var adminSaveConnectorDelay = time.Second
+
+func (s *runtimeState) adminSaveHTTP(scope string, form url.Values, epoch *uint64, deferConnector bool) (adminSaveResult, error) {
+	plan := &adminSavePlan{deferConnector: deferConnector}
+	restart, err := s.adminSaveEpochPlan(scope, form, epoch, plan)
+	return adminSaveResult{
+		restart:  restart,
+		disrupt:  plan.disrupt,
+		queued:   plan.queued,
+		deferred: plan.deferred,
+	}, err
+}
+
 // adminSaveEpoch is adminSave with the caller's session epoch:
 // a password change (dropAllSessions) landing while the save
 // was being prepared must not let the kicked session's write
 // land. The epoch is re-checked immediately before persist.
 func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint64) (bool, error) {
+	return s.adminSaveEpochPlan(scope, form, epoch, nil)
+}
+
+func (s *runtimeState) adminSaveEpochPlan(scope string, form url.Values, epoch *uint64, plan *adminSavePlan) (bool, error) {
 	adminSaveMu.Lock()
 	defer adminSaveMu.Unlock()
+	// Hard-off snapshot before the save: releasing
+	// OFFLINE_MODE/TUNNEL_MODE=off hot must produce a relay
+	// signal (see the tail), which neither the toggle
+	// switch nor driveConnector's launcher-owned early
+	// return used to emit.
+	hardOffBefore := s.tunnelIntent().offline || reachTunnelModeOff(s)
+	if plan != nil && plan.deferConnector {
+		plan.gen = s.beginDeferredConnectorDrive()
+		defer func() {
+			// Hand the window to the caller even on an early
+			// validation/persist error, and even when this
+			// save recorded nothing: the timer is scheduled
+			// after the response flushes, so a signal
+			// recorded in the gap (watchdog, reconcile) still
+			// lands response-first instead of being dropped
+			// with the invalidated earlier timer or cutting
+			// the response. The executor closes the window.
+			action := s.pendingDeferredConnectorDrive()
+			gen := plan.gen
+			plan.deferred = func() { s.executeDeferredConnectorDrive(gen) }
+			plan.disrupt = action == "off" || action == "restart"
+		}()
+	}
 	// Snapshot node keys before the save: only a real change
 	// re-applies the manual form.
 	// 隧道开关/凭据/域名也在内：热开隧道后 form（wantConnector/
@@ -3797,6 +4001,68 @@ func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint
 			}
 		}
 	}
+	// Stock pair, no ownership marker, saved as-is (G2 P1):
+	// the whole-form save submits the configured token+host
+	// unchanged, so the change-set loop above skipped both
+	// fields -- no marker, no publish, no restart signal --
+	// and the connector kept running quick off an environ
+	// that never received the settings pair while adopt
+	// published the fixed hostname dead. An as-is save of a
+	// usable pair is a relay decision: take ownership now.
+	// Only the settings-sourced half (or halves) is sealed
+	// under the marker; a panel/profile/default half stays
+	// owned by its layer (sealing it would adopt a stock
+	// copy and pin it against panel rotation, the bugfix4
+	// guard), but the effective pair is published either
+	// way. Injecting the settings half into updates makes
+	// secretChanged/hostChanged below true, which is what
+	// writes RELAY_CONSOLE, publishes and signals restart.
+	// A complete panel pair (neither half settings-sourced)
+	// is not adopted: the environ already carries it.
+	relayPublishPair := map[string]string(nil)
+	formPairAsIs := false
+	if scope == "secret" {
+		curSecret := s.configuredRelayValue("TUNNEL_SECRET")
+		curHost := s.configuredRelayValue("PUBLIC_HOST")
+		formSecret, secretPresent := form["TUNNEL_SECRET"]
+		formHost, hostPresent := form["PUBLIC_HOST"]
+		clearFlag := func(key string) bool {
+			return len(form[key+"__clear"]) > 0 &&
+				form[key+"__clear"][0] == "1"
+		}
+		if secretPresent && hostPresent &&
+			len(formSecret) > 0 && len(formHost) > 0 &&
+			curSecret != "" && curHost != "" &&
+			strings.TrimSpace(formSecret[0]) == curSecret &&
+			strings.TrimSpace(formHost[0]) == curHost &&
+			!clearFlag("TUNNEL_SECRET") && !clearFlag("PUBLIC_HOST") {
+			formPairAsIs = true
+		}
+		if formPairAsIs && !s.relayConsoleOwned() {
+			if host := normalizeRelayHost(curHost); host != "" &&
+				!isTempRelayHost(host) {
+				settingsSourced := func(key, val string) bool {
+					return s.envSourceLayer(key) == "console" &&
+						!s.sourceCopyValue(key, val) &&
+						!s.buildDefaultCopyValue(key, val)
+				}
+				secretStock := settingsSourced("TUNNEL_SECRET", curSecret)
+				hostStock := settingsSourced("PUBLIC_HOST", curHost)
+				if secretStock || hostStock {
+					if secretStock {
+						updates["TUNNEL_SECRET"] = curSecret
+					}
+					if hostStock {
+						updates["PUBLIC_HOST"] = host
+					}
+					relayPublishPair = map[string]string{
+						"TUNNEL_SECRET": curSecret,
+						"PUBLIC_HOST":   host,
+					}
+				}
+			}
+		}
+	}
 	// Relay ownership is taken only by a real relay change: an
 	// unrelated save while the tunnel is on must not write
 	// RELAY_CONSOLE or mirror the credential/hostname into
@@ -3914,6 +4180,38 @@ func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint
 		if mode, ok := updates["TUNNEL_MODE"]; ok && mode == "fixed" &&
 			(effSecret == "" || effHost == "") {
 			return restart, fmt.Errorf("隧道模式 fixed 须与隧道令牌+固定域名成对填写；临时隧道请选 quick 或清空令牌与域名")
+		}
+		// Mirror image (G2 P1): quick must not coexist with a
+		// credential pair. The connector ignores the pair
+		// under quick and runs a temporary tunnel, while the
+		// configured fixed hostname still reads as the live
+		// entrance -- the dead-domain loop. Reject with the
+		// way out spelled instead of auto-clearing the pair:
+		// silently deleting a credential the operator may
+		// still need (防误删) is worse than one refused save.
+		// Triggered by selecting quick, by touching the relay
+		// fields under an effective quick, or by an as-is
+		// whole-form save that submits quick+pair; an
+		// unrelated constructed save without relay fields is
+		// not blocked by stock residue, and a save that turns
+		// the tunnel explicitly off is never blocked either.
+		effMode := strings.ToLower(strings.TrimSpace(s.getEnv("TUNNEL_MODE", "")))
+		if v, ok := updates["TUNNEL_MODE"]; ok {
+			effMode = strings.ToLower(strings.TrimSpace(v))
+		}
+		quickSelected := false
+		if raw, present := form["TUNNEL_MODE"]; present && len(raw) > 0 &&
+			strings.EqualFold(strings.TrimSpace(raw[0]), "quick") {
+			quickSelected = true
+		}
+		relayTouched := modeChanged || secretChanged || hostChanged ||
+			formPairAsIs || (relayToggled && relayOn)
+		turningOff := updates["TUNNEL_ENABLE"] == "0" ||
+			envTruthy(updates["OFFLINE_MODE"])
+		if scope == "secret" && effMode == "quick" &&
+			(effSecret != "" || effHost != "") &&
+			(quickSelected || relayTouched) && !turningOff {
+			return restart, fmt.Errorf("隧道模式 quick（临时域名）不能与隧道令牌/固定域名同时保存：要用临时隧道请先清空令牌与固定域名再选 quick；要用固定域名请选 fixed 或留空。未保存，凭据不会被自动清除")
 		}
 	}
 	// OFFLINE_MODE console decision also clears the DISABLE_ARGO
@@ -4047,17 +4345,95 @@ func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint
 		}
 	}
 	if relaySaved {
-		publishRelayEnv(updates)
+		if len(relayPublishPair) > 0 {
+			// As-is stock-pair takeover: publish the
+			// effective pair even when only the
+			// settings-sourced half was sealed into
+			// updates (the other half is panel/profile
+			// owned and must reach the connector without
+			// being copied into settings).
+			publish := make(map[string]string, len(updates)+2)
+			for k, v := range updates {
+				publish[k] = v
+			}
+			for k, v := range relayPublishPair {
+				publish[k] = v
+			}
+			publishRelayEnv(publish)
+		} else {
+			publishRelayEnv(updates)
+		}
 	}
+	reachChanged := false
+	for _, key := range reachKeys {
+		if v, ok := updates[key]; ok && v != reachBefore[key] {
+			reachChanged = true
+			break
+		}
+	}
+	// Manual-save heal: a save with no reach change (the
+	// unchanged-field skip above leaves relayToggled and
+	// reachChanged both false) used to apply nothing, so
+	// pressing 保存/应用 over a warming/stopped/download/
+	// refused/hard-failed connector signalled nothing and
+	// the card sat dead until the watchdog ladder -- or
+	// forever for terminal hard failures. When the form
+	// wants a connector that is not up (a hard verdict
+	// outranks a stale up flag), the tail below re-applies
+	// the form unconditionally and driveConnector's manual
+	// heal signals on/restart. No tunnel intent (explicit
+	// or hard off, NODE_WS off with no request) derives
+	// wantConnector=false and never misfires; a live tunnel
+	// is not bounced by an unrelated save.
+	healApply, healSignal := false, false
+	if deriveForm(s.currentFormInput()).wantConnector {
+		reason := s.linkFailure()
+		s.mu.RLock()
+		up := s.tunnelUp
+		s.mu.RUnlock()
+		healApply = !up || hardLinkFailure(reason)
+		healSignal = healApply && connectorHealSignalReason(reason)
+	}
+	// Relay signal decision, including the hard-off release
+	// transition: OFFLINE_MODE/TUNNEL_MODE=off cleared hot
+	// while the tunnel is wanted used to produce no signal
+	// at all (no toggle change, and driveConnector treats a
+	// requested tunnel as launcher-owned), so the connector
+	// stayed off until a restart. Release writes "on"
+	// directly -- through the same response-first deferral
+	// when this save arrived via the tunnel. An explicit
+	// TUNNEL_ENABLE=0 still wins: then nothing is requested
+	// and the form wants no connector.
+	relayAction, relayActionRestart, relayActionSet := false, false, false
 	switch {
 	case relayToggled && !relayOn:
-		s.applyRelayToggle(false, false)
+		relayAction, relayActionSet = false, true
 	case relayRestart && s.tunnelRequested():
 		// Token/host edited while the relay is (now) requested:
 		// restart the connector in place with the new values.
-		s.applyRelayToggle(true, true)
+		relayAction, relayActionRestart, relayActionSet = true, true, true
 	case relayToggled:
-		s.applyRelayToggle(relayOn, false)
+		relayAction, relayActionSet = relayOn, true
+	}
+	hardOffAfter := s.tunnelIntent().offline || reachTunnelModeOff(s)
+	if hardOffBefore && !hardOffAfter && !relayActionSet &&
+		(s.tunnelIntent().requested ||
+			deriveForm(s.currentFormInput()).wantConnector) {
+		relayAction, relayActionSet = true, true
+	}
+	if (relayActionSet || reachChanged || healSignal) &&
+		(plan == nil || !plan.deferConnector) {
+		// Synchronous save taking over the connector state:
+		// cancel any pending deferred signal from an earlier
+		// tunnel-origin save so its timer cannot re-drive
+		// (or re-restart) after this save already landed. A
+		// heal save whose verdict signals nothing (empty/
+		// unknown) does not cancel: the pending signal is
+		// still the only rescue in flight.
+		s.cancelDeferredConnectorDrive()
+	}
+	if relayActionSet {
+		s.applyRelayToggle(relayAction, relayActionRestart)
 	}
 	if _, ok := updates["NODE_HOST"]; ok {
 		// Drop the cached detected address so clearing the manual
@@ -4066,12 +4442,20 @@ func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint
 		s.serverIP = ""
 		s.mu.Unlock()
 	}
-	for _, key := range reachKeys {
-		if v, ok := updates[key]; ok && v != reachBefore[key] {
-			s.applyForm(true)
-			s.refreshSubscription()
-			break
-		}
+	outcome := rebuildNone
+	if reachChanged || healApply {
+		// Suppress the heal signal when this save already
+		// signalled on/restart itself (toggle, credential,
+		// hard-off release): one press, one signal. The
+		// form still re-applies either way. A tunnel-origin
+		// heal records its restart in the deferred slot, so
+		// the response flushes before the connector it
+		// arrived through is restarted (plan.disrupt then
+		// answers the intermediate page, never a redirect
+		// back to the moving domain).
+		_, outcome = s.applyFormOutcomeHeal(true,
+			relayActionSet && relayAction)
+		s.refreshSubscription()
 	}
 	for _, key := range []string{"NODE_HOST", "NODE_PORT", "UDP_LAX", "AS_TAG",
 		"CHANNEL_MODE", "CHANNEL_PROTOCOL", "ACCESS_TOKEN"} {
@@ -4082,6 +4466,21 @@ func (s *runtimeState) adminSaveEpoch(scope string, form url.Values, epoch *uint
 			s.refreshSubscription()
 			break
 		}
+	}
+	if outcome == rebuildQueued && plan != nil {
+		// The rebuild claim was busy: a coalesced retry will
+		// build the latest form. Answer queued, not saved=1,
+		// and do not hold the response for the build.
+		plan.queued = true
+	}
+	if outcome == rebuildFailed {
+		// Settings persisted, engine did not switch: say so
+		// instead of the old false saved=1. The form was
+		// rolled back to what the engine actually runs and
+		// the periodic reconcile retries on the ladder; any
+		// deferred connector signal still executes after
+		// this error response flushes.
+		return restart, fmt.Errorf("设置已保存，但引擎重建失败，节点仍按上一配置运行（状态卡已标注）；稍后刷新确认，仍异常请重启节点")
 	}
 	return restart, nil
 }

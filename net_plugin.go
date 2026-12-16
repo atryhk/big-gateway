@@ -102,7 +102,8 @@ type netManager struct {
 	// owns it (a queued restart owns it by then).
 	startSeq uint64
 	// wedged: registered hostname vanished past the
-	// disconnect grace while the connector still runs. The
+	// disconnect grace, or never registered past the
+	// warming grace, while the connector still runs. The
 	// watchdog's self-heal "on" must restart a wedged
 	// connector, not no-op on running=true forever.
 	wedged bool
@@ -1145,12 +1146,25 @@ func (m *netManager) beginApply(action string) func() {
 	}
 	m.applyMu.Lock()
 	if action == "on" && !m.stopped {
-		if m.running && !m.wedged {
-			// Duplicate on: a no-op must not bump
+		if m.running && !m.wedged &&
+			(m.s == nil || m.s.linkFailure() == "") {
+			// Duplicate on, healthy (running, not wedged,
+			// LINK_FAIL clear): a no-op must not bump
 			// intentSeq past a retry/start it means
 			// to keep.
 			m.applyMu.Unlock()
 			return nil
+		}
+		if m.running && !m.wedged {
+			// Running but LINK_FAIL non-empty (warming
+			// never registered, stopped/off/refused
+			// verdict over a live flag): duplicate on
+			// is the rescue, not a no-op -- classic
+			// request_relay parity (healthy adopt,
+			// wedged on truly restarts). Fall through
+			// as restart; the off/soft-off gates below
+			// still veto an explicit off.
+			action = "restart"
 		}
 		if m.starting && m.intent != "off" {
 			// Duplicate on (or on behind a queued
@@ -1245,7 +1259,7 @@ func (m *netManager) beginApply(action string) func() {
 			}
 		}
 	}
-	// restart, wedged on, or "on" after a self-death the
+	// restart, wedged/LINK_FAIL on, or "on" after a self-death the
 	// watcher has not processed yet: stop first even when
 	// running is already false -- starting over a
 	// still-redirected stdio is the套娃 leak, and the old
@@ -1601,6 +1615,15 @@ var (
 	// never recovered left a dead VMess entry published
 	// indefinitely, unlike classic).
 	watchDisconnectGrace = 30 * time.Second
+	// watchWarmingGrace bounds never-registered warming
+	// before watchHost marks the run wedged, so a rescue
+	// "on" restarts it instead of no-opping on
+	// running=true. Same 10min as the watchdog's
+	// connectorWarmingTimeout (and now classic's warming
+	// grace): slow edge registration gets the full
+	// window, and a host landing late still publishes
+	// and clears wedged -- wedged alone kills nothing.
+	watchWarmingGrace = connectorWarmingTimeout
 )
 
 func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
@@ -1743,6 +1766,26 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 				if unpublished {
 					m.s.refreshSubscription()
 				}
+			}
+		} else if publishedHost == "" && !unpublished {
+			// Never registered: cf_host still empty and
+			// nothing was ever published this run. This
+			// used to fall through forever -- warming
+			// with wedged never set, so a rescue "on"
+			// no-opped on running=true and nothing
+			// could restart the connector short of
+			// off/restart. Past the warming grace mark
+			// wedged (LINK_FAIL stays warming and the
+			// connector keeps trying: a late host
+			// still publishes and clears wedged above).
+			if missingSince.IsZero() {
+				missingSince = time.Now()
+			} else if time.Since(missingSince) >= watchWarmingGrace {
+				m.applyMu.Lock()
+				if m.running && m.runID == runID {
+					m.wedged = true
+				}
+				m.applyMu.Unlock()
 			}
 		}
 		poll := watchPollFast

@@ -56,7 +56,8 @@ func resetStartStateForTest(t *testing.T) {
 	t.Helper()
 	resetSingletonForTest(t)
 	for _, k := range []string{"TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH",
-		"PUBLIC_HOST", "ARGO_DOMAIN", "CDN_PROTOCOL", "ARGO_PROTOCOL"} {
+		"PUBLIC_HOST", "ARGO_DOMAIN", "CDN_PROTOCOL", "ARGO_PROTOCOL",
+		"TUNNEL_MODE"} {
 		t.Setenv(k, "")
 	}
 	mu.Lock()
@@ -64,11 +65,17 @@ func resetStartStateForTest(t *testing.T) {
 	oldQuit, oldDone := quit, done
 	oldFP, oldBegan := startFingerprint, startBeganAt
 	oldInFlight, oldLatch := startInFlight, stopLatchSeq
+	oldRefuse := refuseReason
 	gen, running, started = 41, false, false
 	quit, done = nil, nil
 	startFingerprint, startBeganAt = "", time.Time{}
 	startInFlight, stopLatchSeq = 0, 0
+	refuseReason = ""
 	mu.Unlock()
+	errMu.Lock()
+	oldLastErr := lastErr
+	lastErr = ""
+	errMu.Unlock()
 	stdioMu.Lock()
 	oldStdioGen := g_stdioGen
 	stdioMu.Unlock()
@@ -79,7 +86,11 @@ func resetStartStateForTest(t *testing.T) {
 		quit, done = oldQuit, oldDone
 		startFingerprint, startBeganAt = oldFP, oldBegan
 		startInFlight, stopLatchSeq = oldInFlight, oldLatch
+		refuseReason = oldRefuse
 		mu.Unlock()
+		errMu.Lock()
+		lastErr = oldLastErr
+		errMu.Unlock()
 		stdioMu.Lock()
 		g_stdioGen = oldStdioGen
 		stdioMu.Unlock()

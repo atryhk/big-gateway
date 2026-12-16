@@ -206,7 +206,7 @@ func TestBugfix2BGenericDisconnectKeepsKnown(t *testing.T) {
 // instead of warming forever with nothing publishable.
 func TestBugfix2BTokenWithoutDomainRefused(t *testing.T) {
 	for _, k := range []string{"TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH",
-		"PUBLIC_HOST", "ARGO_DOMAIN"} {
+		"PUBLIC_HOST", "ARGO_DOMAIN", "TUNNEL_MODE"} {
 		prev, had := os.LookupEnv(k)
 		t.Cleanup(func() {
 			if had {
@@ -221,6 +221,22 @@ func TestBugfix2BTokenWithoutDomainRefused(t *testing.T) {
 	if rc := start("http://127.0.0.1:3000"); rc != 1 {
 		t.Fatalf("start with token but no domain rc=%d, want refusal", rc)
 	}
+	// Dedicated reason, distinct from download/load failure.
+	if got := state(); got != "nodomain" {
+		t.Fatalf("state after orphan-token refusal=%q, want nodomain", got)
+	}
+	errMu.Lock()
+	le := lastErr
+	errMu.Unlock()
+	if le != "nodomain" {
+		t.Fatalf("lastErr after orphan-token refusal=%q, want nodomain", le)
+	}
+	mu.Lock()
+	refuseReason = ""
+	mu.Unlock()
+	errMu.Lock()
+	lastErr = ""
+	errMu.Unlock()
 }
 
 // RESOURCE_TIER sizes this runtime too; explicit LOW_MEM wins.

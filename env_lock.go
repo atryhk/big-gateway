@@ -28,13 +28,20 @@ import (
 // in stealth_linux.go, and setenvLibcOnly (test support).
 //
 // What this lock cannot cover: writers outside this module -- the
-// launcher's late os.environ/process.env writes and the tunnel
+// launcher's late os.environ/process.env writes, the tunnel
 // module's os.Setenv (a separate Go runtime in the same process, so
-// no shared mutex). Those are once-per-connect writes against a
-// reader that polls on a ticker, so the residual window is orders of
-// magnitude smaller than the every-boot in-module race this closes;
-// closing it fully would need a cross-module lock (flock) shared
-// with the launcher, which is a design change, not a fix.
+// no shared mutex), any library, and t.Setenv in tests. That hole
+// segfaulted the applyForm heal goroutine in F12 (a refresh
+// goroutine reading the environ while another test's t.Setenv
+// churned fresh keys), so the reader no longer relies on this
+// lock for safety: read_env safe-copies the environ with
+// process_vm_readv and validates the snapshot, discarding torn
+// copies instead of dereferencing freed memory (env_libc_linux.go).
+// This lock still matters for the scrub's in-place wipe_prefix
+// walk in stealth_linux.go, which writes through entry pointers
+// and so cannot safe-copy; that runs at boot, before the service
+// goroutines start, and this lock at least excludes in-module
+// writers from it.
 var libcEnvMu sync.RWMutex
 
 // envSet is os.Setenv under the libc environ write lock. Use it for

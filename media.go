@@ -1,15 +1,25 @@
 package main
 
-// Private media fetch desk (operator's own library, direct fetch,
-// no transcoding, no cache library). Default ON and linked from
-// the homepage nav: the /media face is public, while the desk
-// and playback stay gated below. Only an explicit MEDIA_ENABLE
-// 0/false/no/off turns it off; while off every /media path
-// answers exactly like an unknown game page. Playback is
-// signature-triggered only; the desk needs the operator session or
-// a media entry cookie. Upstream fetching is SSRF-gated on every
-// hop (see mediaValidateTarget) and streamed, never buffered whole
-// and never stored. Statistics record only bytes that really moved.
+// Media fetch desk (direct fetch, no transcoding, no cache
+// library). Default ON and linked from the homepage nav. The
+// /media face, the desk list and item playback are open to
+// everyone; anyone may also paste a direct link at /media/fetch
+// and get a signed forwarding link (scope "pub", bound to that
+// exact URL, 2 h). Adding library items, minting/revoking entry
+// links and the stats JSON stay operator-only. Only an explicit
+// MEDIA_ENABLE 0/false/no/off turns it off; while off every
+// /media path answers exactly like an unknown game page.
+// MEDIA_PUBLIC_FETCH is the independent public-forwarding
+// switch (same spellings, default on): explicitly off closes
+// only /media/fetch* (generation and playback of already
+// minted links), the library desk/playback stay open.
+// Upstream fetching is SSRF-gated on every hop (see
+// mediaValidateTarget); public forwarding additionally pins
+// every hop to port 80/443, whitelists content types, caps one
+// response at 512 MiB and runs on its own 2-slot budget with
+// per-IP rate limits. Bodies are streamed, never buffered whole
+// (playlists excepted, capped) and never stored. Statistics
+// record only bytes that really moved.
 
 import (
 	"bufio"
@@ -79,6 +89,19 @@ type mediaRuntime struct {
 	streams int
 	imgSem  chan struct{}
 	imgRL   map[string][]time.Time
+	// Public forwarding (/media/fetch) has its own slot budget
+	// and per-IP rate buckets, independent of library playback:
+	// a public flood must not starve the operator's streams,
+	// nor the other way round.
+	pubStreams int
+	pubGenRL   map[string][]time.Time
+	pubPlayRL  map[string][]time.Time
+	// pubSegRL is the HLS segment bucket, separate from
+	// pubPlayRL (stream/playlist): one playing HLS title
+	// legitimately pulls far more segments than stream or
+	// playlist requests, so segments get their own, wider
+	// bucket instead of starving (or being starved by) them.
+	pubSegRL map[string][]time.Time
 	// addHits bounds desk adds (each add probes upstream, so an
 	// unbounded add loop is an outbound fetch amplifier).
 	addHits []time.Time
@@ -89,20 +112,24 @@ type mediaRuntime struct {
 	addMu sync.Mutex
 	// Save debounce + write serialisation: stats used to marshal
 	// and write the whole state under rt.mu on every segment.
-	lastSave   time.Time
-	saveGen    int64
-	writtenGen int64
-	saveMu     sync.Mutex
-	saveWarnAt time.Time
-	enableWarn string
+	lastSave     time.Time
+	saveGen      int64
+	writtenGen   int64
+	saveMu       sync.Mutex
+	saveWarnAt   time.Time
+	enableWarn   string
+	pubFetchWarn string
 }
 
 var mediaRTs sync.Map // *runtimeState -> *mediaRuntime
 
 func (s *runtimeState) mediaRT() *mediaRuntime {
 	rt, _ := mediaRTs.LoadOrStore(s, &mediaRuntime{
-		imgSem: make(chan struct{}, 2),
-		imgRL:  map[string][]time.Time{},
+		imgSem:    make(chan struct{}, 2),
+		imgRL:     map[string][]time.Time{},
+		pubGenRL:  map[string][]time.Time{},
+		pubPlayRL: map[string][]time.Time{},
+		pubSegRL:  map[string][]time.Time{},
 	})
 	return rt.(*mediaRuntime)
 }
@@ -127,6 +154,33 @@ func (s *runtimeState) mediaEnabled() bool {
 		rt.enableWarn = v
 		consoleLogPush("[warn] MEDIA_ENABLE 取值无法识别（" + v +
 			"），媒体库已按关闭处理；请改成 1 或 0")
+	}
+	rt.mu.Unlock()
+	return false
+}
+
+// mediaPublicFetchEnabled is the independent switch for the
+// public forwarding face (/media/fetch*): default ON, only an
+// explicit off spelling closes it, and closing it leaves the
+// library (desk/item/stream/HLS/img) untouched. An
+// unrecognised value fails CLOSED with a console warning, same
+// as mediaEnabled: a typo must not leave a forwarding face the
+// operator believed disabled open to anyone.
+func (s *runtimeState) mediaPublicFetchEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(
+		s.getEnv("MEDIA_PUBLIC_FETCH", "")))
+	switch v {
+	case "", "1", "true", "yes", "on", "enable", "enabled":
+		return true
+	case "0", "false", "no", "off", "disable", "disabled":
+		return false
+	}
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	if rt.pubFetchWarn != v {
+		rt.pubFetchWarn = v
+		consoleLogPush("[warn] MEDIA_PUBLIC_FETCH 取值无法识别（" + v +
+			"），公开转发已按关闭处理（媒体库不受影响）；请改成 1 或 0")
 	}
 	rt.mu.Unlock()
 	return false
@@ -517,6 +571,26 @@ var mediaFetchTotalTimeout = 45 * time.Second
 
 func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method string,
 	headers map[string]string, publicImg bool, allowedPort int) (*http.Response, string, error) {
+	return s.mediaFetchAllowedMode(ctx, rawurl, method, headers,
+		publicImg, allowedPort, false)
+}
+
+// mediaFetchPublicStream is the public stream fetch: strict
+// 80/443 policy plus refusal of any https->http redirect
+// downgrade hop. A pasted https link must not silently become
+// a cleartext fetch (content integrity, and the target URL
+// itself travelling in the clear); the refusal happens at the
+// redirect hop, before the http request is ever made.
+func (s *runtimeState) mediaFetchPublicStream(ctx context.Context,
+	rawurl, method string,
+	headers map[string]string) (*http.Response, string, error) {
+	return s.mediaFetchAllowedMode(ctx, rawurl, method, headers,
+		true, 0, true)
+}
+
+func (s *runtimeState) mediaFetchAllowedMode(ctx context.Context, rawurl, method string,
+	headers map[string]string, publicImg bool, allowedPort int,
+	refuseDowngrade bool) (*http.Response, string, error) {
 	fetchDeadline := time.Now().Add(mediaFetchTotalTimeout)
 	current := rawurl
 	for hop := 0; hop <= 5; hop++ {
@@ -674,9 +748,10 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 			if u.Scheme == "https" && next.Scheme == "http" {
 				// Downgrade: the operator's Referer must not
 				// travel in cleartext, and an upstream-controlled
-				// playlist/segment chain (allowedPort set) may
+				// playlist/segment chain (allowedPort set) or
+				// the public stream route (refuseDowngrade) may
 				// not downgrade at all.
-				if allowedPort > 0 {
+				if allowedPort > 0 || refuseDowngrade {
 					return nil, "", fmt.Errorf("https downgrade refused")
 				}
 				delete(headers, "Referer")
@@ -723,6 +798,11 @@ func (s *runtimeState) mediaRecord(stat mediaStat) {
 	if stat.Out < 0 {
 		stat.Out = 0
 	}
+	// Whole-site traffic ledger (traffic.go): every media byte
+	// that really moved counts, even if the media state save
+	// below fails. Called before rt.mu so the two ledgers never
+	// nest their locks.
+	s.trafficAdd("media", stat.In, stat.Out)
 	st := s.mediaLoad() // never silently drop a stat pre-load
 	rt := s.mediaRT()
 	rt.mu.Lock()
@@ -1076,14 +1156,29 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 			s.mediaEntrySign(exp), exp, maxAge)
 		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
 			[]headerPair{{"Set-Cookie", cookie}, {"Location", "/media/desk"}}, keep)
+	case path == "/media/fetch" && req.method == "POST":
+		return s.mediaFetchCreate(bw, req, body, keep)
+	case path == "/media/fetch/stream" &&
+		(req.method == "GET" || req.method == "HEAD"):
+		return s.mediaFetchStream(bw, req, keep)
+	case path == "/media/fetch/hls" &&
+		(req.method == "GET" || req.method == "HEAD"):
+		return s.mediaFetchHLS(bw, req, keep)
+	case path == "/media/fetch/seg" &&
+		(req.method == "GET" || req.method == "HEAD"):
+		return s.mediaFetchSeg(bw, req, keep)
 	case path == "/media/desk" && req.method == "GET":
+		// The list and playback are public; only the operator
+		// session additionally sees the add form, the entry
+		// link and the revoke form (add/rotate enforce it
+		// again on POST).
 		kind := s.mediaAuthKind(req)
-		if kind == 0 {
-			s.writeError(bw, req, 404, keep)
-			return keep
-		}
+		// Credential page (operator view carries the entry
+		// link + CSRF token): never let a shared cache or
+		// the browser disk cache keep it.
 		_ = writeResponse(bw, req, 200, htmlContent,
-			[]byte(s.mediaDeskPage(kind == 2)), nil, keep)
+			[]byte(s.mediaDeskPageReq(req, kind == 2)),
+			[]headerPair{{"Cache-Control", "no-store"}}, keep)
 	case path == "/media/entry/rotate" && req.method == "POST":
 		// Revoke every entry link/cookie. Operator session only:
 		// an entry holder must not be able to lock the operator
@@ -1122,7 +1217,12 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 				}
 			}
 			_ = writeResponse(bw, req, 500, htmlContent,
-				[]byte("<p>作废失败：状态保存失败（"+html.EscapeString(merr.Error())+"），入口链接未作废。</p>"), nil, keep)
+				[]byte(mediaPageHead("入口作废")+
+					"<h1>入口作废</h1><div class=\"card\"><p>作废失败：状态保存失败（"+
+					html.EscapeString(merr.Error())+
+					"），入口链接未作废。</p>"+
+					"<p><a class=\"btn\" href=\"/media/desk\">返回媒体列表</a></p></div>"+
+					mediaPageFoot()), nil, keep)
 			return keep
 		}
 		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
@@ -1144,22 +1244,28 @@ func (s *runtimeState) respondMedia(bw *bufio.Writer, req *requestHead, body cov
 		item, err := s.mediaAdd(form.Get("url"), form.Get("referer"))
 		if err != nil {
 			_ = writeResponse(bw, req, 400, htmlContent,
-				[]byte("<p>添加失败："+html.EscapeString(err.Error())+"</p><p><a href=\"/media/desk\">返回</a></p>"), nil, keep)
+				[]byte(mediaPageHead("添加媒体")+
+					"<h1>添加媒体</h1><div class=\"card\"><p>添加失败："+
+					html.EscapeString(err.Error())+"</p>"+
+					"<p><a class=\"btn\" href=\"/media/desk\">返回媒体列表</a></p></div>"+
+					mediaPageFoot()), nil, keep)
 			return keep
 		}
 		_ = writeResponse(bw, req, 303, htmlContent, []byte("ok"),
 			[]headerPair{{"Location", "/media/item/" + item.ID}}, keep)
 	case strings.HasPrefix(path, "/media/item/") && req.method == "GET":
-		if !s.mediaAuthed(req) {
-			s.writeError(bw, req, 404, keep)
-			return keep
-		}
+		// Public playback page: it mints the signed stream
+		// link on view, same as the public desk list.
 		item := s.mediaFind(strings.TrimPrefix(path, "/media/item/"))
 		if item == nil {
 			s.writeError(bw, req, 404, keep)
 			return keep
 		}
-		_ = writeResponse(bw, req, 200, htmlContent, []byte(s.mediaItemPage(item)), nil, keep)
+		// Credential page (mints the signed stream link):
+		// no-store, same as the desk.
+		_ = writeResponse(bw, req, 200, htmlContent,
+			[]byte(s.mediaItemPageReq(req, item)),
+			[]headerPair{{"Cache-Control", "no-store"}}, keep)
 	case strings.HasPrefix(path, "/media/stream/") && (req.method == "GET" || req.method == "HEAD"):
 		return s.mediaStream(bw, req, keep, strings.TrimPrefix(path, "/media/stream/"))
 	case strings.HasPrefix(path, "/media/hls/"):
@@ -1193,7 +1299,8 @@ func mediaKnownPath(path string) bool {
 	switch path {
 	case "/media", "/media/enter", "/media/desk",
 		"/media/entry/rotate", "/media/add", "/media/img",
-		"/media/stats":
+		"/media/stats", "/media/fetch", "/media/fetch/stream",
+		"/media/fetch/hls", "/media/fetch/seg":
 		return true
 	}
 	return strings.HasPrefix(path, "/media/item/") ||
@@ -1201,11 +1308,168 @@ func mediaKnownPath(path string) bool {
 		strings.HasPrefix(path, "/media/hls/")
 }
 
-// mediaFacePage is the public /media face: what the library is
-// and its real aggregate shape (item count by kind, bytes that
-// really moved today / this week). Titles, source URLs and every
-// operator value stay behind the desk; a visitor learns the
-// library exists and is used, nothing about its contents.
+// --- page chrome ------------------------------------------------------
+
+// mediaPageStyle is the plain dark card style shared by the
+// media pages (same palette as the console): cards, badges and
+// buttons, nothing else.
+const mediaPageStyle = `<style>` +
+	`body{background:#0d1117;color:#e6edf3;margin:0;padding:16px;` +
+	`font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}` +
+	`.wrap{max-width:860px;margin:0 auto}` +
+	`.card{background:#161b22;border:1px solid #30363d;border-radius:8px;` +
+	`padding:16px;margin:12px 0}` +
+	`h1{font-size:22px;margin:8px 0}h2{font-size:16px;margin:4px 0 10px}` +
+	`a{color:#58a6ff;text-decoration:none}a:hover{text-decoration:underline}` +
+	`.badge{display:inline-block;border:1px solid #30363d;border-radius:999px;` +
+	`padding:0 8px;font-size:12px;line-height:20px;color:#8b949e}` +
+	`button,.btn{background:#1f6feb;color:#fff;border:1px solid #1f6feb;` +
+	`border-radius:6px;padding:6px 14px;cursor:pointer;font-size:14px;` +
+	`display:inline-block;text-decoration:none}` +
+	`button:hover,.btn:hover{background:#388bfd;text-decoration:none}` +
+	`button.ghost{background:#21262d;border-color:#30363d;color:#e6edf3}` +
+	`button:disabled{opacity:.55;cursor:default}` +
+	`input[type=text]{background:#0d1117;border:1px solid #30363d;` +
+	`color:#e6edf3;border-radius:6px;padding:7px 10px;box-sizing:border-box}` +
+	`label{display:block;margin:10px 0}label input{display:block;width:100%;margin-top:4px}` +
+	`code{display:block;word-break:break-all;background:#0d1117;` +
+	`border:1px solid #30363d;border-radius:6px;padding:8px;margin:8px 0}` +
+	`.muted{color:#8b949e;font-size:13px}` +
+	`.note{color:#8b949e;font-size:13px;line-height:1.6}` +
+	`ul{list-style:none;margin:0;padding:0}` +
+	`li{padding:9px 0;border-bottom:1px solid #30363d}` +
+	`li:last-child{border-bottom:none}` +
+	`video,audio,img{max-width:100%}` +
+	`</style>`
+
+// mediaPageJS wires the copy buttons (real clipboard copy, with
+// a textarea fallback for non-secure contexts) and the
+// double-submit guard on forms marked data-guard. A data-copy
+// value that is still a bare path is upgraded with the page
+// origin at click time, so a copied link is always absolute
+// even when the server could not build one.
+const mediaPageJS = `<script>` +
+	`document.querySelectorAll('[data-copy]').forEach(function(btn){` +
+	`btn.addEventListener('click',function(){` +
+	`var text=btn.getAttribute('data-copy')||'';` +
+	`if(text.charAt(0)==='/'){text=location.origin+text;}` +
+	`function done(){var old=btn.textContent;btn.textContent='已复制';` +
+	`setTimeout(function(){btn.textContent=old;},1600);}` +
+	`if(navigator.clipboard&&navigator.clipboard.writeText){` +
+	`navigator.clipboard.writeText(text).then(done,function(){fallback();});` +
+	`}else{fallback();}` +
+	`function fallback(){var ta=document.createElement('textarea');` +
+	`ta.value=text;ta.style.position='fixed';ta.style.opacity='0';` +
+	`document.body.appendChild(ta);ta.select();` +
+	`try{document.execCommand('copy');done();}catch(e){}` +
+	`document.body.removeChild(ta);}});});` +
+	`document.querySelectorAll('form[data-guard]').forEach(function(f){` +
+	`f.addEventListener('submit',function(ev){` +
+	`if(f.getAttribute('data-sent')){ev.preventDefault();return;}` +
+	`f.setAttribute('data-sent','1');` +
+	`f.querySelectorAll('button[type=submit]').forEach(function(b){` +
+	`b.disabled=true;});});});` +
+	`</script>`
+
+func mediaPageHead(title string) string {
+	return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">" +
+		"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+		"<title>" + html.EscapeString(title) + "</title>" +
+		mediaPageStyle + "</head><body><div class=\"wrap\">"
+}
+
+func mediaPageFoot() string {
+	return "</div>" + mediaPageJS + "</body></html>"
+}
+
+// mediaOrigin builds the absolute origin for links handed out
+// of band (copied into a player or another device), from the
+// request Host plus X-Forwarded-Proto. The Host is validated
+// strictly -- a malformed or smuggled value yields "" and the
+// caller falls back to the bare path (the copy script then
+// upgrades it with location.origin) instead of minting a link
+// to an attacker-chosen origin. Only http/https protos pass;
+// anything else in X-Forwarded-Proto is ignored, not echoed.
+func mediaOrigin(req *requestHead) string {
+	if req == nil {
+		return ""
+	}
+	host := strings.TrimSpace(req.headers["host"])
+	if host == "" || len(host) > 255 ||
+		strings.ContainsAny(host, " \t\r\n/@\\?#%") {
+		return ""
+	}
+	u, err := url.Parse("//" + host)
+	if err != nil || u.Host != host {
+		return ""
+	}
+	hn := u.Hostname()
+	if hn == "" {
+		return ""
+	}
+	if net.ParseIP(hn) == nil {
+		name := strings.TrimSuffix(hn, ".")
+		if name == "" || len(name) > 253 {
+			return ""
+		}
+		for _, label := range strings.Split(name, ".") {
+			if label == "" || len(label) > 63 ||
+				label[0] == '-' || label[len(label)-1] == '-' {
+				return ""
+			}
+			for _, c := range label {
+				ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c >= '0' && c <= '9' || c == '-'
+				if !ok {
+					return ""
+				}
+			}
+		}
+	}
+	if p := u.Port(); p != "" {
+		n, perr := strconv.Atoi(p)
+		if perr != nil || n < 1 || n > 65535 {
+			return ""
+		}
+	}
+	proto := "http"
+	if xfp := req.headers["x-forwarded-proto"]; xfp != "" {
+		first := strings.ToLower(strings.TrimSpace(
+			strings.Split(xfp, ",")[0]))
+		if first == "https" || first == "http" {
+			proto = first
+		}
+	}
+	return proto + "://" + host
+}
+
+// mediaAbsURL prefixes a site path with the request origin
+// when one could be validated; otherwise the path is returned
+// unchanged.
+func mediaAbsURL(req *requestHead, path string) string {
+	if origin := mediaOrigin(req); origin != "" {
+		return origin + path
+	}
+	return path
+}
+
+func mediaFmtBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// mediaFacePage is the public /media face: paste a direct link
+// to get a signed forwarding link, browse the public desk, and
+// see the library's real aggregate shape plus the whole-site
+// traffic summary. Source URLs of library items stay on the
+// desk/item pages; the face itself mints nothing.
 func (s *runtimeState) mediaFacePage() string {
 	st := s.mediaLoad()
 	rt := s.mediaRT()
@@ -1222,13 +1486,23 @@ func (s *runtimeState) mediaFacePage() string {
 	items := len(st.Items)
 	rt.mu.Unlock()
 	var b strings.Builder
-	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
-		"<title>Media library</title>" +
-		"<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>" +
-		"<h1>Media library</h1>" +
-		"<p>A small private media library for the server owner. " +
-		"Direct fetch, no transcoding, no cache library; playback " +
-		"links are signed and shared by the owner.</p>")
+	b.WriteString(mediaPageHead("Media library"))
+	b.WriteString("<h1>Media library</h1>")
+	if s.mediaPublicFetchEnabled() {
+		b.WriteString("<div class=\"card\"><h2>粘贴直链，生成转发链接</h2>" +
+			"<p class=\"muted\">把视频、音频、图片或 HLS 播放列表的直链粘贴进来，" +
+			"生成一条本站的转发链接，有效期 2 小时，可复制到播放器里播放。" +
+			"只支持 http/https 的 80/443 端口。</p>" +
+			"<form method=\"post\" action=\"/media/fetch\" data-guard>" +
+			"<label>直链<input type=\"text\" name=\"url\" required " +
+			"placeholder=\"https://example.com/video.mp4\"></label>" +
+			"<button type=\"submit\">生成转发链接</button></form></div>")
+	} else {
+		b.WriteString("<div class=\"card\"><h2>粘贴直链，生成转发链接</h2>" +
+			"<p class=\"note\">公开转发已关闭，" +
+			"媒体库列表与播放不受影响。</p></div>")
+	}
+	b.WriteString("<div class=\"card\"><h2>媒体库</h2>")
 	fmt.Fprintf(&b, "<p>%d items in the library", items)
 	if items > 0 {
 		parts := []string{}
@@ -1246,9 +1520,12 @@ func (s *runtimeState) mediaFacePage() string {
 	fmt.Fprintf(&b, ". Served today: %d bytes; last 7 days: %d bytes. "+
 		"At most %d streams play at once.</p>",
 		today, week, s.mediaMaxStreams())
-	b.WriteString("<p><a href=\"/media/desk\">Owner desk</a> - " +
-		"<a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - " +
-		"<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
+	b.WriteString("<p><a class=\"btn\" href=\"/media/desk\">查看媒体列表</a></p></div>")
+	b.WriteString(s.trafficPublicHTML())
+	b.WriteString("<p class=\"muted\"><a href=\"/\">Play</a> - " +
+		"<a href=\"/spectate\">Spectate</a> - " +
+		"<a href=\"/leaderboard\">Leaderboard</a></p>")
+	b.WriteString(mediaPageFoot())
 	return b.String()
 }
 
@@ -1551,6 +1828,15 @@ func mediaEvictLocked(st *mediaState) {
 }
 
 func (s *runtimeState) mediaDeskPage(admin bool) string {
+	return s.mediaDeskPageReq(nil, admin)
+}
+
+// mediaDeskPageReq renders the desk. The list and playback are
+// public; the add form, the entry link and the revoke form
+// render only for the operator session (and their POST routes
+// enforce the same). Links shown for copying are absolute
+// (request Host + X-Forwarded-Proto, validated).
+func (s *runtimeState) mediaDeskPageReq(req *requestHead, admin bool) string {
 	st := s.mediaLoad()
 	rt := s.mediaRT()
 	rt.mu.Lock()
@@ -1562,71 +1848,110 @@ func (s *runtimeState) mediaDeskPage(admin bool) string {
 	}
 	rt.mu.Unlock()
 	var b strings.Builder
-	b.WriteString("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>媒体库管理</title></head><body>")
-	b.WriteString("<h1>私人媒体库</h1><p>直接播放、无转码、无缓存。空库就是空库，用起来后看统计。</p>")
-	if !admin {
-		b.WriteString("<p>入口链接只能查看与播放；添加条目请在控制台登录后操作。</p>")
-	}
+	b.WriteString(mediaPageHead("媒体库"))
+	b.WriteString("<h1>媒体库</h1>")
+	b.WriteString("<div class=\"card\"><p class=\"muted\">" +
+		"直接播放、无转码、无缓存。列表与播放对所有人开放；" +
+		"添加条目、查看或作废入口链接需登录控制台后操作。</p>")
 	if admin {
-		b.WriteString("<form method=\"post\" action=\"/media/add\">")
-		fmt.Fprintf(&b, "<input type=\"hidden\" name=\"csrf\" value=\"%s\">", s.mediaCSRF())
-		b.WriteString("<label>直链（文件/HLS/音频/图片）<input name=\"url\" size=\"60\"></label> ")
-		b.WriteString("<label>Referer（可选）<input name=\"referer\" size=\"30\"></label> ")
+		b.WriteString("<form method=\"post\" action=\"/media/add\" data-guard>")
+		fmt.Fprintf(&b, "<input type=\"hidden\" name=\"csrf\" value=\"%s\">",
+			s.mediaCSRF())
+		b.WriteString("<label>直链（文件/HLS/音频/图片）" +
+			"<input type=\"text\" name=\"url\" required " +
+			"placeholder=\"https://example.com/video.mp4\"></label>")
+		b.WriteString("<label>Referer（可选）" +
+			"<input type=\"text\" name=\"referer\"></label>")
 		b.WriteString("<button type=\"submit\">添加</button></form>")
 	}
+	b.WriteString("</div>")
+	b.WriteString("<div class=\"card\"><h2>条目</h2>")
 	if len(items) == 0 {
-		b.WriteString("<p>暂无条目。</p>")
+		b.WriteString("<p class=\"muted\">暂无条目。</p>")
+	} else {
+		b.WriteString("<ul>")
+		for _, it := range items {
+			fmt.Fprintf(&b, "<li><a href=\"%s\">%s</a> "+
+				"<span class=\"badge\">%s</span> "+
+				"<span class=\"muted\">已传输 %s</span></li>",
+				html.EscapeString(mediaAbsURL(req,
+					"/media/item/"+it.ID)),
+				html.EscapeString(it.Title), it.Kind,
+				mediaFmtBytes(it.BytesOut))
+		}
+		b.WriteString("</ul>")
 	}
-	b.WriteString("<ul>")
-	for _, it := range items {
-		fmt.Fprintf(&b, "<li><a href=\"/media/item/%s\">%s</a> [%s] 已传输 %d 字节</li>",
-			it.ID, html.EscapeString(it.Title), it.Kind, it.BytesOut)
-	}
-	b.WriteString("</ul>")
+	b.WriteString("</div>")
 	if admin {
 		exp := time.Now().Add(30 * 24 * time.Hour).Unix()
-		entry := fmt.Sprintf("/media/enter?sig=%s&exp=%d",
-			s.mediaEntrySign(exp), exp)
-		fmt.Fprintf(&b, "<p>入口链接（等同凭据，勿外发）：<code>%s</code></p>",
-			html.EscapeString(entry))
-		fmt.Fprintf(&b, "<form method=\"post\" action=\"/media/entry/rotate\">"+
+		entry := mediaAbsURL(req, fmt.Sprintf(
+			"/media/enter?sig=%s&exp=%d", s.mediaEntrySign(exp), exp))
+		b.WriteString("<div class=\"card\"><h2>入口链接</h2>" +
+			"<p class=\"muted\">等同凭据，勿外发；有效期 30 天。</p>")
+		fmt.Fprintf(&b, "<code>%s</code>", html.EscapeString(entry))
+		fmt.Fprintf(&b, "<button type=\"button\" data-copy=\"%s\">"+
+			"复制入口链接</button> ", html.EscapeString(entry))
+		fmt.Fprintf(&b, "<form method=\"post\" "+
+			"action=\"/media/entry/rotate\" data-guard "+
+			"style=\"display:inline\">"+
 			"<input type=\"hidden\" name=\"csrf\" value=\"%s\">"+
-			"<button type=\"submit\">作废全部入口链接</button></form>",
+			"<button type=\"submit\" class=\"ghost\">"+
+			"作废全部入口链接</button></form></div>",
 			s.mediaCSRF())
-	} else {
-		b.WriteString("<p>入口链接只能在控制台登录后查看或作废。</p>")
 	}
-	b.WriteString("<p><a href=\"/media/stats\">统计 JSON</a> - <a href=\"/\">游戏</a></p></body></html>")
+	b.WriteString("<p class=\"muted\"><a href=\"/media\">媒体首页</a> - " +
+		"<a href=\"/media/stats\">统计 JSON</a>（需登录）- " +
+		"<a href=\"/\">游戏</a></p>")
+	b.WriteString(mediaPageFoot())
 	return b.String()
 }
 
 func (s *runtimeState) mediaItemPage(item *mediaItem) string {
-	var src string
+	return s.mediaItemPageReq(nil, item)
+}
+
+// mediaItemPageReq renders one item's playback page. The
+// stream link shown for copying is absolute so it works in an
+// external player or on another device.
+func (s *runtimeState) mediaItemPageReq(req *requestHead, item *mediaItem) string {
+	var path string
 	if item.Kind == "hls" {
-		src = "/media/hls/" + item.ID + "/index.m3u8?" + s.mediaSignedPath("hls", item.ID, 6*time.Hour)
+		path = "/media/hls/" + item.ID + "/index.m3u8?" +
+			s.mediaSignedPath("hls", item.ID, 6*time.Hour)
 	} else {
-		src = "/media/stream/" + item.ID + "?" + s.mediaSignedPath("stream", item.ID, 6*time.Hour)
+		path = "/media/stream/" + item.ID + "?" +
+			s.mediaSignedPath("stream", item.ID, 6*time.Hour)
 	}
-	if item.Kind == "img" {
-		return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>" +
-			html.EscapeString(item.Title) + "</title></head><body><h1>" +
-			html.EscapeString(item.Title) + "</h1>" +
-			"<img style=\"max-width:100%\" src=\"" + html.EscapeString(src) + "\" alt=\"" +
-			html.EscapeString(item.Title) + "\">" +
-			"<p>流链接（6 小时有效，可复制给外部播放器）：<code>" + html.EscapeString(src) + "</code></p>" +
-			"<p><a href=\"/media/desk\">返回媒体台</a></p></body></html>"
+	src := mediaAbsURL(req, path)
+	var b strings.Builder
+	b.WriteString(mediaPageHead(item.Title))
+	fmt.Fprintf(&b, "<h1>%s <span class=\"badge\">%s</span></h1>",
+		html.EscapeString(item.Title), item.Kind)
+	b.WriteString("<div class=\"card\">")
+	switch item.Kind {
+	case "img":
+		fmt.Fprintf(&b, "<img src=\"%s\" alt=\"%s\">",
+			html.EscapeString(src), html.EscapeString(item.Title))
+	case "audio":
+		fmt.Fprintf(&b, "<audio controls autoplay src=\"%s\"></audio>",
+			html.EscapeString(src))
+	default:
+		fmt.Fprintf(&b, "<video controls autoplay src=\"%s\"></video>",
+			html.EscapeString(src))
 	}
-	tag := "video"
-	if item.Kind == "audio" {
-		tag = "audio"
+	b.WriteString("<p class=\"muted\">流链接（6 小时有效，可复制给外部播放器）：</p>")
+	fmt.Fprintf(&b, "<code>%s</code>", html.EscapeString(src))
+	fmt.Fprintf(&b, "<button type=\"button\" data-copy=\"%s\">复制流链接</button>",
+		html.EscapeString(src))
+	if item.Kind == "hls" {
+		b.WriteString("<p class=\"muted\">HLS 在非 Safari 浏览器请复制链接用 " +
+			"VLC/mpv 播放。DRM 加密流（SAMPLE-AES/FairPlay 等）不支持。</p>")
 	}
-	return "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>" +
-		html.EscapeString(item.Title) + "</title></head><body><h1>" +
-		html.EscapeString(item.Title) + "</h1>" +
-		"<" + tag + " controls autoplay style=\"max-width:100%\" src=\"" + html.EscapeString(src) + "\"></" + tag + ">" +
-		"<p>流链接（6 小时有效，可复制给外部播放器）：<code>" + html.EscapeString(src) + "</code></p>" +
-		"<p>HLS 在非 Safari 浏览器请复制链接用 VLC/mpv 播放。DRM 加密流（SAMPLE-AES/FairPlay 等）不支持。</p>" +
-		"<p><a href=\"/media/desk\">返回媒体台</a></p></body></html>"
+	b.WriteString("</div>")
+	b.WriteString("<p class=\"muted\"><a href=\"/media/desk\">返回媒体列表</a> - " +
+		"<a href=\"/media\">媒体首页</a></p>")
+	b.WriteString(mediaPageFoot())
+	return b.String()
 }
 
 func (s *runtimeState) mediaAcquire() bool {
@@ -1891,7 +2216,10 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 		return keep && req.keepAlive && complete
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if resp.StatusCode == 300 ||
+	// Error statuses are never relayed body-first, same as
+	// prog/segment: a 404 labelled image/* used to stream
+	// its upstream error body verbatim.
+	if resp.StatusCode >= 400 || resp.StatusCode == 300 ||
 		!strings.HasPrefix(ct, "image/") || resp.ContentLength > 8<<20 {
 		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
 			Entry: mediaEntryKind(s, req),
@@ -1919,16 +2247,513 @@ func (s *runtimeState) mediaStatsJSON() []byte {
 	doc := map[string]interface{}{
 		"items": len(st.Items), "today_out": st.Daily[today],
 		"week_out": week, "daily_out": st.Daily,
-		"recent": st.Stats, "node_bytes": "未接入（不估算冒充实测）",
+		"recent": st.Stats, "node_bytes": "见流量统计卡（TCP/UDP/WS，只计与客户端往来的一腿）",
 	}
 	raw, _ := json.Marshal(doc)
 	return raw
 }
 
+// --- public forwarding (/media/fetch) ---------------------------------
+//
+// Anyone may paste a direct link and receive a signed forwarding
+// link: scope "pub", the signature bound to that exact target
+// URL, valid 2 hours. The stream/HLS routes re-verify the
+// signature, then fetch through mediaFetch with publicImg=true,
+// which pins every hop (redirects included) to port 80/443 on
+// top of the SSRF gate. Content types are whitelisted, one
+// response is capped at 512 MiB, concurrency is an independent
+// 2-slot budget, and generation/playback are per-IP rate
+// limited (generation 20/min, stream/playlist playback
+// 30/min, HLS segments 180/min in their own bucket). The
+// whole face sits behind MEDIA_PUBLIC_FETCH (default on;
+// explicitly off closes generation and playback of minted
+// links alike, library untouched). HLS playlists are rewritten so
+// every child URI is itself a public signed link expiring with
+// the parent; upstream URLs never reach the player raw.
+
+const (
+	mediaPubTTL        = 2 * time.Hour
+	mediaPubMaxStreams = 2
+	mediaPubMaxBytes   = 512 << 20
+	mediaPubGenPerMin  = 20
+	mediaPubPlayPerMin = 30
+	// Segments: a playing title pulls one every few seconds
+	// (plus variant/playlist children), so 30/min strangled
+	// normal HLS playback; 180/min in a bucket of its own.
+	mediaPubSegPerMin = 180
+)
+
+// Public rate buckets for mediaPubRate.
+const (
+	mediaPubBucketGen  = iota
+	mediaPubBucketPlay // stream + playlist
+	mediaPubBucketSeg  // HLS segments only
+)
+
+// mediaPubRate is the per-IP sliding-window limiter for the
+// public face, one bucket per kind (generation, stream/
+// playlist playback, HLS segments): segment traffic neither
+// eats the stream/playlist allowance nor is capped by it.
+// Buckets are swept and hard-capped like the public-image
+// limiter.
+func (s *runtimeState) mediaPubRate(req *requestHead, bucket int) bool {
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	limit := mediaPubPlayPerMin
+	buckets := rt.pubPlayRL
+	switch bucket {
+	case mediaPubBucketGen:
+		limit = mediaPubGenPerMin
+		buckets = rt.pubGenRL
+	case mediaPubBucketSeg:
+		limit = mediaPubSegPerMin
+		buckets = rt.pubSegRL
+	}
+	now := time.Now()
+	if len(buckets) > 512 {
+		for k, ts := range buckets {
+			alive := false
+			for _, t := range ts {
+				if now.Sub(t) < time.Minute {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				delete(buckets, k)
+			}
+		}
+	}
+	key := s.clientRateKey(req)
+	if _, known := buckets[key]; !known && len(buckets) >= 1024 {
+		return false
+	}
+	hits := buckets[key][:0]
+	for _, t := range buckets[key] {
+		if now.Sub(t) < time.Minute {
+			hits = append(hits, t)
+		}
+	}
+	if len(hits) >= limit {
+		buckets[key] = hits
+		return false
+	}
+	buckets[key] = append(hits, now)
+	return true
+}
+
+func (s *runtimeState) mediaPubAcquire() bool {
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.pubStreams >= mediaPubMaxStreams {
+		return false
+	}
+	rt.pubStreams++
+	return true
+}
+
+func (s *runtimeState) mediaPubRelease() {
+	rt := s.mediaRT()
+	rt.mu.Lock()
+	if rt.pubStreams > 0 {
+		rt.pubStreams--
+	}
+	rt.mu.Unlock()
+}
+
+// mediaPubPath builds the signed public path for one target.
+// Playlist-shaped targets go to the HLS route, everything else
+// to the stream route (which still sniffs and rewrites a
+// playlist that arrives under a non-.m3u8 name).
+func (s *runtimeState) mediaPubPath(target string, exp int64, depth int) string {
+	route := "/media/fetch/stream"
+	if u, err := url.Parse(target); err == nil &&
+		strings.HasSuffix(strings.ToLower(u.Path), ".m3u8") {
+		route = "/media/fetch/hls"
+	}
+	p := route + "?u=" +
+		base64.RawURLEncoding.EncodeToString([]byte(target)) +
+		"&sig=" + s.mediaSign("pub", target, exp) +
+		"&exp=" + strconv.FormatInt(exp, 10)
+	if depth > 0 {
+		p += "&d=" + strconv.Itoa(depth)
+	}
+	return p
+}
+
+// mediaPubValidate normalises a pasted link and applies the
+// public target policy: http/https, no credentials, SSRF gate,
+// port 80/443 only.
+func mediaPubValidate(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 4096 {
+		return "", fmt.Errorf("链接为空或太长")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.Host == "" {
+		return "", fmt.Errorf("只支持 http/https 直链")
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+	if _, err := mediaValidateTarget(u, true); err != nil {
+		return "", fmt.Errorf("目标不允许（私网/回环/保留地址与非 80/443 端口一律拒绝）")
+	}
+	return u.String(), nil
+}
+
+func mediaPubErrorPage(msg string) string {
+	return mediaPageHead("生成转发链接") +
+		"<h1>生成转发链接</h1><div class=\"card\"><p>" +
+		html.EscapeString(msg) + "</p>" +
+		"<p><a class=\"btn\" href=\"/media\">返回媒体首页</a></p></div>" +
+		mediaPageFoot()
+}
+
+// mediaFetchCreate handles POST /media/fetch: validate the
+// pasted link and answer with the absolute signed forwarding
+// link plus a copy button (and an inline preview when the
+// extension is recognisable).
+func (s *runtimeState) mediaFetchCreate(bw *bufio.Writer, req *requestHead,
+	body coverBody, keep bool) bool {
+	if !s.mediaPublicFetchEnabled() {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	if !s.mediaPubRate(req, mediaPubBucketGen) {
+		_ = writeResponse(bw, req, 429, plainContent,
+			[]byte("生成太频繁，请一分钟后再试"),
+			[]headerPair{{"Retry-After", "60"}}, keep)
+		return keep
+	}
+	form, _ := url.ParseQuery(string(body.data))
+	raw := form.Get("url")
+	if raw == "" {
+		// Query fallback: readCoverBody (core.go) only stores
+		// form bodies for /media/add today, so a POST body
+		// here arrives empty until that route list grows
+		// /media/fetch. Accepting ?url= keeps generation
+		// working either way; the rate limit and validation
+		// below are identical.
+		raw = queryValue(req.query, "url")
+	}
+	target, err := mediaPubValidate(raw)
+	if err != nil {
+		_ = writeResponse(bw, req, 400, htmlContent,
+			[]byte(mediaPubErrorPage("生成失败："+err.Error())),
+			[]headerPair{{"Cache-Control", "no-store"}}, keep)
+		return keep
+	}
+	exp := time.Now().Add(mediaPubTTL).Unix()
+	link := mediaAbsURL(req, s.mediaPubPath(target, exp, 0))
+	var b strings.Builder
+	b.WriteString(mediaPageHead("转发链接"))
+	b.WriteString("<h1>转发链接</h1><div class=\"card\">")
+	b.WriteString("<p class=\"muted\">有效期 2 小时。复制到播放器里即可播放；" +
+		"过期后回到媒体首页重新生成。</p>")
+	fmt.Fprintf(&b, "<code>%s</code>", html.EscapeString(link))
+	fmt.Fprintf(&b, "<button type=\"button\" data-copy=\"%s\">复制链接</button> ",
+		html.EscapeString(link))
+	fmt.Fprintf(&b, "<a class=\"btn\" href=\"%s\">打开链接</a>",
+		html.EscapeString(link))
+	ext := ""
+	if u, perr := url.Parse(target); perr == nil {
+		if i := strings.LastIndex(u.Path, "."); i >= 0 {
+			ext = strings.ToLower(u.Path[i+1:])
+		}
+	}
+	switch ext {
+	case "mp4", "webm", "mov", "m4v", "m3u8":
+		fmt.Fprintf(&b, "<p><video controls src=\"%s\"></video></p>",
+			html.EscapeString(link))
+	case "mp3", "m4a", "ogg", "wav", "flac":
+		fmt.Fprintf(&b, "<p><audio controls src=\"%s\"></audio></p>",
+			html.EscapeString(link))
+	case "jpg", "jpeg", "png", "gif", "webp", "avif":
+		fmt.Fprintf(&b, "<p><img src=\"%s\" alt=\"\"></p>",
+			html.EscapeString(link))
+	}
+	b.WriteString("</div><p class=\"muted\">" +
+		"<a href=\"/media\">媒体首页</a> - " +
+		"<a href=\"/media/desk\">媒体列表</a></p>")
+	b.WriteString(mediaPageFoot())
+	// Credential page (the signed forwarding link itself):
+	// no-store, same as desk/item.
+	_ = writeResponse(bw, req, 200, htmlContent,
+		[]byte(b.String()),
+		[]headerPair{{"Cache-Control", "no-store"}}, keep)
+	return keep
+}
+
+// mediaPubTarget verifies one signed public request and
+// returns the bound target, expiry and playlist depth.
+func (s *runtimeState) mediaPubTarget(req *requestHead) (string, int64, int, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(queryValue(req.query, "u"))
+	if err != nil || len(raw) == 0 || len(raw) > 4096 {
+		return "", 0, 0, false
+	}
+	target := string(raw)
+	exp, _ := strconv.ParseInt(queryValue(req.query, "exp"), 10, 64)
+	if !s.mediaVerify("pub", target, queryValue(req.query, "sig"), exp) {
+		return "", 0, 0, false
+	}
+	depth := 0
+	if d := queryValue(req.query, "d"); d != "" {
+		n, derr := strconv.Atoi(d)
+		if derr != nil || n < 0 || n > mediaHLSMaxDepth+1 {
+			return "", 0, 0, false
+		}
+		depth = n
+	}
+	return target, exp, depth, true
+}
+
+// mediaPubSniffPlaylist head-probes a target whose ranged
+// answer skipped byte 0, under the same public port policy.
+// Inconclusive means fail closed, never stream unverified.
+func (s *runtimeState) mediaPubSniffPlaylist(ctx context.Context,
+	req *requestHead, target string) (isPlaylist, conclusive bool) {
+	probeCtx, probeCancel := context.WithTimeout(ctx,
+		mediaSniffTotal+10*time.Second)
+	defer probeCancel()
+	start := time.Now()
+	resp, final, err := s.mediaFetchPublicStream(probeCtx, target, "GET",
+		map[string]string{"Range": "bytes=0-" +
+			strconv.Itoa(mediaSniffMaxPrefix-1)})
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 || mediaRespSkipsHead(resp) {
+		return false, false
+	}
+	if mediaHLSIsPlaylist(resp.Header.Get("Content-Type"), final, nil) {
+		return true, true
+	}
+	prefix, sniffed, sniffErr := mediaReadSniffPrefix(resp.Body, probeCancel)
+	s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub-probe",
+		Entry: mediaEntryKind(s, req), In: int64(len(prefix)),
+		Ms: time.Since(start).Milliseconds()})
+	if sniffErr != nil && !sniffed {
+		return false, false
+	}
+	return sniffed, true
+}
+
+// mediaFetchStream serves GET /media/fetch/stream: one signed
+// target, streamed with Range passthrough, content-type
+// whitelist and the 512 MiB single-response cap. A playlist
+// arriving here is rewritten, never streamed raw.
+func (s *runtimeState) mediaFetchStream(bw *bufio.Writer, req *requestHead,
+	keep bool) bool {
+	if !s.mediaPublicFetchEnabled() {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	target, exp, _, ok := s.mediaPubTarget(req)
+	if !ok {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	if rng := req.headers["range"]; len(rng) > 256 {
+		s.writeError(bw, req, 416, keep)
+		return keep
+	}
+	if !s.mediaPubRate(req, mediaPubBucketPlay) {
+		_ = writeResponse(bw, req, 429, plainContent,
+			[]byte("请求太频繁，请一分钟后再试"),
+			[]headerPair{{"Retry-After", "60"}}, keep)
+		return keep
+	}
+	if !s.mediaPubAcquire() {
+		return mediaWrite429(bw, req, keep)
+	}
+	defer s.mediaPubRelease()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), mediaPubTTL)
+	defer cancel()
+	hdr := map[string]string{"Range": req.headers["range"],
+		"If-Range":          req.headers["if-range"],
+		"If-None-Match":     req.headers["if-none-match"],
+		"If-Modified-Since": req.headers["if-modified-since"]}
+	resp, final, err := s.mediaFetchPublicStream(ctx, target, req.method, hdr)
+	if err != nil {
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub",
+			Entry: mediaEntryKind(s, req),
+			Ms:    time.Since(start).Milliseconds(), Status: 502})
+		_ = writeResponse(bw, req, 502, plainContent,
+			[]byte("源站取回失败"), nil, keep)
+		return keep
+	}
+	if resp.StatusCode == 304 {
+		defer resp.Body.Close()
+		in, out, complete := s.mediaStreamUpstreamCtx(
+			bw, req, resp, 0, cancel)
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub",
+			Entry: mediaEntryKind(s, req), In: in, Out: out,
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 304})
+		return keep && req.keepAlive && complete
+	}
+	if resp.StatusCode == 300 {
+		_ = resp.Body.Close()
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub",
+			Entry:  mediaEntryKind(s, req),
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 502})
+		_ = writeResponse(bw, req, 502, plainContent,
+			[]byte("源站取回失败"), nil, keep)
+		return keep
+	}
+	if req.method == "GET" && resp.StatusCode < 400 {
+		isPlaylist := mediaHLSIsPlaylist(
+			resp.Header.Get("Content-Type"), final, nil)
+		var prefix []byte
+		skipsHead := mediaRespSkipsHead(resp)
+		if !isPlaylist && skipsHead {
+			var conclusive bool
+			isPlaylist, conclusive = s.mediaPubSniffPlaylist(
+				ctx, req, target)
+			if !conclusive {
+				_ = resp.Body.Close()
+				s.mediaRecord(mediaStat{At: start.Unix(),
+					Kind: "pub", Entry: mediaEntryKind(s, req),
+					Ms:     time.Since(start).Milliseconds(),
+					Status: 502})
+				_ = writeResponse(bw, req, 502, plainContent,
+					[]byte("源站取回失败"), nil, keep)
+				return keep
+			}
+		}
+		if !isPlaylist && !skipsHead {
+			var sniffed bool
+			var sniffErr error
+			prefix, sniffed, sniffErr = mediaReadSniffPrefix(
+				resp.Body, cancel)
+			if sniffErr != nil && !sniffed {
+				_ = resp.Body.Close()
+				s.mediaRecord(mediaStat{At: start.Unix(),
+					Kind: "pub", Entry: mediaEntryKind(s, req),
+					In:     int64(len(prefix)),
+					Ms:     time.Since(start).Milliseconds(),
+					Status: 502})
+				_ = writeResponse(bw, req, 502, plainContent,
+					[]byte("源站取回失败"), nil, keep)
+				return keep
+			}
+			resp.Body = io.NopCloser(io.MultiReader(
+				bytes.NewReader(prefix), resp.Body))
+			isPlaylist = sniffed
+		}
+		if isPlaylist {
+			// Hand the playlist to the HLS machinery
+			// (media_hls.go), which refetches under the
+			// public policy and rewrites every child to
+			// a signed seg reference. The sniffed bytes
+			// are real traffic; record them before the
+			// refetch so they are not a blind spot.
+			_ = resp.Body.Close()
+			s.mediaRecord(mediaStat{At: start.Unix(),
+				Kind: "pub-probe", Entry: mediaEntryKind(s, req),
+				In:     int64(len(prefix)),
+				Ms:     time.Since(start).Milliseconds(),
+				Status: 200})
+			return s.mediaPublicHLSPlaylist(bw, req, keep,
+				target, exp)
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 ||
+		!mediaContentAllowed(resp.Header.Get("Content-Type")) {
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub",
+			Entry:  mediaEntryKind(s, req),
+			Ms:     time.Since(start).Milliseconds(),
+			Status: resp.StatusCode})
+		_ = writeResponse(bw, req, 502, plainContent,
+			[]byte("源站返回的不是媒体内容（可能是错误页/登录页）"), nil, keep)
+		return keep
+	}
+	in, out, complete := s.mediaStreamUpstreamCtx(bw, req, resp,
+		mediaPubMaxBytes, cancel)
+	s.mediaRecord(mediaStat{At: start.Unix(), Kind: "pub",
+		Entry: mediaEntryKind(s, req), In: in, Out: out,
+		Ms:     time.Since(start).Milliseconds(),
+		Status: resp.StatusCode})
+	return keep && req.keepAlive && complete
+}
+
+// mediaFetchHLS serves GET /media/fetch/hls: verify the pub
+// signature, take a public slot, and hand the playlist to the
+// HLS machinery (media_hls.go), which fetches under the strict
+// 80/443 policy and rewrites every child URI to a path-relative
+// seg reference signed under the pubseg scope.
+func (s *runtimeState) mediaFetchHLS(bw *bufio.Writer, req *requestHead,
+	keep bool) bool {
+	if !s.mediaPublicFetchEnabled() {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	target, exp, _, ok := s.mediaPubTarget(req)
+	if !ok {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	if !s.mediaPubRate(req, mediaPubBucketPlay) {
+		_ = writeResponse(bw, req, 429, plainContent,
+			[]byte("请求太频繁，请一分钟后再试"),
+			[]headerPair{{"Retry-After", "60"}}, keep)
+		return keep
+	}
+	if !s.mediaPubAcquire() {
+		return mediaWrite429(bw, req, keep)
+	}
+	defer s.mediaPubRelease()
+	return s.mediaPublicHLSPlaylist(bw, req, keep, target, exp)
+}
+
+// mediaFetchSeg serves GET /media/fetch/seg: one playlist
+// child, signed under the pubseg scope by the playlist
+// rewrite. Own 180/min rate bucket (segments are many and
+// small); same public slot budget as the other public
+// playback routes.
+func (s *runtimeState) mediaFetchSeg(bw *bufio.Writer, req *requestHead,
+	keep bool) bool {
+	if !s.mediaPublicFetchEnabled() {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(queryValue(req.query, "u"))
+	if err != nil || len(raw) == 0 || len(raw) > mediaHLSMaxTarget {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	target := string(raw)
+	exp, _ := strconv.ParseInt(queryValue(req.query, "exp"), 10, 64)
+	if !s.mediaVerify("pubseg", target, queryValue(req.query, "sig"), exp) {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	if !s.mediaPubRate(req, mediaPubBucketSeg) {
+		_ = writeResponse(bw, req, 429, plainContent,
+			[]byte("请求太频繁，请一分钟后再试"),
+			[]headerPair{{"Retry-After", "60"}}, keep)
+		return keep
+	}
+	if !s.mediaPubAcquire() {
+		return mediaWrite429(bw, req, keep)
+	}
+	defer s.mediaPubRelease()
+	return s.mediaPublicHLSSegment(bw, req, keep, target, exp)
+}
+
 // mediaDivisionCard is the in-console traffic-division card:
-// entry link, honest rerouting gauge from real media bytes, and
-// the plain statement that node bytes are not measured here.
-// Empty library claims no rerouting benefit.
+// entry link and honest rerouting gauge from real media bytes.
+// Node bytes are measured on the traffic card (TCP/UDP/WS,
+// client leg only); this card says the same, in the same
+// words, instead of claiming they are unmeasured. Empty
+// library claims no rerouting benefit.
 func (s *runtimeState) mediaDivisionCard() string {
 	if !s.mediaEnabled() {
 		return `<div class="card"><label>媒体库</label>` +
@@ -1955,13 +2780,24 @@ func (s *runtimeState) mediaDivisionCard() string {
 	b.WriteString(`<p class="note">库里 ` + strconv.Itoa(items) +
 		` 件；近 7 天媒体传输 ` +
 		strconv.FormatInt(week/1024/1024, 10) +
-		` MB（本站真账）。节点字节未接入统计，不估算冒充实测，` +
-		`改道占比等真账积累后再调默认。</p>`)
+		` MB（本站真账）。节点字节已在流量统计卡按 TCP/UDP/WS ` +
+		`分开记账，只计与客户端往来的一腿（进为客户端发来、` +
+		`出为发回客户端），与目标往来的一腿不计；` +
+		`改道占比对照两卡真账再调默认。</p>`)
 	b.WriteString(`<input type="hidden" id="media-entry" value="` +
 		html.EscapeString(entry) + `">` +
 		`<button type="button" data-copy-from="media-entry" ` +
 		`data-copy-msg="媒体入口已复制，这个链接等于钥匙，别外发">` +
 		`复制媒体入口</button>`)
+	// The card has no request to build an absolute link from,
+	// and remembering a visitor-supplied Host would let a
+	// poisoned Host header aim the copied entry link (a
+	// credential) at another origin. Upgrade the hidden value
+	// with the console page's own origin instead: what gets
+	// copied is the absolute link for the entry the operator
+	// is actually using.
+	b.WriteString(`<script>(function(){var e=document.getElementById('media-entry');` +
+		`if(e&&e.value.charAt(0)==='/'){e.value=location.origin+e.value;}})();</script>`)
 	b.WriteString(`<p class="note">入口链接等同钥匙：拿到的人能进媒体库。` +
 		`并发上限 ` + strconv.Itoa(s.mediaMaxStreams()) +
 		` 路；关 HY2 时 UDP 心跳由独立监听补洞。</p></div>`)

@@ -91,6 +91,14 @@ func TestNetManagerToggle(t *testing.T) {
 			os.Unsetenv("LINK_FAIL")
 		}
 	})
+	prevHost, hadHost := os.LookupEnv("PUBLIC_HOST")
+	t.Cleanup(func() {
+		if hadHost {
+			os.Setenv("PUBLIC_HOST", prevHost)
+		} else {
+			os.Unsetenv("PUBLIC_HOST")
+		}
+	})
 	s := &runtimeState{port: 18080, envOverrides: map[string]string{}}
 	fake := &fakeNetPlugin{}
 	m := &netManager{s: s, load: func() (netPlugin, string) { return fake, "" }}
@@ -98,23 +106,59 @@ func TestNetManagerToggle(t *testing.T) {
 	if fake.started != 1 || !m.running {
 		t.Fatalf("started=%d running=%v", fake.started, m.running)
 	}
-	// Second "on" while running is a no-op.
+	if got := os.Getenv("LINK_FAIL"); got != "warming" {
+		t.Fatalf("LINK_FAIL=%q, want warming before registration", got)
+	}
+	// Second "on" while still warming (LINK_FAIL non-empty,
+	// no hostname published) is the rescue: it must truly
+	// restart, not no-op on running=true forever.
+	seq := m.intentSeq
 	m.apply("on")
-	if fake.started != 1 {
-		t.Fatalf("double start %d", fake.started)
+	if fake.started != 2 || fake.stopped != 1 || !m.running {
+		t.Fatalf("warming duplicate on: started=%d stopped=%d running=%v, want true restart",
+			fake.started, fake.stopped, m.running)
+	}
+	if m.intentSeq == seq {
+		t.Fatal("warming duplicate on did not bump intentSeq")
+	}
+	if got := os.Getenv("LINK_FAIL"); got != "warming" {
+		t.Fatalf("LINK_FAIL=%q after warming restart", got)
+	}
+	// Healthy: hostname published and LINK_FAIL cleared
+	// (what watchHost does on registration). Only now is a
+	// duplicate "on" a no-op, and it must not bump
+	// intentSeq past the run it means to keep.
+	fake.setHost("healthy.example.com")
+	os.Setenv("PUBLIC_HOST", "healthy.example.com")
+	m.setLinkFail("")
+	seq = m.intentSeq
+	m.apply("on")
+	if fake.started != 2 || fake.stopped != 1 || !m.running {
+		t.Fatalf("healthy duplicate on: started=%d stopped=%d running=%v, want no-op",
+			fake.started, fake.stopped, m.running)
+	}
+	if m.intentSeq != seq {
+		t.Fatal("healthy duplicate on bumped intentSeq")
+	}
+	if got := os.Getenv("LINK_FAIL"); got != "" {
+		t.Fatalf("LINK_FAIL=%q after healthy duplicate on", got)
 	}
 	m.apply("off")
-	if fake.stopped != 1 || m.running {
+	if fake.stopped != 2 || m.running {
 		t.Fatalf("stopped=%d running=%v", fake.stopped, m.running)
 	}
 	if got := os.Getenv("LINK_FAIL"); got != "off" {
 		t.Fatalf("LINK_FAIL=%q", got)
 	}
+	fake.setHost("")
 	m.apply("restart")
-	if fake.started != 2 || !m.running {
+	if fake.started != 3 || !m.running {
 		t.Fatalf("restart started=%d running=%v", fake.started, m.running)
 	}
 	m.apply("off")
+	if fake.stopped != 3 || m.running {
+		t.Fatalf("final off stopped=%d running=%v", fake.stopped, m.running)
+	}
 }
 
 func TestNetManagerLoadFailure(t *testing.T) {

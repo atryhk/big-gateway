@@ -2,20 +2,32 @@ package main
 
 // HLS playlist fetch + rewrite. Every URI in the playlist (bare
 // lines and URI="..." attributes) is rewritten to a signed segment
-// endpoint bound to that exact target URL, so the segment route can
-// never be used as an open proxy. DRM playlists are declared
-// unsupported on the item page path, never cracked or faked.
+// endpoint bound to that exact target URL, so the segment route
+// only ever fetches targets a playlist actually named. DRM
+// playlists are declared unsupported on the item page path,
+// never cracked or faked.
 //
 // Bounds that keep a hostile or broken upstream playlist from
 // becoming an amplifier: the playlist fetch itself takes a stream
 // slot (it used to be free, so playlist polling bypassed the cap),
-// the rewrite caps URI count and output bytes (a 1 MiB playlist of
+// one global semaphore serialises the rewrite itself across the
+// library and public faces (concurrent 1 MiB-in/2 MiB-out rewrites
+// were a memory spike a 128 MB instance cannot afford; waiters
+// time out honestly with 429 instead of piling up), the rewrite
+// caps URI count and output bytes (a 1 MiB playlist of
 // two-byte lines used to expand to ~100 MB of signed URLs), child
 // signatures never outlive the parent signature that authorised
 // them (nested playlists used to mint a fresh 6 h each hop, so an
 // entry link renewed itself forever), and segment targets may only
 // use port 80/443 or the item's own port (a playlist could
 // otherwise aim the fetcher at any public port).
+//
+// The public fetch routes reuse the same machinery with a
+// stricter policy: no library item, ports 80/443 only on the
+// first hop, every redirect hop and every rewritten child,
+// child links written as path-relative references and signed
+// under the pubseg scope over the exact target URL, and a
+// child expiry that never outlives the parent signature.
 
 import (
 	"bufio"
@@ -42,6 +54,46 @@ const (
 	// link instead of a signed URL no client can ever send.
 	mediaHLSMaxTarget = 5200
 )
+
+// mediaHLSRewriteSem is the one global playlist-rewrite slot,
+// shared by the library and public faces (and every nested
+// playlist either of them hands over): capacity 1, because the
+// rewrite is the memory/CPU peak of the whole media face --
+// up to 1 MiB in, a string copy, a builder growing to the
+// 2 MiB output cap, per-URI signing -- and the stream caps
+// alone allowed up to six of those at once (library 4 +
+// public 2) on a 128 MB instance. Serialising only the
+// rewrite (fetch and body read stay parallel, bounded by the
+// stream slots) keeps one peak at a time; a waiter holds just
+// its already-read playlist (<=1 MiB) while queued.
+var mediaHLSRewriteSem = make(chan struct{}, 1)
+
+// mediaHLSRewriteWait bounds queueing for the rewrite slot.
+// Long enough for a queue of honest playlists to drain (one
+// rewrite is milliseconds to, pathologically, ~a second),
+// short enough that a stuck queue answers 429 with
+// Retry-After -- which players retry -- instead of parking a
+// stream slot and a connection until some outer timeout
+// kills it mid-answer. A var so tests can shrink it.
+var mediaHLSRewriteWait = 5 * time.Second
+
+// mediaHLSRewriteAcquire takes the global rewrite slot,
+// waiting up to mediaHLSRewriteWait under a context timeout.
+// ok=false means the wait timed out: the caller must refuse
+// honestly (429), never rewrite anyway and never serve the
+// playlist unrewritten. The returned release must be called
+// exactly once.
+func mediaHLSRewriteAcquire() (release func(), ok bool) {
+	ctx, cancel := context.WithTimeout(context.Background(),
+		mediaHLSRewriteWait)
+	defer cancel()
+	select {
+	case mediaHLSRewriteSem <- struct{}{}:
+		return func() { <-mediaHLSRewriteSem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
 
 func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, rest string) bool {
 	// rest: <id>/index.m3u8  or  <id>/r
@@ -98,6 +150,114 @@ func (s *runtimeState) mediaHLS(bw *bufio.Writer, req *requestHead, keep bool, r
 	return keep
 }
 
+// mediaHLSFetch carries what differs between the library-item
+// HLS routes and the public fetch routes. item is nil for
+// public fetches; id is the stats/rewrite identity ("" for
+// public, so public traffic lands in the same ledger without
+// naming a library item).
+type mediaHLSFetch struct {
+	item   *mediaItem
+	id     string
+	public bool
+}
+
+func mediaHLSItemFetch(item *mediaItem) mediaHLSFetch {
+	return mediaHLSFetch{item: item, id: item.ID}
+}
+
+// mediaPublicTargetOK is the entry shape gate for public
+// fetches: http(s) only, no credentials or fragment, a public
+// host spelling, and port 80/443 only. The fetch gate repeats
+// every check (and resolves the host) on the first hop and
+// every redirect hop; this early gate just keeps a malformed
+// or off-policy target from taking a stream slot.
+func mediaPublicTargetOK(target string) bool {
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.Fragment != "" || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if mediaHostStaticBlocked(host) {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && mediaIPBlocked(ip) {
+		return false
+	}
+	port := 443
+	if u.Scheme == "http" {
+		port = 80
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return false
+		}
+		port = n
+	}
+	return port == 80 || port == 443
+}
+
+// mediaPublicHLSPlaylist serves one public playlist fetch:
+// the /media/fetch/hls route has already verified the
+// caller's signature over target with expiry exp, and
+// holds one slot of the public budget for the call: public
+// fetches never take a library stream slot, so neither side
+// can starve the other. This function re-checks method,
+// expiry and target shape, fetches under the strict 80/443
+// policy, and rewrites every
+// child URI to a path-relative seg reference signed under
+// the pubseg scope over the exact child target, expiring no
+// later than exp. Relative references resolve against the
+// playlist URL itself, so the same rewritten playlist plays
+// from any host name the route is reached under, and a
+// nested playlist served from the seg route resolves its
+// own children back to that same seg route.
+func (s *runtimeState) mediaPublicHLSPlaylist(bw *bufio.Writer,
+	req *requestHead, keep bool, target string, exp int64) bool {
+	if (req.method != "GET" && req.method != "HEAD") ||
+		exp < time.Now().Unix() || !mediaPublicTargetOK(target) {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	return s.mediaHLSPlaylistMode(bw, req, keep,
+		mediaHLSFetch{public: true}, target, 0, exp, 0)
+}
+
+// mediaPublicHLSSegment serves one public segment fetch:
+// the /media/fetch/seg route has already verified the
+// pubseg signature over target with expiry exp (the
+// signature minted by the playlist rewrite above) and
+// holds one slot of the public budget for the call, as
+// with the playlist entry above. A target
+// that turns out to be a nested playlist is rewritten the
+// same way, children still bound to exp. The d parameter is
+// only a nesting budget for honest players: the signature
+// binds target and exp, so resetting d can only re-walk
+// playlists already reachable from this signed target
+// inside its expiry, under the same port, slot and size
+// caps.
+func (s *runtimeState) mediaPublicHLSSegment(bw *bufio.Writer,
+	req *requestHead, keep bool, target string, exp int64) bool {
+	if (req.method != "GET" && req.method != "HEAD") ||
+		exp < time.Now().Unix() || len(target) > mediaHLSMaxTarget ||
+		!mediaPublicTargetOK(target) {
+		s.writeError(bw, req, 404, keep)
+		return keep
+	}
+	depth := 0
+	if d := queryValue(req.query, "d"); d != "" {
+		n, err := strconv.Atoi(d)
+		if err != nil || n < 0 || n > mediaHLSMaxDepth+1 {
+			s.writeError(bw, req, 404, keep)
+			return keep
+		}
+		depth = n
+	}
+	return s.mediaHLSSegmentMode(bw, req, keep,
+		mediaHLSFetch{public: true}, target, depth, exp)
+}
+
 // mediaItemPort is the explicit (or scheme-default) port of the
 // operator-added item URL: the one non-standard port its playlists
 // and segments may use.
@@ -129,6 +289,19 @@ func (s *runtimeState) mediaHLSRewrite(playlist, base, id string, depth int) str
 
 func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 	depth int, parentExp int64) (string, bool) {
+	return s.mediaHLSRewriteMode(playlist, base, depth, parentExp,
+		mediaHLSFetch{id: id})
+}
+
+// mediaHLSRewriteMode is the shared rewrite. Public mode
+// differs in exactly three places: child targets may only
+// use port 80/443 (never the playlist's own port), the child
+// link is the path-relative seg reference, and its signature
+// is the pubseg scope over the exact target URL. Expiry,
+// caps, dead-linking and tag scrubbing are identical, so a
+// public playlist can leak no more than a library one.
+func (s *runtimeState) mediaHLSRewriteMode(playlist, base string,
+	depth int, parentExp int64, f mediaHLSFetch) (string, bool) {
 	if depth > mediaHLSMaxDepth {
 		return "", false
 	}
@@ -141,7 +314,10 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 		exp = parentExp
 	}
 	uris := 0
-	dead := "/media/hls/" + id + "/r?u=&sig=&exp=0&d=0"
+	dead := "/media/hls/" + f.id + "/r?u=&sig=&exp=0&d=0"
+	if f.public {
+		dead = "seg?u=&sig=&exp=0&d=0"
+	}
 	rewrite := func(uri string) (string, bool) {
 		trimmed := strings.TrimSpace(uri)
 		// Inline keys (EXT-X-KEY URI="data:...;base64,...")
@@ -181,7 +357,7 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 		}
 		if err != nil || (abs.Scheme != "http" && abs.Scheme != "https") ||
 			len(abs.String()) > mediaHLSMaxTarget ||
-			!mediaRewriteTargetOK(abs, baseURL) {
+			!mediaRewriteTargetOKMode(abs, baseURL, f.public) {
 			// Never sign a non-http(s) or unsendably long target,
 			// and never leak the original URI either: point the
 			// player at a dead local path instead.
@@ -194,9 +370,24 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 			return dead, true
 		}
 		target := abs.String()
+		if f.public {
+			// Path-relative on purpose: resolved against
+			// the playlist URL, it lands on the sibling
+			// seg route from both the playlist route and
+			// a nested playlist served by the seg route,
+			// under any host name. The link alphabet
+			// (base64url, digits, ?&=) carries no dot,
+			// slash or colon, so the tag scrubber below
+			// cannot mistake it for an upstream address.
+			sig := s.mediaSign("pubseg", target, exp)
+			return "seg?u=" +
+				base64.RawURLEncoding.EncodeToString([]byte(target)) +
+				"&sig=" + sig + "&exp=" + strconv.FormatInt(exp, 10) +
+				"&d=" + strconv.Itoa(depth+1), true
+		}
 		sig := s.mediaSign("segd",
-			id+"|"+target+"|"+strconv.Itoa(depth+1), exp)
-		return "/media/hls/" + id + "/r?u=" +
+			f.id+"|"+target+"|"+strconv.Itoa(depth+1), exp)
+		return "/media/hls/" + f.id + "/r?u=" +
 			base64.RawURLEncoding.EncodeToString([]byte(target)) +
 			"&sig=" + sig + "&exp=" + strconv.FormatInt(exp, 10) +
 			"&d=" + strconv.Itoa(depth+1), true
@@ -314,7 +505,9 @@ func mediaIsSelfReference(abs, baseURL *url.URL) bool {
 // tokens. Declared取舍: a title that literally writes a
 // host/path or /path/path is mangled -- shape damage
 // beats an unsigned upstream address. The rewritten
-// local /media/hls/ paths are exempt.
+// local /media/hls/ paths are exempt; the public seg
+// references need no exemption, as their alphabet carries
+// no dot, slash or colon for the shapes below to match.
 func mediaScrubTagURLs(line string) string {
 	var out strings.Builder
 	out.Grow(len(line))
@@ -556,7 +749,23 @@ func mediaHostStaticBlocked(host string) bool {
 // Hostnames are not resolved here; the fetch gate resolves
 // and rejects non-public answers at fetch time.
 func mediaRewriteTargetOK(abs, baseURL *url.URL) bool {
+	return mediaRewriteTargetOKMode(abs, baseURL, false)
+}
+
+// mediaRewriteTargetOKMode with public=true drops the
+// playlist-base-port allowance: public children may only
+// use port 80/443, whatever port the playlist itself used.
+// Public mode also dead-links an http child of an https
+// playlist base: signing it would make the segment fetch
+// downgrade a link the visitor pasted as https (the fetch
+// gate refuses downgrade redirects, but a signed http
+// target is no redirect). Relative and protocol-relative
+// children inherit the base scheme and are unaffected.
+func mediaRewriteTargetOKMode(abs, baseURL *url.URL, public bool) bool {
 	if abs.User != nil || abs.Hostname() == "" {
+		return false
+	}
+	if public && baseURL.Scheme == "https" && abs.Scheme == "http" {
 		return false
 	}
 	host := strings.ToLower(abs.Hostname())
@@ -582,6 +791,9 @@ func mediaRewriteTargetOK(abs, baseURL *url.URL) bool {
 	}
 	if port == 80 || port == 443 {
 		return true
+	}
+	if public {
+		return false
 	}
 	basePort := 443
 	if baseURL.Scheme == "http" {
@@ -928,11 +1140,23 @@ func (s *runtimeState) mediaHLSPlaylist(bw *bufio.Writer, req *requestHead,
 func (s *runtimeState) mediaHLSPlaylistPort(bw *bufio.Writer,
 	req *requestHead, keep bool, item *mediaItem, target string,
 	depth int, parentExp int64, allowedPort int) bool {
+	return s.mediaHLSPlaylistMode(bw, req, keep,
+		mediaHLSItemFetch(item), target, depth, parentExp, allowedPort)
+}
+
+// mediaHLSPlaylistMode is the shared playlist fetch. Public
+// mode has no item (no Referer to send, no downgrade pair to
+// check) and fetches with the strict 80/443 policy on every
+// hop; allowedPort is ignored there because the strict
+// policy is checked first at the fetch gate.
+func (s *runtimeState) mediaHLSPlaylistMode(bw *bufio.Writer,
+	req *requestHead, keep bool, f mediaHLSFetch, target string,
+	depth int, parentExp int64, allowedPort int) bool {
 	if depth > mediaHLSMaxDepth {
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
-	if mediaHLSDowngrade(item, target) {
+	if f.item != nil && mediaHLSDowngrade(f.item, target) {
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
@@ -940,24 +1164,27 @@ func (s *runtimeState) mediaHLSPlaylistPort(bw *bufio.Writer,
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	hdr := map[string]string{}
-	if item.Referer != "" {
-		hdr["Referer"] = item.Referer
+	if f.item != nil && f.item.Referer != "" {
+		hdr["Referer"] = f.item.Referer
 	}
-	resp, final, err := s.mediaFetchAllowed(ctx, target, "GET", hdr, false,
-		allowedPort)
+	// Public mode refuses https->http redirect downgrades,
+	// same as the public stream route: a pasted https
+	// playlist must not silently become a cleartext fetch.
+	resp, final, err := s.mediaFetchAllowedMode(ctx, target, "GET", hdr,
+		f.public, allowedPort, f.public)
 	if err != nil || resp.StatusCode >= 400 {
 		status := 502
 		if resp != nil {
 			status = resp.StatusCode
 			_ = resp.Body.Close()
 		}
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-list", Entry: mediaEntryKind(s, req),
 			Ms: time.Since(start).Milliseconds(), Status: status})
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
-	return s.mediaHLSPlaylistRespCancel(bw, req, keep, item, final,
+	return s.mediaHLSPlaylistRespCancelMode(bw, req, keep, f, final,
 		depth, parentExp, resp, start, cancel)
 }
 
@@ -976,12 +1203,21 @@ func (s *runtimeState) mediaHLSPlaylistRespCancel(bw *bufio.Writer,
 	req *requestHead, keep bool, item *mediaItem, final string,
 	depth int, parentExp int64, resp *http.Response, start time.Time,
 	cancel context.CancelFunc) bool {
+	return s.mediaHLSPlaylistRespCancelMode(bw, req, keep,
+		mediaHLSItemFetch(item), final, depth, parentExp, resp,
+		start, cancel)
+}
+
+func (s *runtimeState) mediaHLSPlaylistRespCancelMode(bw *bufio.Writer,
+	req *requestHead, keep bool, f mediaHLSFetch, final string,
+	depth int, parentExp int64, resp *http.Response, start time.Time,
+	cancel context.CancelFunc) bool {
 	defer resp.Body.Close()
 	if resp.StatusCode == 300 || resp.StatusCode == 304 {
 		// Not a playlist answer: 300 used to rewrite its
 		// body as a 200 playlist, 304 has no body to
 		// rewrite. Both are upstream errors here.
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-list", Entry: mediaEntryKind(s, req),
 			Ms:     time.Since(start).Milliseconds(),
 			Status: 502})
@@ -994,32 +1230,67 @@ func (s *runtimeState) mediaHLSPlaylistRespCancel(bw *bufio.Writer,
 	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
 	if err != nil || len(raw) > 1<<20 ||
 		!mediaPrefixHasPlaylist(raw) {
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-list", Entry: mediaEntryKind(s, req),
 			In: int64(len(raw)), Ms: time.Since(start).Milliseconds(),
 			Status: 502})
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
-	out, ok := s.mediaHLSRewriteExp(string(raw), final, item.ID, depth, parentExp)
+	// The one rewrite choke point: library index, nested
+	// segment handoff, prog-item playlist and both public
+	// routes all rewrite through here, so the global slot
+	// taken here covers every face. Queueing past the wait
+	// budget is an honest 429 (recorded as such), never a
+	// truncated or unrewritten playlist.
+	release, acquired := mediaHLSRewriteAcquire()
+	if !acquired {
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
+			Kind: "hls-list", Entry: mediaEntryKind(s, req),
+			In: int64(len(raw)), Ms: time.Since(start).Milliseconds(),
+			Status: 429})
+		werr := writeResponse(bw, req, 429, plainContent,
+			[]byte("播放列表正在处理，请稍后重试"),
+			[]headerPair{{"Retry-After", "2"}}, keep)
+		return keep && werr == nil
+	}
+	out, ok := s.mediaHLSRewriteMode(string(raw), final, depth, parentExp, f)
+	release()
 	if !ok {
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-list", Entry: mediaEntryKind(s, req),
 			In: int64(len(raw)), Ms: time.Since(start).Milliseconds(),
 			Status: 502})
 		s.writeError(bw, req, 502, keep)
 		return keep
+	}
+	// Counting口径: the rewritten playlist body is counted
+	// once, under media (mediaRecord below: In = raw bytes
+	// fetched, Out = rewritten bytes sent, headers uncounted
+	// -- the same口径 as segment/prog/img streams, which
+	// write manually and never touch the site ledger).
+	// writeResponse would also add header+body to site, so
+	// the same body landed in both categories and inflated
+	// the category sum. Detach req.state for this one write
+	// (its only use there is the site ledger) and restore it
+	// immediately; wire bytes are unchanged.
+	var savedState *runtimeState
+	if req != nil {
+		savedState, req.state = req.state, nil
 	}
 	werr := writeResponse(bw, req, 200, "application/vnd.apple.mpegurl",
 		[]byte(out), []headerPair{{"Cache-Control", "private, no-store"},
 			{"Referrer-Policy", "no-referrer"}}, keep)
+	if req != nil {
+		req.state = savedState
+	}
 	outBytes := int64(len(out))
 	if werr != nil || req.method == "HEAD" {
 		outBytes = 0 // HEAD sends headers only; claim no body bytes
 	}
 	// Playlist bytes are real traffic: they belong in the same
 	// ledger as segment bytes, not in a blind spot.
-	s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+	s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 		Kind: "hls-list", Entry: mediaEntryKind(s, req),
 		In: int64(len(raw)), Out: outBytes,
 		Ms: time.Since(start).Milliseconds(), Status: 200})
@@ -1028,15 +1299,32 @@ func (s *runtimeState) mediaHLSPlaylistRespCancel(bw *bufio.Writer,
 
 func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	keep bool, item *mediaItem, target string, depth int, parentExp int64) bool {
+	return s.mediaHLSSegmentMode(bw, req, keep,
+		mediaHLSItemFetch(item), target, depth, parentExp)
+}
+
+// mediaHLSSegmentMode is the shared segment fetch, including
+// nested-playlist recognition and handoff. Public mode has
+// no item and fetches with the strict 80/443 policy on every
+// hop: the signed target's own port is never adopted as an
+// allowance, and the head probe and nested-playlist refetch
+// keep the same policy.
+func (s *runtimeState) mediaHLSSegmentMode(bw *bufio.Writer, req *requestHead,
+	keep bool, f mediaHLSFetch, target string, depth int, parentExp int64) bool {
 	if rng := req.headers["range"]; len(rng) > 256 {
 		s.writeError(bw, req, 416, keep)
 		return keep
 	}
-	if !s.mediaAcquire() {
-		return mediaWrite429(bw, req, keep)
+	if !f.public {
+		// Library mode takes a library stream slot here.
+		// Public mode takes none: the route handler holds
+		// a slot of the separate public budget instead.
+		if !s.mediaAcquire() {
+			return mediaWrite429(bw, req, keep)
+		}
+		defer s.mediaRelease()
 	}
-	defer s.mediaRelease()
-	if mediaHLSDowngrade(item, target) {
+	if f.item != nil && mediaHLSDowngrade(f.item, target) {
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
@@ -1050,29 +1338,35 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		"If-Range":          req.headers["if-range"],
 		"If-None-Match":     req.headers["if-none-match"],
 		"If-Modified-Since": req.headers["if-modified-since"]}
-	if item.Referer != "" {
-		hdr["Referer"] = item.Referer
+	if f.item != nil && f.item.Referer != "" {
+		hdr["Referer"] = f.item.Referer
 	}
-	// Port policy: 80/443, the item's own port, or the
-	// signed target's own port, on the first hop and every
-	// redirect hop. The target was signed only after the
+	// Port policy (library items): 80/443, the item's own
+	// port, or the signed target's own port, on the first hop
+	// and every redirect hop. The target was signed only after the
 	// rewrite gate restricted it to the playlist base port
 	// or 80/443; when that base came from a prog item's
 	// redirect to a non-standard port, fetching segments
 	// under the item port signed links that could never be
 	// fetched. A playlist still cannot aim this fetcher at
 	// a port its own base did not already use.
-	allowedPort := mediaItemPort(item)
-	if tu, terr := url.Parse(target); terr == nil &&
-		tu.Port() != "" {
-		if n, perr := strconv.Atoi(tu.Port()); perr == nil {
-			allowedPort = n
+	allowedPort := 0
+	if f.item != nil {
+		allowedPort = mediaItemPort(f.item)
+		if tu, terr := url.Parse(target); terr == nil &&
+			tu.Port() != "" {
+			if n, perr := strconv.Atoi(tu.Port()); perr == nil {
+				allowedPort = n
+			}
 		}
 	}
-	resp, final, err := s.mediaFetchAllowed(ctx, target, req.method, hdr,
-		false, allowedPort)
+	// Public mode passes f.public as the strict-policy flag:
+	// every hop, first and redirects alike, must use port
+	// 80/443, whatever port the signed target named.
+	resp, final, err := s.mediaFetchAllowedMode(ctx, target, req.method, hdr,
+		f.public, allowedPort, f.public)
 	if err != nil {
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			Ms: time.Since(start).Milliseconds(), Status: 502})
 		s.writeError(bw, req, 502, keep)
@@ -1086,7 +1380,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		defer resp.Body.Close()
 		in, out, complete := s.mediaStreamUpstreamCtx(
 			bw, req, resp, 0, cancel)
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			In: in, Out: out,
 			Ms:     time.Since(start).Milliseconds(),
@@ -1098,7 +1392,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		// a playlist body under it used to be rewritten
 		// as 200, a media CT streamed as a bare 300.
 		_ = resp.Body.Close()
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			Ms:     time.Since(start).Milliseconds(),
 			Status: 502})
@@ -1133,7 +1427,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 &&
 		skipsHead {
 		var conclusive bool
-		isPlaylist, conclusive = s.mediaSniffPlaylist(ctx, item,
+		isPlaylist, conclusive = s.mediaSniffPlaylistMode(ctx, f,
 			target, allowedPort)
 		if !conclusive {
 			// Fail closed: the probe is the leak defence,
@@ -1142,7 +1436,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 			// switch the defence off and stream raw.
 			_ = resp.Body.Close()
 			s.mediaRecord(mediaStat{At: start.Unix(),
-				Item: item.ID, Kind: "hls-seg",
+				Item: f.id, Kind: "hls-seg",
 				Entry:  mediaEntryKind(s, req),
 				Ms:     time.Since(start).Milliseconds(),
 				Status: 502})
@@ -1155,7 +1449,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 				s.writeError(bw, req, 502, keep)
 				return keep
 			}
-			return s.mediaHLSPlaylistPort(bw, req, keep, item,
+			return s.mediaHLSPlaylistMode(bw, req, keep, f,
 				target, depth, parentExp, allowedPort)
 		}
 	}
@@ -1169,7 +1463,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		prefix, sniffed, sniffErr = mediaReadSniffPrefix(resp.Body, cancel)
 		if sniffErr != nil && !sniffed {
 			_ = resp.Body.Close()
-			s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+			s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 				Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 				In: int64(len(prefix)),
 				Ms: time.Since(start).Milliseconds(), Status: 502})
@@ -1195,10 +1489,10 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 			// serve a truncated playlist as a complete 200,
 			// Content-Range swallowed.
 			_ = resp.Body.Close()
-			return s.mediaHLSPlaylistPort(bw, req, keep, item,
+			return s.mediaHLSPlaylistMode(bw, req, keep, f,
 				target, depth, parentExp, allowedPort)
 		}
-		return s.mediaHLSPlaylistRespCancel(bw, req, keep, item, final,
+		return s.mediaHLSPlaylistRespCancelMode(bw, req, keep, f, final,
 			depth, parentExp, resp, start, cancel)
 	}
 	defer resp.Body.Close()
@@ -1209,7 +1503,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	if resp.StatusCode < 400 && !mediaContentAllowed(resp.Header.Get("Content-Type")) &&
 		ctMain != "application/octet-stream" &&
 		ctMain != "binary/octet-stream" {
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			In: int64(len(prefix)),
 			Ms: time.Since(start).Milliseconds(), Status: 502})
@@ -1220,7 +1514,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		// Never relay an upstream error body, any type: a
 		// 404/416 with a playlist-shaped or text body leaked
 		// segment URLs the rewrite exists to withhold.
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
 		s.writeError(bw, req, 502, keep)
@@ -1231,14 +1525,14 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		maxBytes = 1 << 20 // key-sized
 	}
 	if resp.ContentLength > maxBytes {
-		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id,
 			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
 			Ms: time.Since(start).Milliseconds(), Status: 502})
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
 	in, out, complete := s.mediaStreamUpstreamCtx(bw, req, resp, maxBytes, cancel)
-	s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID, Kind: "hls-seg",
+	s.mediaRecord(mediaStat{At: start.Unix(), Item: f.id, Kind: "hls-seg",
 		Entry: mediaEntryKind(s, req), In: in, Out: out,
 		Ms: time.Since(start).Milliseconds(), Status: resp.StatusCode})
 	return keep && req.keepAlive && complete
@@ -1319,17 +1613,24 @@ func mediaRespSkipsHead(resp *http.Response) bool {
 func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
 	item *mediaItem, target string,
 	allowedPort int) (isPlaylist, conclusive bool) {
+	return s.mediaSniffPlaylistMode(ctx, mediaHLSItemFetch(item),
+		target, allowedPort)
+}
+
+func (s *runtimeState) mediaSniffPlaylistMode(ctx context.Context,
+	f mediaHLSFetch, target string,
+	allowedPort int) (isPlaylist, conclusive bool) {
 	probeCtx, probeCancel := context.WithTimeout(ctx,
 		mediaSniffTotal+10*time.Second)
 	defer probeCancel()
 	hdr := map[string]string{
 		"Range": "bytes=0-" + strconv.Itoa(mediaSniffMaxPrefix-1)}
-	if item.Referer != "" {
-		hdr["Referer"] = item.Referer
+	if f.item != nil && f.item.Referer != "" {
+		hdr["Referer"] = f.item.Referer
 	}
 	probeStart := time.Now()
-	resp, final, err := s.mediaFetchAllowed(probeCtx, target,
-		"GET", hdr, false, allowedPort)
+	resp, final, err := s.mediaFetchAllowedMode(probeCtx, target,
+		"GET", hdr, f.public, allowedPort, f.public)
 	if err != nil {
 		return false, false
 	}
@@ -1350,7 +1651,7 @@ func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
 	// be invisible in the ledger. Status 0: a probe is
 	// not a play and must not move LastPlay.
 	s.mediaRecord(mediaStat{At: probeStart.Unix(),
-		Item: item.ID, Kind: "hls-probe",
+		Item: f.id, Kind: "hls-probe",
 		In: int64(len(prefix)),
 		Ms: time.Since(probeStart).Milliseconds()})
 	if sniffErr != nil && !sniffed {

@@ -410,6 +410,19 @@ func lowMemExplicit() (bool, bool) {
 //     连旧拼写别名一起清，免得 ARGO_* 把旧值带回来（与
 //     classic 启动器 apply_console_relay_settings 同口径，
 //     只是 classic 漏了 TUNNEL_MODE、thin 根本不回放）。
+//   - 无标记的存量 settings 凭据对补缺回放（G2 P1）：旧版
+//     把令牌+固定域名封进 settings 却没写 RELAY_CONSOLE，
+//     回放不进 environ，连接器按无凭据跑 quick，核心 adopt
+//     又公布 settings 里的死固定域名，循环不止。environ 对
+//     不完整时用 settings 补齐缺失的一半（两半都缺补两半，
+//     一半在面板、一半在 settings 也补成对）；environ 已是
+//     完整面板对时一字不动，面板轮换仍说了算。补缺只补
+//     能凑成完整对的：settings 落单、域名不合法/是临时
+//     域名时不补，落单口径仍走下面的降级/诊断。显式关
+//     （mode=off、enable=0、离线）时凭据是停放的，不补；
+//     mode=quick 时也不补——quick 本就忽略凭据对，把固定
+//     域名塞进 environ 只会让 adopt 公布死域名，quick 与
+//     凭据对共存由控制台保存校验拒绝（adminSave）。
 //   - 固定域名落单（有域名没令牌）时降级临时隧道（与隧道
 //     模块同口径）：警告并清掉固定域名，免得核心把一个没人
 //     注册的域名当已上线公布；但隧道请求本身保留——域名本
@@ -484,6 +497,75 @@ func applyBootSettingsReplay(saved map[string]string) {
 	for _, key := range []string{"OFFLINE_MODE", "DISABLE_ARGO"} {
 		if def, ok := buildDefaultValue(key); ok && envTruthy(def) {
 			return
+		}
+	}
+	// Stock settings pair without the ownership marker: fill
+	// the missing half (or both) into the environ so the
+	// connector starts fixed instead of quick while adopt
+	// publishes the settings hostname dead. A complete environ
+	// pair is the panel's and is never overwritten; a fill
+	// happens only when environ+settings together complete
+	// the pair, so a lone settings half stays lone (the
+	// downgrade/diagnosis below keeps its meaning). Explicit
+	// off already returned above; quick is skipped here for
+	// the reason in the function comment. Filled values go
+	// through setOrClear, i.e. recorded self-published: the
+	// boot snapshot must not reclassify them as panel copies
+	// and strip the settings pair on the next console save.
+	if saved["RELAY_CONSOLE"] != "1" && mode != "quick" {
+		envSecret := bootEnvRaw("TUNNEL_SECRET") != "" ||
+			bootEnvRaw("ARGO_AUTH") != "" ||
+			bootEnvRaw("TUNNEL_TOKEN") != ""
+		// The hostname half as the connector resolves it:
+		// first non-empty spelling wins, and a temporary or
+		// unusable name there is a missing half, not a pair.
+		envHost := ""
+		for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
+			raw := bootEnvRaw(key)
+			if raw == "" {
+				continue
+			}
+			if host := normalizeRelayHost(raw); host != "" &&
+				!isTempRelayHost(host) {
+				envHost = host
+			}
+			break
+		}
+		// A canonical empty entry is a clear tombstone: an
+		// alias-spelled stock value behind it must not
+		// resurrect through the fill.
+		savedSecret := ""
+		if v, ok := saved["TUNNEL_SECRET"]; ok {
+			savedSecret = strings.TrimSpace(v)
+		} else {
+			for _, key := range []string{"ARGO_AUTH", "TUNNEL_TOKEN"} {
+				if v := strings.TrimSpace(saved[key]); v != "" {
+					savedSecret = v
+					break
+				}
+			}
+		}
+		savedHost := ""
+		if v, ok := saved["PUBLIC_HOST"]; ok {
+			if host := normalizeRelayHost(v); host != "" &&
+				!isTempRelayHost(host) {
+				savedHost = host
+			}
+		} else if host := normalizeRelayHost(saved["ARGO_DOMAIN"]); host != "" &&
+			!isTempRelayHost(host) {
+			savedHost = host
+		}
+		if (envSecret || savedSecret != "") &&
+			(envHost != "" || savedHost != "") {
+			if !envSecret {
+				setOrClear("TUNNEL_SECRET", savedSecret)
+				_ = envUnset("ARGO_AUTH")
+				_ = envUnset("TUNNEL_TOKEN")
+			}
+			if envHost == "" {
+				setOrClear("PUBLIC_HOST", savedHost)
+				_ = envUnset("ARGO_DOMAIN")
+			}
 		}
 	}
 	token := bootEnvRaw("TUNNEL_SECRET") != "" ||

@@ -1,7 +1,355 @@
 package main
 
 /*
+#define _GNU_SOURCE
 #include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+extern char **environ;
+
+// Declared explicitly: cgo's preamble lands after system headers
+// that may already have fixed the feature-test macros, leaving
+// process_vm_readv implicitly declared (int return, truncating
+// the ssize_t count).
+extern ssize_t process_vm_readv(pid_t pid,
+	const struct iovec *local_iov, unsigned long liovcnt,
+	const struct iovec *remote_iov, unsigned long riovcnt,
+	unsigned long flags);
+
+// read_env: safe-copy environ reader, identical to the core
+// module's (env_libc_linux.go, F12). glibc getenv takes no lock
+// while setenv/unsetenv realloc/free the environ array, and the
+// writers that matter here -- the core module (a separate Go
+// runtime, its libcEnvMu is not ours), the launcher, any library
+// -- take no lock this module can share, so a plain getenv walk
+// can dereference the freed array and segfault. read_env never
+// dereferences the array or an entry: it copies them with
+// process_vm_readv on its own process and validates the snapshot
+// (array and entry pointers unchanged), retrying torn copies.
+// Falls back to getenv only if the syscall is blocked
+// (EPERM/ENOSYS). Returns value length, 0 absent, -1 present but
+// empty, -2 value longer than the buffer. Keep in sync with core.
+static int read_env_getenv(const char *name, char *buf, int cap) {
+	const char *v = getenv(name);
+	int n;
+
+	if (cap > 0) {
+		buf[0] = '\0';
+	}
+	if (v == NULL) {
+		return 0;
+	}
+	if (v[0] == '\0') {
+		return -1;
+	}
+	for (n = 0; v[n] != '\0' && n < cap - 1; n++) {
+		buf[n] = v[n];
+	}
+	buf[n] = '\0';
+	if (v[n] != '\0') {
+		return -2;
+	}
+	return n;
+}
+
+// copy_remote copies n bytes from src in this process without
+// dereferencing src. Returns the byte count, or -1 with errno set.
+static ssize_t copy_remote(void *dst, const void *src, size_t n) {
+	struct iovec local;
+	struct iovec remote;
+	ssize_t got;
+	int tries;
+
+	local.iov_base = dst;
+	local.iov_len = n;
+	remote.iov_base = (void *)src;
+	remote.iov_len = n;
+	for (tries = 0; tries < 4; tries++) {
+		got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+		if (got >= 0 || errno != EINTR) {
+			return got;
+		}
+	}
+	return got;
+}
+
+static int copy_unavailable(void) {
+	return errno == EPERM || errno == ENOSYS;
+}
+
+static int read_env(const char *name, char *buf, int cap) {
+	size_t klen = strlen(name);
+	long pagesize;
+	int attempt;
+
+	if (cap > 0) {
+		buf[0] = '\0';
+	}
+	if (klen == 0 || cap <= 0 || strchr(name, '=') != NULL) {
+		return 0;
+	}
+	pagesize = sysconf(_SC_PAGESIZE);
+	if (pagesize <= 0) {
+		pagesize = 4096;
+	}
+
+	for (attempt = 0; attempt < 8; attempt++) {
+		char **envp = environ;
+		char **arr = NULL;
+		char **arr2 = NULL;
+		char *heads = NULL;
+		char *entry = NULL;
+		struct iovec *local = NULL;
+		struct iovec *remote = NULL;
+		size_t *rlens = NULL;
+		size_t acap = 512;
+		size_t count = 0;
+		size_t hlen = klen + 1;
+		long match = -1;
+		int result = 0;
+		int state = 0; // 0 ok, 1 retry, 2 fallback to getenv
+
+		if (envp == NULL) {
+			return 0;
+		}
+
+		// Snapshot the pointer array, growing until its NULL
+		// terminator is inside the copy. A short copy that
+		// still contains the terminator is fine: the array
+		// itself is mapped, so a fault can only start past
+		// its end.
+		for (;;) {
+			ssize_t got;
+			size_t nptr, i;
+			int found = 0;
+
+			arr = (char **)malloc(acap * sizeof(char *));
+			if (arr == NULL) {
+				return read_env_getenv(name, buf, cap);
+			}
+			got = copy_remote(arr, envp, acap * sizeof(char *));
+			if (got < 0) {
+				state = copy_unavailable() ? 2 : 1;
+				break;
+			}
+			nptr = (size_t)got / sizeof(char *);
+			for (i = 0; i < nptr; i++) {
+				if (arr[i] == NULL) {
+					count = i;
+					found = 1;
+					break;
+				}
+			}
+			if (found) {
+				break;
+			}
+			free(arr);
+			arr = NULL;
+			if ((size_t)got < acap * sizeof(char *) ||
+			    acap >= 16384) {
+				state = 1; // fault before terminator, or absurd
+				break;
+			}
+			acap *= 2;
+			envp = environ;
+			if (envp == NULL) {
+				return 0;
+			}
+		}
+
+		// Batch-copy each entry's head (name plus '=').
+		if (state == 0 && count > 0) {
+			size_t i, off;
+
+			heads = (char *)malloc(count * hlen);
+			local = (struct iovec *)malloc(count * sizeof(*local));
+			remote = (struct iovec *)malloc(count * sizeof(*remote));
+			rlens = (size_t *)malloc(count * sizeof(*rlens));
+			if (heads == NULL || local == NULL ||
+			    remote == NULL || rlens == NULL) {
+				free(arr); free(heads); free(local);
+				free(remote); free(rlens);
+				return read_env_getenv(name, buf, cap);
+			}
+			memset(heads, 0, count * hlen);
+			for (i = 0; i < count; i++) {
+				size_t room = (size_t)pagesize -
+					((uintptr_t)arr[i] &
+					 (uintptr_t)(pagesize - 1));
+				rlens[i] = hlen < room ? hlen : room;
+				local[i].iov_base = heads + i * hlen;
+				local[i].iov_len = rlens[i];
+				remote[i].iov_base = arr[i];
+				remote[i].iov_len = rlens[i];
+			}
+			for (off = 0; off < count && state == 0; ) {
+				size_t chunk = count - off;
+				size_t expect = 0, j;
+				ssize_t got;
+				int tries;
+
+				if (chunk > 512) {
+					chunk = 512;
+				}
+				for (j = 0; j < chunk; j++) {
+					expect += rlens[off + j];
+				}
+				got = -1;
+				for (tries = 0; tries < 4; tries++) {
+					got = process_vm_readv(getpid(),
+						local + off, (int)chunk,
+						remote + off, (int)chunk, 0);
+					if (got >= 0 || errno != EINTR) {
+						break;
+					}
+				}
+				if (got < 0) {
+					state = copy_unavailable() ? 2 : 1;
+				} else if ((size_t)got < expect) {
+					// An entry pointer was wild or
+					// freed mid-copy: discard.
+					state = 1;
+				}
+				off += chunk;
+			}
+		}
+
+		// First exact name match wins, as with getenv.
+		if (state == 0) {
+			size_t i;
+
+			for (i = 0; i < count; i++) {
+				char *head = heads + i * hlen;
+
+				if (rlens[i] == hlen) {
+					if (memcmp(head, name, klen) == 0 &&
+					    head[klen] == '=') {
+						match = (long)i;
+						break;
+					}
+					continue;
+				}
+				// Head truncated at a page boundary.
+				// Only a prefix match needs the rest.
+				if (memcmp(head, name, rlens[i]) != 0) {
+					continue;
+				}
+				entry = (char *)malloc(hlen);
+				if (entry == NULL) {
+					free(arr); free(heads); free(local);
+					free(remote); free(rlens);
+					return read_env_getenv(name, buf, cap);
+				}
+				{
+					ssize_t got = copy_remote(entry, arr[i], hlen);
+					if (got < (ssize_t)hlen) {
+						state = (got < 0 && copy_unavailable()) ? 2 : 1;
+						break;
+					}
+				}
+				if (memcmp(entry, name, klen) == 0 &&
+				    entry[klen] == '=') {
+					match = (long)i;
+					break;
+				}
+				free(entry);
+				entry = NULL;
+			}
+		}
+
+		// Copy the matched entry far enough to tell a value
+		// that fits from one that does not: cap value bytes
+		// with no NUL among them means length >= cap.
+		if (state == 0 && match >= 0) {
+			size_t want = klen + 1 + (size_t)cap;
+			ssize_t got;
+
+			free(entry);
+			entry = (char *)malloc(want);
+			if (entry == NULL) {
+				free(arr); free(heads); free(local);
+				free(remote); free(rlens);
+				return read_env_getenv(name, buf, cap);
+			}
+			got = copy_remote(entry, arr[match], want);
+			if (got < 0) {
+				state = copy_unavailable() ? 2 : 1;
+			} else if ((size_t)got < klen + 1 ||
+				   memcmp(entry, name, klen) != 0 ||
+				   entry[klen] != '=') {
+				state = 1;
+			} else {
+				char *value = entry + klen + 1;
+				size_t avail = (size_t)got - (klen + 1);
+				size_t scan = avail < (size_t)cap ?
+					avail : (size_t)cap;
+				char *nul = (char *)memchr(value, '\0', scan);
+
+				if (nul != NULL) {
+					size_t len = (size_t)(nul - value);
+					if (len == 0) {
+						result = -1;
+					} else {
+						memcpy(buf, value, len);
+						buf[len] = '\0';
+						result = (int)len;
+					}
+				} else if (avail >= (size_t)cap) {
+					result = -2;
+				} else {
+					// Fault before the value's NUL:
+					// the entry moved under us.
+					state = 1;
+				}
+			}
+		}
+
+		// Validate: same array, same entry pointers. Any
+		// writer that landed during the snapshot -- fresh
+		// key (array realloc), existing key (entry pointer
+		// swap), unset (shift) -- changes one of these.
+		if (state == 0) {
+			ssize_t got;
+
+			arr2 = (char **)malloc((count + 1) * sizeof(char *));
+			if (arr2 == NULL) {
+				free(arr); free(heads); free(local);
+				free(remote); free(rlens); free(entry);
+				return read_env_getenv(name, buf, cap);
+			}
+			got = copy_remote(arr2, envp,
+					  (count + 1) * sizeof(char *));
+			if (got < 0 && copy_unavailable()) {
+				state = 2;
+			} else if (environ != envp ||
+				   got != (ssize_t)((count + 1) *
+						    sizeof(char *)) ||
+				   memcmp(arr, arr2,
+					  (count + 1) * sizeof(char *)) != 0) {
+				state = 1;
+			}
+		}
+
+		free(arr); free(arr2); free(heads); free(local);
+		free(remote); free(rlens); free(entry);
+		if (state == 0) {
+			return result;
+		}
+		if (state == 2) {
+			return read_env_getenv(name, buf, cap);
+		}
+		if (cap > 0) {
+			buf[0] = '\0';
+		}
+	}
+	// Writers churned through every attempt: report absent
+	// rather than a torn value. The next poll re-reads.
+	return 0;
+}
 */
 import "C"
 
@@ -45,7 +393,10 @@ import (
 // re-reads on refresh):
 //
 //	PUBLIC_HOST / ARGO_DOMAIN  the relay hostname this module publishes
-//	TUNNEL_SECRET / ARGO_AUTH  the token, when the tunnel is a named one
+//	TUNNEL_SECRET / ARGO_AUTH / TUNNEL_TOKEN  the token, when the
+//	                           tunnel is a named one (that alias order:
+//	                           the core's canonical order, see tunnelToken)
+//	TUNNEL_MODE                quick | fixed | off (see resolveTunnelStart)
 //	CDN_PROTOCOL / ARGO_PROTOCOL  http2 (default), quic, or auto
 //
 // The origin URL is passed in by the launcher (cf_start): it is the public
@@ -443,7 +794,16 @@ var (
 	// the connector has since died. It is what lets cf_state tell "never asked"
 	// apart from "asked and it went away".
 	started bool
-	quit    chan struct{}
+	// refuseReason is the dedicated diagnosis of the last
+	// start() configuration refusal (resolveTunnelStart:
+	// nodomain/notoken/nopair/off), latched so cf_state and
+	// cf_lasterr can tell it apart from a download/load/start
+	// failure after cf_start returns 1 -- including after the
+	// caller's cleanup cf_stop, which must not erase the
+	// diagnosis it is cleaning up after. Cleared by the next
+	// start() that passes resolution.
+	refuseReason string
+	quit         chan struct{}
 	// gen identifies the current start. A stopped connector exits
 	// asynchronously; its exit path (running=false, lastErr,
 	// hostname capture) must never clobber a newer start that
@@ -521,12 +881,15 @@ var (
 //	"Your quick Tunnel has been created! Visit it at https://x.trycloudflare.com"
 var hostPattern = regexp.MustCompile(`https://[A-Za-z0-9-]+\.trycloudflare\.com`)
 
-// libcEnvMu serialises this module's libc environ access: glibc
-// getenv takes no lock while setenv/unsetenv realloc and free the
-// environ array, so an unlocked getenv racing a write segfaults on
-// the freed array (core R102). This lock only covers writers inside
-// this module -- the core module is a separate Go runtime and the
-// launcher writes from Python/Node, neither can share it.
+// libcEnvMu serialises this module's own libc environ writes
+// against its reads: glibc getenv takes no lock while
+// setenv/unsetenv realloc and free the environ array, so an
+// unlocked getenv racing a write segfaults on the freed array
+// (core R102/F12). This lock only covers writers inside this
+// module -- the core module is a separate Go runtime and the
+// launcher writes from Python/Node, neither can share it -- so
+// the reader (read_env, above) safe-copies and validates its
+// snapshot instead of dereferencing the array.
 var libcEnvMu sync.RWMutex
 
 func envSet(key, value string) error {
@@ -535,7 +898,8 @@ func envSet(key, value string) error {
 	return os.Setenv(key, value)
 }
 
-// getenvLive reads a variable through libc getenv, which sees values added
+// getenvLive reads a variable through the live libc environ (read_env),
+// which sees values added
 // with setenv after process start. Go's os.Getenv reads the environ snapshot
 // taken when the runtime started, so it is blind to anything the launcher
 // set with os.environ after exec -- which is exactly how secrets from the
@@ -545,15 +909,30 @@ func envSet(key, value string) error {
 // tunnel, but this module reads "" and runs --url instead.
 // cgo is already linked (this is a c-shared module), so this costs one call.
 func getenvLive(name string) string {
+	v, _ := getenvLivePresent(name)
+	return v
+}
+
+// getenvLivePresent is getenvLive plus whether the name exists
+// in the libc environ at all (present-but-empty included).
+func getenvLivePresent(name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
+	// RLock excludes this module's own writers; read_env's
+	// safe-copy snapshot covers writers outside it (F12).
 	libcEnvMu.RLock()
-	defer libcEnvMu.RUnlock()
-	ptr := C.getenv(cname)
-	if ptr == nil {
-		return ""
+	var buf [16384]C.char
+	n := C.read_env(cname, &buf[0], C.int(len(buf)))
+	libcEnvMu.RUnlock()
+	if n > 0 {
+		return C.GoString(&buf[0]), true
 	}
-	return C.GoString(ptr)
+	// -1 present-but-empty, -2 present but longer than the
+	// buffer (unusable, never truncated), 0 absent.
+	return "", n != 0
 }
 
 // getenvAny returns the value for name from the live libc environ
@@ -563,16 +942,7 @@ func getenvLive(name string) string {
 // effect on the next cf_start without restarting the process: the
 // snapshot still holds whatever was there when this module loaded.
 func getenvAny(name string) string {
-	cname := C.CString(name)
-	defer C.free(unsafe.Pointer(cname))
-	libcEnvMu.RLock()
-	ptr := C.getenv(cname)
-	var live string
-	if ptr != nil {
-		live = C.GoString(ptr)
-	}
-	libcEnvMu.RUnlock()
-	if ptr != nil {
+	if live, present := getenvLivePresent(name); present {
 		return strings.TrimSpace(live)
 	}
 	return strings.TrimSpace(os.Getenv(name))
@@ -591,8 +961,72 @@ func firstEnv(names ...string) string {
 	return ""
 }
 
-func tunnelToken() string  { return firstEnv("TUNNEL_TOKEN", "TUNNEL_SECRET", "ARGO_AUTH") }
+// tunnelToken resolves the named-tunnel token in the core's
+// canonical alias order TUNNEL_SECRET > ARGO_AUTH > TUNNEL_TOKEN
+// (core.go alias table). The old TUNNEL_TOKEN-first order was a
+// live bug, not a spelling preference: start() itself publishes
+// the token it used into TUNNEL_TOKEN for the connector, so after
+// a panel save wrote a NEW token to TUNNEL_SECRET while the stale
+// TUNNEL_TOKEN from the previous run still sat in the environ,
+// the next start read the OLD token back and the fixed tunnel
+// never came up (G2). TUNNEL_TOKEN stays as the last-resort
+// legacy spelling for deployments that only ever set it.
+func tunnelToken() string {
+	return firstEnv("TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN")
+}
 func tunnelDomain() string { return firstEnv("PUBLIC_HOST", "ARGO_DOMAIN") }
+
+// resolveTunnelStart applies TUNNEL_MODE at the execution layer
+// (G2: the mode was honoured by the panel/core decision but not
+// by the connector start itself, so quick+credential-pair still
+// ran fixed, fixed+no-pair still ran quick, and quick+orphan
+// token was refused). It returns the effective token/domain to
+// run with, or a dedicated refusal reason:
+//
+//	quick            ignore token and domain entirely: temporary
+//	                 tunnel, even with a complete pair or an
+//	                 orphan token configured.
+//	fixed            require the complete pair; an incomplete
+//	                 pair is refused, never degraded to quick:
+//	                 token-only "nodomain", domain-only
+//	                 "notoken", neither "nopair".
+//	off/none/disabled  refuse with "off": do not start.
+//	anything else    (empty, "on", unknown spellings) legacy
+//	                 inference from the pair: token+domain
+//	                 fixed, domain-only or neither quick, and
+//	                 an orphan token refused as "nodomain" --
+//	                 a named tunnel with no hostname can never
+//	                 publish an entry and would warm forever.
+//
+// The reason vocabulary is deliberately distinct from the
+// download/load/start failures the host records for a module it
+// could not fetch, map, or launch: these refusals are
+// configuration verdicts, and retrying the download cannot fix
+// them. start() latches the reason into cf_state/cf_lasterr.
+func resolveTunnelStart(mode, token, domain string) (string, string, string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "quick":
+		return "", "", ""
+	case "fixed":
+		switch {
+		case token != "" && domain != "":
+			return token, domain, ""
+		case token != "":
+			return "", "", "nodomain"
+		case domain != "":
+			return "", "", "notoken"
+		default:
+			return "", "", "nopair"
+		}
+	case "off", "none", "disabled":
+		return "", "", "off"
+	default:
+		if token != "" && domain == "" {
+			return "", "", "nodomain"
+		}
+		return token, domain, ""
+	}
+}
 
 // tunnelProtocol is the transport the connector should use.
 //
@@ -673,7 +1107,9 @@ func registerBuildInfoOnce() {
 
 // start runs the tunnel client inside the calling process.
 //
-// Two modes, selected by whether a token is configured:
+// TUNNEL_MODE is resolved first (resolveTunnelStart): quick
+// ignores any configured pair, fixed requires the complete
+// pair, off refuses. Without an explicit mode the pair decides:
 //
 //	fixed  a named tunnel. The connector runs `tunnel run` with TUNNEL_TOKEN in
 //	       the environment and never prints a hostname; the operator's public
@@ -687,21 +1123,43 @@ func registerBuildInfoOnce() {
 // connector generation to finish exiting. A var for tests.
 var startPrevWait = 60 * time.Second
 
+// refuseStart records a configuration refusal and makes sure
+// no connector keeps running under a mode/configuration that
+// no longer permits it: a start asked under TUNNEL_MODE=off,
+// or with a fixed pair that has since been broken, must not
+// leave the previous connector publishing behind the refusal.
+// cf_stop also latches any in-flight start, so a concurrent
+// start that resolved the old configuration aborts instead of
+// resurrecting the connector. The reason is latched for
+// cf_state and mirrored into cf_lasterr (set after the stop,
+// so a dying connector's exit error cannot overwrite the
+// diagnosis), distinguishing it from download/load failures.
+func refuseStart(reason string) int {
+	mu.Lock()
+	refuseReason = reason
+	mu.Unlock()
+	_ = cf_stop()
+	errMu.Lock()
+	lastErr = reason
+	errMu.Unlock()
+	return 1
+}
+
 func start(localURL string) int {
-	token := tunnelToken()
 	proto := tunnelProtocol()
-	domain := tunnelDomain()
-	if token != "" && domain == "" {
-		// A named tunnel with no configured hostname can never
-		// publish an entry: the connector would run, register,
-		// and cf_host would stay empty while the host waits in
-		// "warming" forever. Refuse so the caller records a hard
-		// failure and the operator sees the missing half of the
-		// pair. (Domain without token is the opposite half: it
-		// degrades to a working quick tunnel whose real hostname
-		// replaces the configured one, so it is not refused.)
-		return 1
+	// TUNNEL_MODE is read here, at the execution layer, not
+	// only by the panel/core decision that asked for a start:
+	// a caller that still asks (watchdog adopt, stale intent,
+	// classic launcher) must not resurrect a fixed tunnel
+	// under quick/off or degrade fixed to quick (G2).
+	token, domain, refuse := resolveTunnelStart(
+		getenvAny("TUNNEL_MODE"), tunnelToken(), tunnelDomain())
+	if refuse != "" {
+		return refuseStart(refuse)
 	}
+	mu.Lock()
+	refuseReason = ""
+	mu.Unlock()
 
 	// Configuration fingerprint for adopt-vs-restart below.
 	// The token is hashed, never stored raw.
@@ -2257,7 +2715,8 @@ func cf_probe(timeoutMs C.int) C.int {
 // The host sees a subscription with two entries and nothing else; the reasons
 // behind that are several and only this module can tell them apart. Handing back
 // a short word keeps the host out of the diagnosis and keeps the vocabulary in
-// one place.
+// one place. Configuration refusals answer their dedicated reason
+// (nodomain/notoken/nopair/off), not stopped/idle.
 //
 //export cf_state
 func cf_state() *C.char {
@@ -2276,6 +2735,7 @@ func state() string {
 	hostMu.Lock()
 	runningNow := running
 	wasStarted := started
+	refused := refuseReason
 	h := hostReadyLocked()
 	known := hostname != ""
 	pending := stopPendingLocked() ||
@@ -2295,6 +2755,12 @@ func state() string {
 		return "connecting"
 	case runningNow:
 		return "noanswer"
+	case refused != "":
+		// The last start was refused on configuration
+		// (nodomain/notoken/nopair/off): say which, instead
+		// of the generic stopped/idle a download or load
+		// failure also produces.
+		return refused
 	case wasStarted:
 		// start() was called and the client is no longer running: it died, or
 		// the edge rejected it. Distinct from "idle" (never asked) and from

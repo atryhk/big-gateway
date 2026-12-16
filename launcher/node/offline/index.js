@@ -506,14 +506,21 @@ const ABOUT = '<!doctype html><html lang="en"><head>' +
   'directory, with a driftline-settings.dat.bak backup. Damaged copies may be kept aside as .bad-<time> files.</p>' +
   '<p><a href="/">Play</a> - ' +
   '<a href="/leaderboard">Leaderboard</a></p></body></html>';
-const ADMIN = '<!doctype html><html lang="en"><head>' +
-  '<meta charset="utf-8"><title>Driftline Admin</title></head>' +
-  '<body><h1>Driftline Admin</h1>' +
-  '<form method="post" action="/admin/login">' +
-  '<label>Password <input type="password" name="password" ' +
-  'autocomplete="current-password"></label> ' +
-  '<button type="submit">Sign in</button></form>' +
-  '</body></html>';
+// 登录页同引擎普通门：深色/viewport/双语。
+const ADMIN_HEAD = '<!doctype html><html lang="zh"><head><meta charset="utf-8">' +
+  '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+  '<title>Driftline Admin · Driftline</title>' +
+  '<style>body{color-scheme:dark;font-family:system-ui,sans-serif;background:#0d1117;' +
+  'color:#e6edf3;max-width:640px;margin:40px auto;padding:0 16px 96px}' +
+  'label{display:block;margin:14px 0 4px}input{width:100%;padding:8px;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d}' +
+  'button{margin-top:18px;padding:10px 22px;background:#1f6feb;color:#fff;border:0}input,button{border-radius:6px}' +
+  '.note{color:#8b949e;font-size:14px}.err{color:#ff9c9c}</style>' +
+  '</head><body><h1>Driftline Admin</h1>';
+const ADMIN_FORM = '<form method="post" action="/admin/login">' +
+  '<label>Password · 管理员口令</label><input type="password" name="password" autocomplete="current-password">' +
+  '<button type="submit">Sign in · 登录</button></form></body></html>';
+const ADMIN = ADMIN_HEAD + '<p class="note">Administrator sign-in · 管理员登录。</p>' + ADMIN_FORM;
+const ADMIN_WAIT = ADMIN_HEAD + '<p class="err">Starting; please retry soon. · 服务启动中，请稍后再试。</p>' + ADMIN_FORM;
 const SPECTATE_PAGE = '<!doctype html><html lang="en"><head>' +
   '<meta charset="utf-8"><title>Driftline spectate</title>' +
   '<link rel="stylesheet" href="/assets/game.css"></head><body>' +
@@ -535,6 +542,7 @@ const MEDIA_PAGE = '<!doctype html><html lang="en"><head>' +
   '<p>A small private media library for the server owner. ' +
   'Direct fetch, no transcoding, no cache library; playback ' +
   'links are signed and shared by the owner.</p>' +
+  '<p>This page is public: anyone can view it without signing in. Playback needs a signed link from the owner.</p>' +
   '<p><a href="/">Play</a> - <a href="/spectate">Spectate</a> - ' +
   '<a href="/leaderboard">Leaderboard</a></p></body></html>';
 function spectate() {
@@ -768,8 +776,9 @@ let srvRebuilding = false;
 function serveGame() {
   return http.createServer(async (req, res) => {
     const urlPath = req.url.split('?')[0];
-    const send = (body, kind, extra) => {
-      res.writeHead(200, Object.assign({ 'Content-Type': kind || 'application/json',
+    const allowPost = urlPath === '/api/score' || urlPath === '/admin/login';
+    const send = (body, kind, extra, status) => {
+      res.writeHead(status || 200, Object.assign({ 'Content-Type': kind || 'application/json',
         'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
         Server: 'Driftline/1.0',
         'Content-Length': typeof body === 'string' ? Buffer.byteLength(body) : body.length }, extra || {}));
@@ -785,15 +794,15 @@ function serveGame() {
       res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
         Server: 'Driftline/1.0',
-        Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
+        Allow: allowPost ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
       res.end();
     };
     if (req.method === 'OPTIONS') {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-cache',
-        'X-Content-Type-Options': 'nosniff', Server: 'Driftline/1.0', Allow: urlPath === '/api/score' ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
+        'X-Content-Type-Options': 'nosniff', Server: 'Driftline/1.0', Allow: allowPost ? 'POST, OPTIONS' : 'GET, HEAD, OPTIONS', 'Content-Length': 0 });
       res.end(); return;
     }
-    if ((req.method === 'POST' && urlPath !== '/api/score') ||
+    if ((req.method === 'POST' && !allowPost) ||
         ((req.method === 'GET' || req.method === 'HEAD') &&
          urlPath === '/api/score') ||
         !['GET', 'HEAD', 'POST', 'OPTIONS'].includes(req.method)) {
@@ -847,7 +856,11 @@ function serveGame() {
     } else if (urlPath === '/assets/arena.json') {
       send(ARENA_JSON);
     } else if (urlPath === '/admin') {
-      send(ADMIN, 'text/html; charset=utf-8');
+      send(ADMIN, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' });
+    } else if (req.method === 'POST' && urlPath === '/admin/login') {
+      req.resume();
+      send(ADMIN_WAIT, 'text/html; charset=utf-8',
+        { 'Cache-Control': 'no-store', 'Retry-After': '5' }, 503);
     } else if (req.method === 'POST' &&
         req.url.split('?')[0] === '/api/score') {
       // 体帽 4096 真执法：累计超帽即 413 断开，不排空解析。

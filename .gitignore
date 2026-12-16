@@ -117,3 +117,9 @@ media.dat
 net-manifest-record.tmp-*
 *.part-*
 *.part
+
+# traffic ledger backup family (media-backend batch)
+.c8.bak
+*.c8.bak
+.c[0-9].bak
+*.c[0-9].bak

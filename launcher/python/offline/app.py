@@ -534,14 +534,21 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <a href="/admin">Admin</a></p>
 <script src="/assets/game.js"></script></body></html>"""
 ABOUT = '<!doctype html><html lang="en"><head><meta charset="utf-8"> <title>About Driftline</title></head><body><h1>About Driftline</h1> <p>Driftline is a small browser arena shooter. Scores go to the local leaderboard. Ambient bot pilots keep it warm; humans get priority and bots yield. The count includes bots. UDP datagrams on the same port get real replies; the browser uses the presence socket.</p> <p>The native engine ships with the server and runs locally. Server status: <a href="/api/status">/api/status</a>.</p> <p>State is in .local/state/: driftline-store.json (driftline-store.json.bak backup), driftline.json (leaderboard, .bak backup), driftline-cache.db and session.dat. Settings are in driftline-settings.dat (driftline-settings.dat.bak backup). Damaged copies may be kept as .bad-<time>.</p> <p><a href="/">Play</a> - <a href="/leaderboard">Leaderboard</a></p> </body></html>'
-ADMIN = ('<!doctype html><html lang="en"><head><meta charset="utf-8"> '
-         '<title>Driftline Admin</title></head><body>'
-         '<h1>Driftline Admin</h1>'
-         '<form method="post" action="/admin/login">'
-         '<label>Password <input type="password" name="password" '
-         'autocomplete="current-password"></label> '
-         '<button type="submit">Sign in</button></form>'
-         '</body></html>')
+# 登录页同引擎普通门：深色/viewport/双语。
+_ADMIN_HEAD = ('<!doctype html><html lang="zh"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>Driftline Admin · Driftline</title>'
+    '<style>body{color-scheme:dark;font-family:system-ui,sans-serif;background:#0d1117;'
+    'color:#e6edf3;max-width:640px;margin:40px auto;padding:0 16px 96px}'
+    'label{display:block;margin:14px 0 4px}input{width:100%;padding:8px;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d}'
+    'button{margin-top:18px;padding:10px 22px;background:#1f6feb;color:#fff;border:0}input,button{border-radius:6px}'
+    '.note{color:#8b949e;font-size:14px}.err{color:#ff9c9c}</style>'
+    '</head><body><h1>Driftline Admin</h1>')
+_ADMIN_FORM = ('<form method="post" action="/admin/login">'
+    '<label>Password · 管理员口令</label><input type="password" name="password" autocomplete="current-password">'
+    '<button type="submit">Sign in · 登录</button></form></body></html>')
+ADMIN = _ADMIN_HEAD + '<p class="note">Administrator sign-in · 管理员登录。</p>' + _ADMIN_FORM
+ADMIN_WAIT = _ADMIN_HEAD + '<p class="err">Starting; please retry soon. · 服务启动中，请稍后再试。</p>' + _ADMIN_FORM
 SPECTATE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<title>Driftline spectate</title>"
     "<link rel=\"stylesheet\" href=\"/assets/game.css\"></head><body>"
@@ -557,6 +564,7 @@ MEDIA_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<p>A small private media library. "
     "Direct fetch, no transcoding; playback "
     "links are signed and shared by the owner.</p>"
+    "<p>This page is public: anyone can view it without signing in. Playback needs a signed link from the owner.</p>"
     "<p><a href=\"/\">Play</a> - <a href=\"/spectate\">Spectate</a> - "
     "<a href=\"/leaderboard\">Leaderboard</a></p></body></html>")
 def _spectate():
@@ -754,9 +762,9 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def _send(self, body, kind="application/json", head=False,
-              extra=(), cache="no-cache"):
+              extra=(), cache="no-cache", status=200):
         data = body if isinstance(body, bytes) else body.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
@@ -776,15 +784,15 @@ class Handler(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(data)
     def _method_not_allowed(self):
-        # 与引擎方法门同口径：写方法只许收分，其余 405。
+        # 写方法只许收分与登录提示，其余 405。
         path = self.path.split("?", 1)[0]
         self.send_response(405)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Allow", "POST, OPTIONS" if path == "/api/score"
-                         else "GET, HEAD, OPTIONS")
+        allow = "POST, OPTIONS" if path in ("/api/score", "/admin/login") else "GET, HEAD, OPTIONS"
+        self.send_header("Allow", allow)
         self.end_headers()
     do_PUT = do_DELETE = do_PATCH = do_TRACE = _method_not_allowed
     def do_OPTIONS(self):
@@ -792,7 +800,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", "0")
-        self.send_header("Allow", "POST, OPTIONS" if path == "/api/score" else "GET, HEAD, OPTIONS")
+        allow = "POST, OPTIONS" if path in ("/api/score", "/admin/login") else "GET, HEAD, OPTIONS"
+        self.send_header("Allow", allow)
         self.end_headers()
     def _score_body(self):
         # 体帽 4096 真执法：超帽 413 不截断接受；chunked 同帽。
@@ -808,7 +817,12 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0 or length > 4096: return None
         return self.rfile.read(length)
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/api/score":
+        path = self.path.split("?", 1)[0]
+        if path == "/admin/login":
+            self._send(ADMIN_WAIT, "text/html; charset=utf-8",
+                       extra=(("Retry-After", "5"),),
+                       cache="no-store", status=503); return
+        if path != "/api/score":
             self._method_not_allowed(); return
         try:
             raw = self._score_body()
@@ -896,7 +910,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/assets/arena.json":
             self._send(ARENA_JSON, head=head)
         elif path == "/admin":
-            self._send(ADMIN, "text/html; charset=utf-8", head)
+            self._send(ADMIN, "text/html; charset=utf-8", head, cache="no-store")
         elif path == "/about":
             self._send(ABOUT, "text/html; charset=utf-8", head)
         elif path == "/media":

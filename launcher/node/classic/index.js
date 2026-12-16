@@ -2393,10 +2393,13 @@ function watchHost(lib, published, opts) {
             missingSince = null;
             if (onStopped) { try { onStopped(); } catch (e) {} return; }
         } else if (published || fail === 'warming') {
+            // 已公布消失宽限 graceMs；从未公布 warming
+            // 宽限 20 倍（默认 600s，与 thin 10min 对齐，
+            // 慢边缘注册不能每轮被杀永不起）。
             if (missingSince === null) {
                 missingSince = Date.now();
             } else if (Date.now() - missingSince >=
-                       (published ? graceMs : graceMs * 4) &&
+                       (published ? graceMs : graceMs * 20) &&
                        fail !== 'off' && fail !== 'stopped') {
                 process.env.LINK_FAIL = 'stopped';
                 if (onStopped) { try { onStopped(); } catch (e) {} return; }

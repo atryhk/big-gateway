@@ -24,6 +24,13 @@ const consoleLogCap = 50
 var consoleLogMu sync.Mutex
 var consoleLogLines []string
 
+// consoleLogSeq counts every line ever pushed. It is the only
+// reliable "lines since X" cursor for a capped ring: diffing
+// snapshot lengths breaks at cap-1 lines, where two pushes grow
+// the ring by one slot and a length-based slice silently drops
+// the first of the two lines.
+var consoleLogSeq uint64
+
 // Values ever seen are remembered (bounded) so a rotated-out
 // token still scrubs; the derived UUID and bare tunnel hostname
 // are included, not only env spellings and URL forms. No TTL
@@ -102,6 +109,7 @@ func consoleLogPush(line string) {
 		return
 	}
 	consoleLogMu.Lock()
+	consoleLogSeq++
 	consoleLogLines = append(consoleLogLines,
 		time.Now().Format("15:04:05")+" "+line)
 	if len(consoleLogLines) > consoleLogCap {
@@ -115,6 +123,30 @@ func consoleLogSnapshot() []string {
 	consoleLogMu.Lock()
 	defer consoleLogMu.Unlock()
 	return append([]string{}, consoleLogLines...)
+}
+
+// consoleLogMark returns a cursor for consoleLogSince.
+func consoleLogMark() uint64 {
+	consoleLogMu.Lock()
+	defer consoleLogMu.Unlock()
+	return consoleLogSeq
+}
+
+// consoleLogSince returns the lines pushed after mark, oldest
+// first. If more than consoleLogCap lines were pushed since the
+// mark, the evicted ones are gone and only the surviving tail
+// is returned.
+func consoleLogSince(mark uint64) []string {
+	consoleLogMu.Lock()
+	defer consoleLogMu.Unlock()
+	if consoleLogSeq <= mark {
+		return nil
+	}
+	n := consoleLogSeq - mark
+	if n > uint64(len(consoleLogLines)) {
+		n = uint64(len(consoleLogLines))
+	}
+	return append([]string{}, consoleLogLines[uint64(len(consoleLogLines))-n:]...)
 }
 
 // --- 页面壳 -----------------------------------------------------------
@@ -200,7 +232,9 @@ func consoleFieldOrder() []string {
 		"CHANNEL_MODE", "CHANNEL_PROTOCOL", "SUB_MODE",
 		"DIRECT_ENABLE", "DISGUISE", "TUNNEL_MODE", "OFFLINE_MODE",
 		"API_PATH", "NODE_PREFIX", "EDGE_HOST", "EDGE_PORT",
-		"MEDIA_ENABLE", "MEDIA_PUBLIC_IMG", "MEDIA_MAX_STREAMS",
+		"MEDIA_ENABLE", "MEDIA_PUBLIC_FETCH", "MEDIA_PUBLIC_IMG",
+		"MEDIA_MAX_STREAMS",
+		"TRAFFIC_MANUAL_TOTAL_BYTES", "TRAFFIC_MANUAL_NOTE",
 		"NOTIFY_ON", "NOTIFY_TOKEN", "NOTIFY_CHAT", "NOTIFY_NAME",
 		"HONEYPOT_TOKEN",
 		"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV_UNTIL",

@@ -2901,12 +2901,14 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                     return
             elif published or fail == "warming":
                 # 已公布域名消失宽限 grace 摘入口；从未公布
-                # 的 wedged warming 宽限 4 倍后自触发 restart
-                # 一次（on_stopped 清连接器），不永久 warming。
+                # 的 wedged warming 宽限 20 倍（默认 600s，
+                # 与 thin connectorWarmingTimeout 10min 对齐：
+                # 慢边缘注册 >120s 不能每轮被杀永不起）后
+                # 自触发 restart 一次，不永久 warming。
                 if missing_since is None:
                     missing_since = now
                 elif now - missing_since >= (
-                        grace if published else grace * 4) \
+                        grace if published else grace * 20) \
                         and fail not in ("off", "stopped"):
                     os.environ[_m("LINK_FAIL")] = "stopped"
                     if on_stopped is not None:

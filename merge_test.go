@@ -459,6 +459,16 @@ func corruptStoreEntry(t *testing.T, base, name string) {
 // subscription gate, the actual in-process engine.
 func TestEngineStartsWithoutCert(t *testing.T) {
 	s := simBoot(t, nil)
+	// Isolate the UDP probe on a unique free port: simBoot pins
+	// hy2Port to the fixed sim port 10385, which any residual
+	// listener in this process (an earlier test's heartbeat
+	// watcher re-binding, an unclosed engine) or a parallel test
+	// process on the same host may legitimately hold. Probing
+	// 10385 then reports "listening" for a socket this engine
+	// never bound -- the full-suite flake this guards against.
+	// The assertion itself is unchanged, just aimed at a port
+	// only this engine could own.
+	s.hy2Port = freeUDPPort(t)
 	// Remove the certificate the boot just generated. Since the store
 	// merge it lives as .c1/.c2 entries inside driftline-store.json, not
 	// as fragment files, so delete the entries (and any fragment
@@ -477,7 +487,7 @@ func TestEngineStartsWithoutCert(t *testing.T) {
 	if inst == nil {
 		t.Fatalf("engine started but boxInst is nil")
 	}
-	t.Cleanup(func() { _ = inst.Close() })
+	t.Cleanup(func() { s.stopUDPHeartbeat(); _ = inst.Close() })
 
 	// The VLESS inbound is inject-only: it binds no loopback port
 	// (the multiplexer feeds it in-process), so there is nothing to
@@ -485,6 +495,18 @@ func TestEngineStartsWithoutCert(t *testing.T) {
 	// nothing behind it either.
 	if s.realityHandler() == nil {
 		t.Fatalf("VLESS inbound handler missing after engine start")
+	}
+	// Pin down *who* could be listening, not just that the port
+	// answers: the engine must not record a live HY2 inbound, and
+	// this state's standalone heartbeat must not have bound either
+	// (startEmbeddedEngine alone never syncs it; in production the
+	// applyForm/watcher path binds it as the intended degraded
+	// fallback, which is a different test's subject).
+	if s.hy2LiveForHeartbeat() {
+		t.Fatalf("engine records a live HY2 inbound without a certificate")
+	}
+	if s.heartbeatListening() {
+		t.Fatalf("standalone heartbeat bound HY2 UDP port %d during engine start without a certificate", s.hy2Port)
 	}
 	if udpListening(t, s.hy2Port) {
 		t.Fatalf("HY2 UDP port %d is listening without a certificate", s.hy2Port)
@@ -497,6 +519,12 @@ func TestEngineStartsWithoutCert(t *testing.T) {
 // there" (ICMP port unreachable, the read fails at once).
 func TestEngineStartsWithCert(t *testing.T) {
 	s := simBoot(t, nil)
+	// Same unique-port isolation as the no-cert test: on the fixed
+	// sim port a residual/parallel listener would make the HY2
+	// bind fail, the degradation ladder would drop HY2, and the
+	// probe would still see the stranger's socket and pass for
+	// the wrong reason.
+	s.hy2Port = freeUDPPort(t)
 	if err := s.startEmbeddedEngine(); err != nil {
 		if strings.Contains(err.Error(), "with_utls") {
 			t.Skip("engine needs -tags with_utls (the production build tags)")
@@ -509,7 +537,15 @@ func TestEngineStartsWithCert(t *testing.T) {
 	if inst == nil {
 		t.Fatalf("engine started but boxInst is nil")
 	}
-	t.Cleanup(func() { _ = inst.Close() })
+	t.Cleanup(func() { s.stopUDPHeartbeat(); _ = inst.Close() })
+	// The listener behind the probe must be HY2 itself, not the
+	// standalone heartbeat fallback.
+	if !s.hy2LiveForHeartbeat() {
+		t.Fatalf("engine does not record a live HY2 inbound with a certificate")
+	}
+	if s.heartbeatListening() {
+		t.Fatalf("standalone heartbeat bound HY2 UDP port %d alongside a live HY2", s.hy2Port)
+	}
 	if !udpListening(t, s.hy2Port) {
 		t.Fatalf("HY2 UDP port %d is not listening with a certificate", s.hy2Port)
 	}

@@ -141,13 +141,50 @@ func TestHoneypotCheckedWithoutAccessToken(t *testing.T) {
 // --- F-group core handover: HTTP honeypot gate, TG watcher,
 // identity/cert persistence loudness. ---
 
-func bugfix2FLogSince(before []string) string {
-	after := consoleLogSnapshot()
-	if len(after) <= len(before) {
-		// Ring capped: newest lines are at the tail.
-		return strings.Join(after, "\n")
+// bugfix2FLogSince returns the console lines pushed after mark.
+// It must go through the sequence cursor, not snapshot lengths:
+// with the ring at cap-1 lines, two pushes grow it by one slot,
+// so a length-based slice dropped the first line (the identity
+// warning) and kept only the second (the certificate warning) --
+// the full-suite-only failure of
+// TestBugfix2FIdentityCertWriteErrorsLoud.
+func bugfix2FLogSince(mark uint64) string {
+	return strings.Join(consoleLogSince(mark), "\n")
+}
+
+// The ring-wrap case above, pinned: at cap-1 lines both new
+// lines must come back, and only the new lines.
+func TestBugfix2FConsoleLogSinceRingWrap(t *testing.T) {
+	consoleLogMu.Lock()
+	saved := append([]string{}, consoleLogLines...)
+	consoleLogLines = nil
+	consoleLogMu.Unlock()
+	defer func() {
+		consoleLogMu.Lock()
+		consoleLogLines = saved
+		consoleLogMu.Unlock()
+	}()
+	for i := 0; i < consoleLogCap-1; i++ {
+		consoleLogPush("[info] filler " + strconv.Itoa(i))
 	}
-	return strings.Join(after[len(before):], "\n")
+	mark := consoleLogMark()
+	consoleLogPush("[warn] identity state could not be written (regression)")
+	consoleLogPush("[warn] certificate generation failed (regression)")
+	log := bugfix2FLogSince(mark)
+	if !strings.Contains(log, "identity state could not be written") ||
+		!strings.Contains(log, "certificate generation failed") {
+		t.Fatalf("ring wrap dropped a line, log=%q", log)
+	}
+	if strings.Contains(log, "filler") {
+		t.Fatalf("since returned pre-mark lines, log=%q", log)
+	}
+	// Full ring: one more push still returns exactly that line.
+	mark = consoleLogMark()
+	consoleLogPush("[warn] after full (regression)")
+	if log := bugfix2FLogSince(mark); !strings.Contains(log, "after full") ||
+		strings.Contains(log, "certificate generation failed") {
+		t.Fatalf("full-ring since wrong, log=%q", log)
+	}
 }
 
 // The subscription HTTP entry must call subTokenAccepted
@@ -285,7 +322,7 @@ func TestBugfix2FTGWatcherHardFailureRetriesAndWarns(t *testing.T) {
 	attempts := 0
 	fail := func(string) error { attempts++; return errors.New("boom") }
 	now := time.Now()
-	before := consoleLogSnapshot()
+	before := consoleLogMark()
 	delay := s.tgNotifyStep(w, now, fail)
 	if attempts != 1 || delay != 15*time.Second {
 		t.Fatalf("first failure: attempts=%d delay=%v", attempts, delay)
@@ -411,7 +448,7 @@ func TestBugfix2FIdentityCertWriteErrorsLoud(t *testing.T) {
 	s2 := adminTestState(t)
 	s2.runtimeDir = filepath.Join(blocker, "state")
 	setReachEnv(s2, "UUID", "11111111-2222-4333-8444-555555555555")
-	before := consoleLogSnapshot()
+	before := consoleLogMark()
 	if got := s2.resolveStableUUID(); got != "11111111-2222-4333-8444-555555555555" {
 		t.Fatalf("resolveStableUUID = %q", got)
 	}
@@ -426,7 +463,7 @@ func TestBugfix2FIdentityCertWriteErrorsLoud(t *testing.T) {
 	s3.publicKey = "test-public-key"
 	s3.shortID = "0123456789abcdef"
 	s3.spx = "testspx1"
-	before = consoleLogSnapshot()
+	before = consoleLogMark()
 	if err := s3.ensureKeysAndCerts(); err != nil {
 		t.Fatalf("ensureKeysAndCerts should tolerate but warn: %v", err)
 	}

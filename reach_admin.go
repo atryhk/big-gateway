@@ -13,6 +13,7 @@ import (
 	"html"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // reachStatusHTML keeps the combined nodes+status rendering for
@@ -103,20 +104,36 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		nb.WriteString(s.reachNodeCard(base, csrf, "udp", "Hysteria2", "直连 UDP",
 			f.runUDP, pubUDP, reason, in.nodeUDP, engineBuilt, liveUDP))
 	}
+	// Detail and badge judge by the same facts (wsLive/pubWS):
+	// the detail used to call a hard-failed connector
+	// "运行中 · 订阅公布" off stale tunnelUp/domain while the
+	// badge said 未运行. Hard failure outranks every other
+	// runWS branch, and a hard-closed tunnel never gets
+	// "开隧道接入" advice it cannot follow -- the blocked
+	// reason below is the whole guidance there.
+	wsLive := f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS &&
+		!hardLinkFailure(linkFail)
+	wsBlocked := s.nodeBlockedReason("ws")
 	wsState := "已停用"
 	switch {
+	case f.runWS && hardLinkFailure(linkFail):
+		if hardConnectorFailure(linkFail) {
+			wsState = "未公布：连接器硬失败（" + linkFail + "）"
+		} else {
+			wsState = "未公布：连接器未通（" + linkFail + "）"
+		}
+	case wsLive && pubWS:
+		wsState = "运行中 · " + reachPublishWord(s)
+	case wsLive:
+		wsState = "运行中 · 未公布"
 	case f.role == rolePanelOnly || f.role == rolePanelHook:
 		wsState = "已停用（面板专用隧道）"
 	case in.nodeWS == "off":
 		wsState = "手动停用"
-	case f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS:
-		wsState = "运行中 · " + reachPublishWord(s)
 	case f.runWS && engineErr != "" && !liveWS:
 		wsState = "未公布：引擎异常（" + engineErrLabel(engineErr) + "）"
 	case f.runWS && !engineBuilt:
 		wsState = "等待引擎启动，未公布确认"
-	case f.runWS && hardConnectorFailure(linkFail):
-		wsState = "未公布：连接器硬失败（" + linkFail + "）"
 	case f.runWS && !tunnelUp:
 		wsState = "未公布：等连接器连通"
 	case f.runWS && argoDomain == "":
@@ -125,19 +142,17 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 		wsState = "未公布：WS 服务未建立"
 	case f.runWS:
 		wsState = "未公布：引擎服务未确认"
-	case !f.wantConnector:
+	case !f.wantConnector && wsBlocked == "":
 		wsState = "隧道未开启（开隧道接入或把本节点设为开）"
 	}
-	wsLive := f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS &&
-		!hardLinkFailure(linkFail)
 	wsBadge, wsBadgeOn := nodeBadge(f.runWS, wsLive, pubWS)
 	wsDetail := html.EscapeString(wsState) + ` · 角色 ` + html.EscapeString(f.role.labelCN()) +
 		` · 重启 = 连接器重启，临时域名可能变化。`
-	if blocked := s.nodeBlockedReason("ws"); blocked != "" && !f.runWS {
-		wsDetail += ` ` + html.EscapeString(blocked) + `。`
+	if wsBlocked != "" && !f.runWS {
+		wsDetail += ` ` + html.EscapeString(wsBlocked) + `。`
 	}
 	nb.WriteString(s.reachNodeRow(base, csrf, "ws", tunnelCardTitle, reachWSLabel(s),
-		f.runWS, in.nodeWS, wsBadge, wsBadgeOn, wsDetail))
+		f.runWS, wsLive, in.nodeWS, wsBadge, wsBadgeOn, wsDetail))
 	nb.WriteString(`</div>`)
 
 	// --- status card ---
@@ -222,33 +237,57 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	b.WriteString(`</div>`)
 
 	// --- header badges ---
-	// Header count is actual live inbounds, not desired form.
-	shown, running := 1, 0
+	// Header count is actual live services over the rows that
+	// are supposed to run: a manually disabled node is not a
+	// failure in the denominator (it gets its own badge), and
+	// a stale live flag on a stopped row never counts.
+	shown, running, manualOff := 0, 0, 0
 	if showTCP {
-		shown++
-		if engineBuilt && liveTCP {
-			running++
+		if in.nodeTCP == "off" {
+			manualOff++
+		}
+		if f.runTCP {
+			shown++
+			if engineBuilt && liveTCP {
+				running++
+			}
 		}
 	}
 	if showUDP {
+		if in.nodeUDP == "off" {
+			manualOff++
+		}
+		if f.runUDP {
+			shown++
+			if engineBuilt && liveUDP {
+				running++
+			}
+		}
+	}
+	if in.nodeWS == "off" {
+		manualOff++
+	}
+	if f.runWS {
 		shown++
-		if engineBuilt && liveUDP {
+		if wsLive {
 			running++
 		}
 	}
-	if wsLive {
-		running++
-	}
-	anyPub := pubTCP || pubUDP || pubWS
+	// Publish flags are optimistic before the first engine
+	// build; the header must not claim 节点通 on that alone.
+	anyPub := engineBuilt && (pubTCP || pubUDP || pubWS)
 	var hb strings.Builder
 	runLabel := "已停止"
-	if running == shown {
+	if shown > 0 && running == shown {
 		runLabel = "运行中"
-	} else if running > 0 {
+	} else if shown > 0 {
 		runLabel = fmt.Sprintf("%d/%d 运行中", running, shown)
 	}
 	hb.WriteString(`<span class="badge` + map[bool]string{true: " on", false: ""}[running > 0] +
 		`">` + runLabel + `</span> `)
+	if manualOff > 0 {
+		fmt.Fprintf(&hb, `<span class="badge">手动停用 %d</span> `, manualOff)
+	}
 	if anyPub {
 		hb.WriteString(`<span class="badge on">节点通</span>`)
 	} else {
@@ -258,7 +297,7 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 }
 
 func (s *runtimeState) reachNodeRow(base, csrf, proto, title, sub string,
-	run bool, mode, badge string, badgeOn bool, detailHTML string) string {
+	run, live bool, mode, badge string, badgeOn bool, detailHTML string) string {
 	key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 	disabled := ""
 	if s.envManaged(key) {
@@ -272,9 +311,15 @@ func (s *runtimeState) reachNodeRow(base, csrf, proto, title, sub string,
 	} else {
 		b.WriteString(`<span class="badge">` + html.EscapeString(badge) + `</span>`)
 	}
+	// Three states, agreeing with the badge: only a node that
+	// is actually serving gets 停止; one that should run but
+	// is not live gets 停用 (the switch action, not a claim
+	// something is running to stop); a stopped node gets 启动.
 	quickVal, quickLabel, quickClass := "on", "启动", ""
-	if run {
+	if run && live {
 		quickVal, quickLabel, quickClass = "off", "停止", ` class="stop"`
+	} else if run {
+		quickVal, quickLabel, quickClass = "off", "停用", ` class="stop"`
 	} else if s.nodeBlockedReason(proto) != "" {
 		disabled = " disabled" // fake start: reason is in the detail
 	}
@@ -383,6 +428,16 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 		default:
 			state = "已停用"
 		}
+	} else if reason == "no-cert" {
+		// No certificate is the root cause to fix first; it
+		// outranks the not-bound diagnosis below, which sent
+		// the operator hunting a port conflict that was not
+		// the problem.
+		if engineBuilt && live {
+			state = "运行中，未公布：证书不可用"
+		} else {
+			state = "未运行，未公布：证书不可用"
+		}
 	} else if engineBuilt && !live {
 		if proto == "udp" {
 			state = "未运行，未公布：HY2 服务未绑定（端口被占或绑定失败）"
@@ -392,11 +447,7 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 	} else if !engineBuilt {
 		state = "等待引擎启动，未公布确认"
 	} else if !pub {
-		if reason == "no-cert" {
-			state = "运行中，未公布：证书不可用"
-		} else {
-			state = "运行中，暂无可用公布地址（等出口候选探测，或填手动入口 NODE_HOST）"
-		}
+		state = "运行中，暂无可用公布地址（等出口候选探测，或填手动入口 NODE_HOST）"
 	} else {
 		state = "运行中 · 已公布"
 	}
@@ -406,7 +457,78 @@ func (s *runtimeState) reachNodeCard(base, csrf, proto, title, sub string,
 	}
 	detail += " · 重启 = 引擎重建，全节点短暂中断。"
 	badge, badgeOn := nodeBadge(run, engineBuilt && live, pub)
-	return s.reachNodeRow(base, csrf, proto, title, sub, run, node, badge, badgeOn, detail)
+	return s.reachNodeRow(base, csrf, proto, title, sub, run, engineBuilt && live, node, badge, badgeOn, detail)
+}
+
+// consoleSignalDelay is how long a connector stop/restart
+// signal waits after the console response has been flushed.
+// Signalling first and answering second killed the very
+// tunnel the answer travelled through: the 303 pointed back
+// at the old temporary domain and the panel 502'd. The
+// response goes out first (a 200 page, never a redirect to
+// the dying entrance), the signal follows about a second
+// later, once the page is safely with the operator.
+var consoleSignalDelay = time.Second
+
+// consoleIntermediatePage is the 200 answer for actions that
+// stop or restart the connector: no Location back to an
+// entrance that is about to move.
+func consoleIntermediatePage(base, title, body string) []byte {
+	return adminPage(title, "<p>"+html.EscapeString(body)+"</p>"+
+		`<p class="note">面板入口可能随之变化：稍后刷新查看；若当前入口打不开，请用直连地址或新入口进入。</p>`+
+		`<p><a href="`+html.EscapeString(base)+`">返回控制台</a></p>`)
+}
+
+// driveConnectorRestartNow writes one connector restart
+// signal, re-validating at fire time: an explicit off (or a
+// node switch away from on, when requireWSOn) that landed
+// during the delay must not be resurrected behind the
+// operator. Decision + write stay one step under
+// relayDecisionMu, as with every other signal writer.
+func (s *runtimeState) driveConnectorRestartNow(requireWSOn bool) {
+	relayDecisionMu.Lock()
+	defer relayDecisionMu.Unlock()
+	if s.reachStopped() {
+		return
+	}
+	in := s.currentFormInput()
+	if in.intent.explicitOff {
+		return
+	}
+	f := deriveForm(in)
+	if f.role == roleOff {
+		return
+	}
+	if requireWSOn {
+		if in.nodeWS != "on" || !f.runWS {
+			return
+		}
+		// It connected on its own during the delay; do not
+		// bounce a working connector.
+		s.mu.RLock()
+		up, domain := s.tunnelUp, s.argoDomain
+		s.mu.RUnlock()
+		if up && domain != "" && !hardLinkFailure(s.linkFailure()) {
+			return
+		}
+	}
+	s.mu.Lock()
+	s.disableArgo = false
+	s.mu.Unlock()
+	r := s.reach()
+	r.mu.Lock()
+	r.connectorMayRun = true
+	r.mu.Unlock()
+	_ = s.writeRelayWant("restart")
+}
+
+// scheduleConnectorRestart fires the restart signal after
+// the response flush plus the settling delay.
+func (s *runtimeState) scheduleConnectorRestart(requireWSOn bool) {
+	go func() {
+		time.Sleep(consoleSignalDelay)
+		s.driveConnectorRestartNow(requireWSOn)
+	}()
 }
 
 // respondReachAction handles POST <secret>/reach. Caller has
@@ -439,37 +561,101 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		// read-current -> persist -> apply and invert the
 		// persisted switch against the live form.
 		adminSaveMu.Lock()
-		defer adminSaveMu.Unlock()
 		key := map[string]string{"tcp": "NODE_TCP", "udp": "NODE_UDP", "ws": "NODE_WS"}[proto]
 		if key == "" || s.envManaged(key) {
+			adminSaveMu.Unlock()
 			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
 				"<p class=\"err\">节点不合法或已在环境变量里设置。</p>"), nil, keep)
 		}
 		v := normNodeSwitch(value)
 		if value != "auto" && value != "on" && value != "off" {
+			adminSaveMu.Unlock()
 			return reject(400, "节点开关值不合法，未改动。")
 		}
 		if v == "on" {
 			if blocked := s.nodeBlockedReason(proto); blocked != "" {
+				adminSaveMu.Unlock()
 				return reject(409, "启动未执行："+blocked+"。")
 			}
 		}
+		before := deriveForm(s.currentFormInput())
 		if err := save(map[string]string{key: v}); err != nil {
+			adminSaveMu.Unlock()
 			return s.adminWrite(bw, req, 500, adminPage("保存失败",
 				"<p class=\"err\">保存失败。</p>"), nil, keep)
 		}
+		afterIn := s.currentFormInput()
+		after := deriveForm(afterIn)
+		// Classify before answering. An action that stops
+		// the connector (the tunnel was wanted only for this
+		// node) or restarts it must not signal before the
+		// response is flushed, and must not 303 back to the
+		// entrance it is about to move.
+		connectorStops := before.wantConnector && !after.wantConnector
+		// Applying "on" to a WS node that should already be
+		// running but is not connected used to be a fake
+		// button: driveConnector early-returns for a
+		// launcher-owned tunnel (or an already-started one)
+		// and writes no signal at all. Drive one real
+		// connector restart instead. A fresh start the
+		// connector drive genuinely performs (not requested,
+		// node was off) stays an ordinary action.
+		wsRestart := false
+		if proto == "ws" && v == "on" && after.runWS &&
+			(before.runWS || afterIn.intent.requested) {
+			s.mu.RLock()
+			up, domain := s.tunnelUp, s.argoDomain
+			s.mu.RUnlock()
+			wsRestart = !up || domain == "" ||
+				hardLinkFailure(s.linkFailure())
+		}
+		consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
+		if connectorStops || wsRestart {
+			body := "节点开关已保存，连接器将在约 1 秒后停止，面板的隧道入口随之关闭。"
+			if wsRestart {
+				body = "节点开关已保存，连接器将在约 1 秒后重启重新连通，临时域名可能变化。"
+			}
+			resp := s.adminWrite(bw, req, 200,
+				consoleIntermediatePage(base, "已保存", body), nil, keep)
+			adminSaveMu.Unlock()
+			go func() {
+				time.Sleep(consoleSignalDelay)
+				// Re-serialise for the apply itself; it
+				// re-derives from current settings, so a
+				// save that landed during the delay wins
+				// and the restart re-validates against it.
+				adminSaveMu.Lock()
+				defer adminSaveMu.Unlock()
+				s.applyForm(true)
+				if wsRestart {
+					s.driveConnectorRestartNow(true)
+				}
+				s.refreshSubscription()
+			}()
+			return resp
+		}
+		// Ordinary switch: the 303 is written and flushed
+		// first, only then do the signal/rebuild run, so
+		// neither can cut the response off. The apply still
+		// completes synchronously under adminSaveMu before
+		// this handler returns.
+		resp := s.adminWrite(bw, req, 303,
+			adminPage("已应用", "<p>正在返回…</p>"),
+			[]headerPair{{"Location", base + "?saved=1"}}, keep)
 		s.applyForm(true)
-		// Synchronous: the redirect target's copy row must not
-		// hand out the pre-switch node list (P1-11).
 		s.refreshSubscription()
+		adminSaveMu.Unlock()
+		return resp
 	case "restart":
 		switch proto {
 		case "ws":
-			// Decision + write under relayDecisionMu as one
-			// step: checking explicit-off/role before the
-			// lock let a save's "off" land between check
-			// and write, and this restart then resurrected
-			// the connector behind the operator's off.
+			// Validate now for an honest 409, answer with a
+			// 200 page (never a 303 back to the temporary
+			// domain the restart is about to move), and let
+			// the signal follow after the flush + delay.
+			// The delayed write re-validates under
+			// relayDecisionMu, so an explicit off landing
+			// during the delay is not resurrected.
 			relayDecisionMu.Lock()
 			if s.reachStopped() {
 				relayDecisionMu.Unlock()
@@ -484,11 +670,13 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 				relayDecisionMu.Unlock()
 				return reject(409, "隧道未开启，重启未执行；先启动隧道节点或开隧道接入。")
 			}
-			// Signal only: the launcher owns the connector, so this
-			// is queued, not applied. Temporary domain may change.
-			s.writeRelayWant("restart")
 			relayDecisionMu.Unlock()
-			resultTitle, resultBody, resultLoc = "重启信号已发出", "连接器重启已排队，临时域名可能变化，稍后刷新确认。", base+"?saved=queued"
+			consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
+			resp := s.adminWrite(bw, req, 200,
+				consoleIntermediatePage(base, "重启信号已排队",
+					"连接器将在约 1 秒后重启，临时域名可能变化。"), nil, keep)
+			s.scheduleConnectorRestart(false)
+			return resp
 		case "tcp", "udp":
 			f := deriveForm(s.currentFormInput())
 			if proto == "tcp" && !f.runTCP || proto == "udp" && !f.runUDP {
@@ -558,8 +746,8 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		}
 	case "confirm-egress":
 		adminSaveMu.Lock()
-		defer adminSaveMu.Unlock()
 		if s.envManaged("NODE_HOST") {
+			adminSaveMu.Unlock()
 			return reject(409, "NODE_HOST 已在环境变量里设置，控制台改不动，未保存。")
 		}
 		r := s.reach()
@@ -567,18 +755,28 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		egress := r.egress
 		r.mu.Unlock()
 		if egress == "" || !validManualNodeHost(egress) {
+			adminSaveMu.Unlock()
 			return s.adminWrite(bw, req, 400, adminPage("已拒绝",
 				"<p class=\"err\">出口地址未知，稍后刷新再试。</p>"), nil, keep)
 		}
 		if err := save(map[string]string{"NODE_HOST": egress}); err != nil {
+			adminSaveMu.Unlock()
 			return s.adminWrite(bw, req, 500, adminPage("保存失败",
 				"<p class=\"err\">保存失败。</p>"), nil, keep)
 		}
 		s.mu.Lock()
 		s.serverIP = ""
 		s.mu.Unlock()
+		consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
+		// Response flushed before the apply, as with the
+		// ordinary node switches above.
+		resp := s.adminWrite(bw, req, 303,
+			adminPage("已应用", "<p>正在返回…</p>"),
+			[]headerPair{{"Location", base + "?saved=1"}}, keep)
 		s.applyForm(true)
 		go s.refreshSubscription()
+		adminSaveMu.Unlock()
+		return resp
 	default:
 		s.writeError(bw, req, 404, keep)
 		return keep

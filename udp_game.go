@@ -35,7 +35,9 @@ package main
 // there and a diverted first packet would silently kill the node.
 // With UDP_MASK on, the game responder therefore stays off (the
 // deployment documents say so up front; UDP_GAME=0 also turns it
-// off, restoring the plain socket).
+// off). The socket stays wrapped either way so its remaining
+// traffic is counted (handleUDPTraffic); only the diversion is
+// gated.
 //
 // Amplification: requests must be at least as long as the reply
 // they earn (64 bytes minimum, room list 128), so a spoofed source
@@ -107,7 +109,7 @@ const (
 // UDP_GAME unset/true means on, 0/false/no/off means off, and
 // salamander obfuscation (hy2Obfs) forces it off regardless --
 // see the file comment. The overlay applies the same gate from
-// the process environment before wrapping the socket; this check
+// the process environment at wrap time; this check
 // is the authoritative one because it sees the merged settings.
 // publishUDPGameGateEnv mirrors the effective UDP_GAME /
 // UDP_MASK gate (panel env > console settings > defaults, alias
@@ -160,9 +162,9 @@ func (s *runtimeState) udpGameEnabled() bool {
 	// in settings -- reading the alias directly as well made
 	// the console's "off" un-clearable and the shared socket
 	// silently dead while standalone answered. The overlay
-	// wrap decision reads the process environment at listener
-	// build, so startEmbeddedEngine publishes this effective
-	// gate there first (publishUDPGameGateEnv); this handler
+	// diversion decision reads the process environment at
+	// listener build, so startEmbeddedEngine publishes this
+	// effective gate there first (publishUDPGameGateEnv); this handler
 	// gate stays the authoritative check between rebuilds.
 	switch strings.ToLower(strings.TrimSpace(s.getEnv("UDP_MASK", ""))) {
 	case "1", "true", "yes", "on":
@@ -325,6 +327,24 @@ func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
 
 var udpGameLimiter = &udpGameRateLimiter{counts: make(map[string]int),
 	procEpoch: time.Now()}
+
+// handleUDPTraffic records one batched report from the overlay
+// socket wrapper: bytes that moved on the shared UDP socket in
+// either direction, plus one connection count the first time a
+// peer address appears on that socket. Game datagrams diverted
+// to handleUDPGamePacket never reach this path, so the counters
+// describe the socket's other traffic only, and they keep
+// counting with the game gate closed. The wrapper batches bytes
+// (64 KiB) before calling, so this stays off the per-packet
+// path; a peer's first datagram and socket close flush early.
+func (s *runtimeState) handleUDPTraffic(in, out int64, newPeer bool) {
+	if in > 0 || out > 0 {
+		s.trafficAdd("udp", in, out)
+	}
+	if newPeer {
+		s.trafficConn("udp")
+	}
+}
 
 // handleUDPGamePacket answers one diverted datagram, or returns
 // nil to stay silent (disabled, rate-limited, or not a game packet

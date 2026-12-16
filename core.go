@@ -294,13 +294,14 @@ var app = &runtimeState{
 // neutralNames hides what each state file is for. The descriptive names are
 // still honoured on disk so an upgrade does not lose the instance identity.
 var neutralNames = map[string]string{
-	"tls.crt":    ".c1",
-	"tls.key":    ".c2",
-	"cache.db":   "driftline-cache.db",
-	"machine.id": ".c4",
-	"state.dat":  ".c5",
-	"reach.dat":  ".c6",
-	"media.dat":  ".c7",
+	"tls.crt":     ".c1",
+	"tls.key":     ".c2",
+	"cache.db":    "driftline-cache.db",
+	"machine.id":  ".c4",
+	"state.dat":   ".c5",
+	"reach.dat":   ".c6",
+	"media.dat":   ".c7",
+	"traffic.dat": ".c8",
 }
 
 const (
@@ -1289,10 +1290,13 @@ func randomLoopbackPort(avoid map[int]bool) (int, error) {
 // chain: OFFLINE_MODE=false next to DISABLE_ARGO=1 must still mean off,
 // and the alias lookup would return the "false" first and never see it.
 // The truthy set matches the launchers (1/true/yes/on) so the two sides
-// cannot disagree about whether the tunnel was asked for.
+// cannot disagree about whether the tunnel was asked for. "enabled"
+// is in the set too (G2 P1): TUNNEL_ENABLE=enabled displayed as on
+// in the console while tunnelRequested read it as off, so the
+// switch lied about the effective state.
 func envTruthy(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
+	case "1", "true", "yes", "on", "enabled":
 		return true
 	}
 	return false
@@ -5372,7 +5376,7 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 		// parsed (serveFrontend charges every loopback request,
 		// tunnel or direct), not as one shared bucket here.
 		if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
-			writeServiceUnavailable(cs)
+			s.writeServiceUnavailable(cs)
 			return
 		}
 		s.serveFrontend(cs, firstBytes, remote)
@@ -5395,10 +5399,17 @@ func (s *runtimeState) handleTCPConn(cs net.Conn, over bool, key, remote string)
 	done := make(chan struct{})
 	var once sync.Once
 	finish := func() { once.Do(func() { close(done) }) }
-	handler.NewConnection(context.Background(),
-		&prefixConn{Conn: cs, prefix: firstBytes, onClose: finish},
+	// One accepted node connection, counted at handover; its
+	// bytes accumulate on the meter and flush in batches, with
+	// the tail flushed here once the handler is done with the
+	// conn (Close flushes too; the swap makes both safe).
+	s.trafficConn("tcp")
+	pc := &prefixConn{Conn: cs, prefix: firstBytes, onClose: finish,
+		meter: &trafficMeter{state: s, kind: "tcp"}}
+	handler.NewConnection(context.Background(), pc,
 		metadata, func(error) { finish() })
 	<-done
+	pc.meter.flush()
 }
 
 // realityHandler returns the injectable REALITY inbound of the
@@ -5418,6 +5429,77 @@ func (s *runtimeState) realityHandler() adapter.TCPInjectableInbound {
 	return handler
 }
 
+// trafficMeter batches one connection's byte counts before
+// reporting them: trafficAdd takes a lock, and a relay moving
+// small packets must not contend on it per packet. Adds are
+// atomic; once either direction holds trafficMeterFlush bytes
+// the whole pending tally is swapped out and reported in one
+// trafficAdd. The owner flushes the remainder when the
+// connection ends, so nothing counted here is lost -- a meter
+// nobody flushes would silently drop its tail, so every
+// construction site below pairs with a flush on its exit path.
+// Concurrent add/flush is safe: the swap hands each byte to
+// exactly one report.
+type trafficMeter struct {
+	state *runtimeState
+	kind  string
+	in    atomic.Int64
+	out   atomic.Int64
+}
+
+const trafficMeterFlush = 64 << 10
+
+func (m *trafficMeter) addIn(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	if m.in.Add(int64(n)) >= trafficMeterFlush {
+		m.flush()
+	}
+}
+
+func (m *trafficMeter) addOut(n int) {
+	if m == nil || n <= 0 {
+		return
+	}
+	if m.out.Add(int64(n)) >= trafficMeterFlush {
+		m.flush()
+	}
+}
+
+func (m *trafficMeter) flush() {
+	if m == nil {
+		return
+	}
+	in, out := m.in.Swap(0), m.out.Swap(0)
+	if in != 0 || out != 0 {
+		m.state.trafficAdd(m.kind, in, out)
+	}
+}
+
+// meterConn counts the bytes written through it on its meter:
+// inbound when the write carries client bytes toward the
+// loopback inbound, outbound when it carries the answer back
+// to the client. Only Write is wrapped; the embedded conn
+// keeps deadlines, addresses and CloseWrite as they were. It
+// deliberately does not expose ReadFrom, so io.Copy splices
+// through Write where the count happens.
+type meterConn struct {
+	net.Conn
+	meter   *trafficMeter
+	inbound bool
+}
+
+func (c meterConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if c.inbound {
+		c.meter.addIn(n)
+	} else {
+		c.meter.addOut(n)
+	}
+	return n, err
+}
+
 // prefixConn replays already-sniffed bytes before the live stream.
 // Everything else delegates to the wrapped conn, including
 // CloseWrite/SetNoDelay through the embedded net.Conn where the
@@ -5428,9 +5510,15 @@ type prefixConn struct {
 	net.Conn
 	prefix  []byte
 	onClose func()
+	// meter counts the client-facing leg: bytes read from the
+	// client (the sniffed prefix included, as it is replayed)
+	// as in, bytes written back as out. Nil in tests that do
+	// not care; the add methods are nil-safe.
+	meter *trafficMeter
 }
 
 func (c *prefixConn) Close() error {
+	c.meter.flush()
 	err := c.Conn.Close()
 	if c.onClose != nil {
 		c.onClose()
@@ -5442,9 +5530,24 @@ func (c *prefixConn) Read(b []byte) (int, error) {
 	if len(c.prefix) > 0 {
 		n := copy(b, c.prefix)
 		c.prefix = c.prefix[n:]
+		c.meter.addIn(n)
 		return n, nil
 	}
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	c.meter.addIn(n)
+	if err != nil {
+		c.meter.flush()
+	}
+	return n, err
+}
+
+func (c *prefixConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.meter.addOut(n)
+	if err != nil {
+		c.meter.flush()
+	}
+	return n, err
 }
 
 func (c *prefixConn) CloseWrite() error {
@@ -6241,6 +6344,15 @@ type requestHead struct {
 	// host[:port]. Absolute-form requests route on the cover only.
 	authority string
 	absolute  bool
+
+	// state is the runtime serving this request, carried so
+	// writeResponse can report the bytes it really wrote to
+	// that runtime's counters (traffic.go) without a receiver
+	// of its own. Nil -- a request built by a test, or one of
+	// the relay path's synthetic answers, whose bytes the
+	// splice meter counts instead -- means uncounted here, so
+	// unit tests never move the live totals.
+	state *runtimeState
 }
 
 // exactPath is the only spelling the exact routes may match: the raw
@@ -7160,16 +7272,28 @@ func writeResponse(bw *bufio.Writer, req *requestHead, status int, contentType s
 	}
 	b = append(b, "\r\n"...)
 
-	if _, err := bw.Write(b); err != nil {
+	hn, err := bw.Write(b)
+	if err != nil {
 		return err
 	}
-	if headOnly || len(body) == 0 {
-		return bw.Flush()
+	bn := 0
+	if !headOnly && len(body) > 0 {
+		if bn, err = bw.Write(body); err != nil {
+			return err
+		}
 	}
-	if _, err := bw.Write(body); err != nil {
+	if err := bw.Flush(); err != nil {
 		return err
 	}
-	return bw.Flush()
+	// Counted only once the flush landed: header plus the body
+	// bytes actually written (a HEAD answer writes none), as
+	// site out on the serving runtime. A failed flush may have
+	// moved a prefix bufio does not report, so it counts
+	// nothing rather than guessing.
+	if req != nil && req.state != nil {
+		req.state.trafficAdd("site", 0, int64(hn+bn))
+	}
+	return nil
 }
 
 // frontendBufPools recycle the per-connection bufio reader and
@@ -7334,6 +7458,11 @@ func (s *runtimeState) writeError(bw *bufio.Writer, req *requestHead, status int
 	if req == nil {
 		req = &requestHead{}
 	}
+	// An unparsed request's error answer is still bytes this
+	// runtime sent: carry the state so writeResponse counts it.
+	if req.state == nil {
+		req.state = s
+	}
 	if status == 405 {
 		writeMethodNotAllowed(bw, req, keep)
 		return
@@ -7409,6 +7538,13 @@ type coverBody struct {
 	data       []byte
 	tooLarge   bool
 	closeAfter bool
+	// wire is the body length actually consumed from the
+	// connection (decoded length for a chunked body, framing
+	// excluded; zero when an over-bound body was left unread),
+	// so the caller can report it as site in. Stored data is
+	// capped and most bodies are drained unstored, so len(data)
+	// cannot stand in for it.
+	wire int64
 }
 
 // readCoverBody consumes a request body so the connection stays in sync
@@ -7427,9 +7563,12 @@ type coverBody struct {
 // malformed/conflicting length is a framing error and a 400.
 func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverBody, error) {
 	adminRoute := req.method == "POST" && app.adminScope(req.path) != ""
-	// /media/add 的表单体也要存：只存 score/admin 时媒体添加永远
-	// 拿到空体、CSRF 必失败 403（bug-hunt P0-3）。
-	mediaRoute := req.method == "POST" && req.path == "/media/add"
+	// 媒体表单体也要存：只存 score/admin 时 /media/add 永远拿到
+	// 空体、CSRF 必失败 403（bug-hunt P0-3）；/media/fetch 的
+	// 粘贴直链与 /media/entry/rotate 的 CSRF 同理，漏存即空体。
+	mediaRoute := req.method == "POST" &&
+		(req.path == "/media/add" || req.path == "/media/fetch" ||
+			req.path == "/media/entry/rotate")
 	scoreRoute := req.method == "POST" &&
 		(req.path == "/api/score" || adminRoute || mediaRoute)
 	bodyCap := int64(maxScoreBody)
@@ -7468,12 +7607,17 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 		return coverBody{}, nil
 	}
 	if containsFoldASCII(req.headers["expect"], "100-continue") {
-		if _, err := bw.WriteString("HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+		const interim = "HTTP/1.1 100 Continue\r\n\r\n"
+		if _, err := bw.WriteString(interim); err != nil {
 			return coverBody{}, err
 		}
 		if err := bw.Flush(); err != nil {
 			return coverBody{}, err
 		}
+		// The interim answer bypasses writeResponse; count the
+		// bytes it really sent here. Nil state (tests) is a
+		// no-op inside trafficAdd.
+		req.state.trafficAdd("site", 0, int64(len(interim)))
 	}
 	if chunked {
 		return readChunkedBody(br, scoreRoute, bodyCap)
@@ -7518,19 +7662,19 @@ func readCoverBody(br *bufio.Reader, bw *bufio.Writer, req *requestHead) (coverB
 		if _, err := io.CopyN(io.Discard, br, length); err != nil {
 			return coverBody{}, errBadRequest
 		}
-		return coverBody{tooLarge: true}, nil
+		return coverBody{tooLarge: true, wire: length}, nil
 	}
 	if scoreRoute {
 		data := make([]byte, length)
 		if _, err := io.ReadFull(br, data); err != nil {
 			return coverBody{}, errBadRequest
 		}
-		return coverBody{data: data}, nil
+		return coverBody{data: data, wire: length}, nil
 	}
 	if _, err := io.CopyN(io.Discard, br, length); err != nil {
 		return coverBody{}, errBadRequest
 	}
-	return coverBody{}, nil
+	return coverBody{wire: length}, nil
 }
 
 // readChunkedBody decodes a chunked body under the same store and drain
@@ -7565,11 +7709,13 @@ func readChunkedBody(br *bufio.Reader, scoreRoute bool, bodyCap int64) (coverBod
 					break
 				}
 			}
-			return coverBody{data: stored.Bytes(), tooLarge: tooLarge}, nil
+			return coverBody{data: stored.Bytes(), tooLarge: tooLarge, wire: total}, nil
 		}
 		total += size
 		if total > maxBodyDrain {
-			return coverBody{tooLarge: scoreRoute, closeAfter: true}, nil
+			// This chunk was never read; only the chunks
+			// before it were consumed.
+			return coverBody{tooLarge: scoreRoute, closeAfter: true, wire: total - size}, nil
 		}
 		if scoreRoute && total > bodyCap {
 			tooLarge = true
@@ -8299,12 +8445,26 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// The peer address rides on the request: lobby sessions and the
 		// score rate limit are keyed on it.
 		req.remote = remote
+		req.state = s
 		req.extendWrite = func() {
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		}
+		// The parsed head is site in -- except a relay upgrade,
+		// whose head serveRelay reports as ws in; counting it
+		// in both would double it. A relay head shed by the
+		// gate or the rate limits below never reaches the
+		// splice, so those branches count it as site in
+		// instead: the bytes arrived either way.
+		relay := s.isRelayUpgrade(req)
+		if !relay {
+			s.trafficAdd("site", int64(len(raw)), 0)
 		}
 		// Tunnel-role gate before relay/presence/respond: panel-only
 		// fails closed on loopback for everything but console+health.
 		if !s.tunnelGateAllowed(req) {
+			if relay {
+				s.trafficAdd("site", int64(len(raw)), 0)
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			s.writeError(bw, req, 404, false)
 			_ = bw.Flush()
@@ -8321,6 +8481,9 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// here per request: charging only the connection made
 		// the nominal 30 req/s into 100x that on one socket.
 		if isLoopbackRemote(remote) && !s.allowLoopbackRequest(req) {
+			if relay {
+				s.trafficAdd("site", int64(len(raw)), 0)
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_ = writeResponse(bw, req, 503, jsonContent,
 				[]byte(`{"error":"room full","capacity":32}`), nil, false)
@@ -8329,6 +8492,9 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		}
 		if served > 0 && !isLoopbackRemote(remote) &&
 			!s.limiter.allow(clientKeyAddr(remote)) {
+			if relay {
+				s.trafficAdd("site", int64(len(raw)), 0)
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_ = writeResponse(bw, req, 503, jsonContent,
 				[]byte(`{"error":"room full","capacity":32}`), nil, false)
@@ -8344,7 +8510,7 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		// the upgrade is accepted, the join is met with silence (no
 		// welcome or state message, as the about page says), and the
 		// game keeps playing on its status poll either way.
-		if s.isRelayUpgrade(req) {
+		if relay {
 			s.serveRelay(conn, br, raw)
 			return
 		}
@@ -8364,6 +8530,12 @@ func (s *runtimeState) serveFrontend(conn net.Conn, first []byte, remote string)
 		if err != nil {
 			s.writeError(bw, req, 400, false)
 			return
+		}
+		// The consumed body completes the site-in tally the
+		// head started. A body that failed mid-read counts
+		// nothing: how much arrived is not reported back.
+		if body.wire > 0 {
+			s.trafficAdd("site", body.wire, 0)
 		}
 
 		// The connection closes after coverKeepaliveRequests responses
@@ -8424,6 +8596,10 @@ func (s *runtimeState) isRelayUpgrade(req *requestHead) bool {
 func (s *runtimeState) serveRelay(conn net.Conn, br *bufio.Reader, head []byte) {
 	up, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", s.argoPort), 8*time.Second)
 	if err != nil {
+		// No splice ever existed, so no ws connection; the
+		// head the client sent still arrived and counts as
+		// site in, the same fallback as a shed upgrade.
+		s.trafficAdd("site", int64(len(head)), 0)
 		return
 	}
 	defer up.Close()
@@ -8439,24 +8615,43 @@ func (s *runtimeState) serveRelay(conn net.Conn, br *bufio.Reader, head []byte) 
 	}
 
 	if _, err := up.Write(head); err != nil {
+		s.trafficAdd("site", int64(len(head)), 0)
 		return
 	}
+	early := int64(0)
 	if n := br.Buffered(); n > 0 {
-		if _, err := io.CopyN(up, br, int64(n)); err != nil {
+		copied, err := io.CopyN(up, br, int64(n))
+		early = copied
+		if err != nil {
+			s.trafficAdd("site", int64(len(head))+early, 0)
 			return
 		}
 	}
 
+	// The splice is established: one ws connection, and its
+	// client-facing bytes on one meter -- head and early data
+	// as in, the upstream splice counted on its way to the
+	// inbound, the downstream splice counted on its way back
+	// to the client (copyRelayDownstream's own answers ride
+	// the same wrapped conn, so its synthetic requests stay
+	// stateless and nothing counts twice). The loopback leg
+	// is never reported separately. The tail flushes once
+	// both directions are done, below.
+	s.trafficConn("ws")
+	meter := &trafficMeter{state: s, kind: "ws"}
+	meter.addIn(len(head) + int(early))
+	defer meter.flush()
+
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(up, conn)
+		_, _ = io.Copy(meterConn{Conn: up, meter: meter, inbound: true}, conn)
 		if tc, ok := up.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		s.copyRelayDownstream(conn, up)
+		s.copyRelayDownstream(meterConn{Conn: conn, meter: meter}, up)
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -9217,7 +9412,7 @@ func (s *runtimeState) serveFrontendListenerStop(ln net.Listener, stopCh <-chan 
 			// after the first-byte sniff instead. Loopback is charged
 			// per request in serveFrontend, as on the multiplexer.
 			if !isLoopbackRemote(remote) && !s.limiter.allow(key) {
-				writeServiceUnavailable(c)
+				s.writeServiceUnavailable(c)
 				_ = c.Close()
 				return
 			}
@@ -9272,10 +9467,17 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 	raw, req, err := readRequestHead(br)
 	if err == nil {
 		req.remote = remote
+		req.state = s
 		// Tunnel arrivals bucket by CF-Connecting-IP here too;
 		// the accept-time key is the connector loopback for all.
 		if s.tunnelOrigin(req) {
 			key = s.clientRateKey(req)
+		}
+		// Head bytes are site in, except a relay upgrade the
+		// rescue below may splice (serveRelay reports it as
+		// ws in; a shed rescue counts it as site in there).
+		if !(s.tunnelOrigin(req) && s.isRelayUpgrade(req)) {
+			s.trafficAdd("site", int64(len(raw)), 0)
 		}
 	}
 	// Tunnel WebSocket rescue: relay/presence upgrades arrive
@@ -9291,7 +9493,10 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 		(s.isRelayUpgrade(req) || isPresenceUpgrade(req)) {
 		if !s.tunnelGateAllowed(req) || !s.allowLoopbackRequest(req) ||
 			!s.admitIP(key) {
-			writeServiceUnavailable(conn)
+			if s.isRelayUpgrade(req) {
+				s.trafficAdd("site", int64(len(raw)), 0)
+			}
+			s.writeServiceUnavailable(conn)
 			return
 		}
 		defer s.releaseIP(key)
@@ -9300,7 +9505,10 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 			case s.connSem <- struct{}{}:
 				defer func() { <-s.connSem }()
 			default:
-				writeServiceUnavailable(conn)
+				if s.isRelayUpgrade(req) {
+					s.trafficAdd("site", int64(len(raw)), 0)
+				}
+				s.writeServiceUnavailable(conn)
 				return
 			}
 		}
@@ -9326,7 +9534,7 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 		!strings.EqualFold(strings.TrimSpace(req.headers["upgrade"]), "websocket")
 	if tunnelRescue {
 		if !s.admitIP(key) {
-			writeServiceUnavailable(conn)
+			s.writeServiceUnavailable(conn)
 			return
 		}
 		defer s.releaseIP(key)
@@ -9342,7 +9550,7 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 	}
 	if err != nil || (!tunnelRescue && !overCapacityReadable(req)) ||
 		!rateOK {
-		writeServiceUnavailable(conn)
+		s.writeServiceUnavailable(conn)
 		return
 	}
 	if tunnelRescue && !s.tunnelGateAllowed(req) {
@@ -9358,6 +9566,9 @@ func (s *runtimeState) serveOverCapacity(conn net.Conn, first []byte, key, remot
 		s.logAccess(req)
 		drainAndCloseWrite(conn)
 		return
+	}
+	if body.wire > 0 {
+		s.trafficAdd("site", body.wire, 0)
 	}
 	s.respond(bw, req, body, false)
 	s.logAccess(req)
@@ -9391,13 +9602,19 @@ func appendServiceUnavailable(b []byte, now time.Time) []byte {
 }
 
 // writeServiceUnavailable writes appendServiceUnavailable's head
-// and closes gracefully (see above).
-func writeServiceUnavailable(conn net.Conn) {
+// and closes gracefully (see above). The shed answer bypasses
+// writeResponse, so the bytes it really wrote are reported as
+// site out here -- under a scanner flood this is most of the
+// site's out traffic and must not read as zero.
+func (s *runtimeState) writeServiceUnavailable(conn net.Conn) {
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	bp, b := jsonBuf()
 	b = appendServiceUnavailable(b, time.Now())
-	_, _ = conn.Write(b)
+	n, _ := conn.Write(b)
 	putJSONBuf(bp, b)
+	if n > 0 {
+		s.trafficAdd("site", 0, int64(n))
+	}
 	drainAndCloseWrite(conn)
 }
 
