@@ -60,6 +60,13 @@ func TestBugfix7CUDPProcessBudgetGateOff(t *testing.T) {
 	udpGameLimiter.total = 0
 	udpGameLimiter.window = time.Now()
 	udpGameLimiter.mu.Unlock()
+	// Packed state is the budget; mirrors alone do not
+	// reset it. Fresh epoch too: starting near a window
+	// boundary rolled the count mid-flood on CI arm
+	// (669 at the assert, budget still enforced).
+	savedEpoch := udpGameLimiter.procEpoch
+	udpGameLimiter.procEpoch = time.Now()
+	udpGameLimiter.procState.Store(0)
 	udpGameLimiter.procWindow.Store(0)
 	udpGameLimiter.procCount.Store(0)
 	defer func() {
@@ -68,6 +75,8 @@ func TestBugfix7CUDPProcessBudgetGateOff(t *testing.T) {
 			udpGameLimiter.window =
 			savedCounts, savedTotal, savedWindow
 		udpGameLimiter.mu.Unlock()
+		udpGameLimiter.procEpoch = savedEpoch
+		udpGameLimiter.procState.Store(0)
 		udpGameLimiter.procWindow.Store(0)
 		udpGameLimiter.procCount.Store(0)
 	}()
