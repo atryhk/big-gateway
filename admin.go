@@ -962,22 +962,32 @@ func publishRelayEnv(values map[string]string) {
 			continue
 		}
 		if strings.TrimSpace(v) == "" {
-			_ = envUnset(key)
+			// Present-but-empty tombstone, not unset: the
+			// connector module falls back to its Go-runtime
+			// environ snapshot when a name is absent, which
+			// resurrects a cleared fixed pair (snapshot still
+			// holds the exec-time / boot-replayed values) and
+			// the fallback restart runs fixed again instead
+			// of quick. Empty counts as absent for every core
+			// reader (lookupEnv), so the tombstone is safe.
+			_ = envSet(key, "")
 			noteSelfPublishedEnv(key, "")
 		} else {
 			_ = envSet(key, v)
 			noteSelfPublishedEnv(key, v)
 		}
 	}
+	// Alias spellings get the same present-but-empty
+	// tombstone for the snapshot-fallback reason above.
 	if _, ok := values["TUNNEL_SECRET"]; ok {
-		_ = envUnset("ARGO_AUTH")
-		_ = envUnset("TUNNEL_TOKEN")
+		_ = envSet("ARGO_AUTH", "")
+		_ = envSet("TUNNEL_TOKEN", "")
 	}
 	if _, ok := values["PUBLIC_HOST"]; ok {
-		_ = envUnset("ARGO_DOMAIN")
+		_ = envSet("ARGO_DOMAIN", "")
 	}
 	if _, ok := values["CDN_PROTOCOL"]; ok {
-		_ = envUnset("ARGO_PROTOCOL")
+		_ = envSet("ARGO_PROTOCOL", "")
 	}
 }
 

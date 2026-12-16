@@ -153,7 +153,11 @@ func (s *runtimeState) relayHost() string {
 	// relay) means the connector runs quick and the environ
 	// temporary hostname is the live one; the unpaired fixed
 	// name was never registered and must not shadow it.
-	if s.relayConsoleOwned() &&
+	r := s.reach()
+	r.mu.Lock()
+	fellBack := r.fixedFallback
+	r.mu.Unlock()
+	if !fellBack && s.relayConsoleOwned() &&
 		strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET")) != "" {
 		// Configured values are not a live publish: a temp
 		// name here (any spelling) is residue and must not
@@ -182,6 +186,9 @@ func (s *runtimeState) relayHost() string {
 		// never in the snapshot and stay residue.
 		snapLive := s.environSnapshotHas(key) && !envClearedHas(key)
 		if host := relayHostCandidate(s.getEnv(key, ""), snapLive); host != "" {
+			if fellBack && !isTempRelayHost(host) {
+				continue
+			}
 			return host
 		}
 	}

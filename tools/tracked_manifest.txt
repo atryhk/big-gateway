@@ -1,6 +1,6 @@
-# count: 445
 # 入仓清单：快照必须带齐的全部文件。
 # 刷新: python3 tools/check_tracked_files.py --update
+# count: 445
 .gitattributes
 .github/workflows/docs.yml
 .github/workflows/launcher.yml

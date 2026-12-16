@@ -1868,6 +1868,18 @@ func (s *runtimeState) maybeFixedFallback() bool {
 	}
 	r.mu.Unlock()
 	if !s.relayPairSet() {
+		// No pair to clear, but a stock quic/auto transport
+		// on a UDP-7844-blocked host fails registration the
+		// same way and the watchdog would restart it with
+		// the same protocol forever. Force http2 once;
+		// do not burn the fixed-fallback latch, so a pair
+		// saved later in this run can still fall back.
+		proto := strings.ToLower(strings.TrimSpace(s.getEnv("CDN_PROTOCOL", "")))
+		if proto == "quic" || proto == "auto" {
+			publishRelayEnv(map[string]string{"CDN_PROTOCOL": "http2"})
+			operatorWarnf("tunnel did not register over %s; retrying over http2 for this run", proto)
+			return true
+		}
 		return false
 	}
 	r.mu.Lock()
@@ -1877,14 +1889,11 @@ func (s *runtimeState) maybeFixedFallback() bool {
 	}
 	r.fixedFallback = true
 	r.mu.Unlock()
-	values := map[string]string{
+	publishRelayEnv(map[string]string{
 		"TUNNEL_SECRET": "",
 		"PUBLIC_HOST":   "",
-	}
-	if p := strings.ToLower(strings.TrimSpace(s.getEnv("CDN_PROTOCOL", ""))); p == "quic" || p == "auto" {
-		values["CDN_PROTOCOL"] = "http2"
-	}
-	publishRelayEnv(values)
+		"CDN_PROTOCOL":  "http2",
+	})
 	s.mu.Lock()
 	s.disableArgo = false
 	s.tunnelUp = false

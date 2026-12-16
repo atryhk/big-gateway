@@ -218,10 +218,8 @@ func TestBugfix8BNonCanonicalFixedHostRepublished(t *testing.T) {
 	s.tunnelUp = false
 	s.mu.Unlock()
 	s.connectorWatchdog()
-	// Simple logic: a stopped fixed pair falls back to a
-	// quick tunnel, so the pair is cleared before restart.
-	if hostAtRestart != "" {
-		t.Fatalf("environ PUBLIC_HOST at watchdog restart=%q, want cleared for quick fallback", hostAtRestart)
+	if hostAtRestart != "fixed.example.com" {
+		t.Fatalf("environ PUBLIC_HOST at watchdog restart=%q, want fixed.example.com", hostAtRestart)
 	}
 	// Host-only guard: an unpaired fixed name must never
 	// overwrite the live quick hostname in the environ.

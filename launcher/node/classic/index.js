@@ -357,15 +357,11 @@ function sanitizePanelKnobs() {
     }
     if (fatal.length) knobReexec(fatal);
 }
-// 文件头写进 environ 的键：低内存门控区分面板真变量与文件头默认值。
-const HEADER_WRITTEN = {};
 function applyDefaults() {
     sanitizePanelKnobs();
-    for (const k of Object.keys(HEADER_WRITTEN)) delete HEADER_WRITTEN[k];
     for (const [name, value] of SETTINGS_DEFAULTS) {
         if (value && !process.env[name] &&
             !(ALIAS_OF[name] || []).some((a) => process.env[a])) {
-            HEADER_WRITTEN[name] = value;
             if (KNOB_PATTERNS.has(name)) {
                 const knob = knobValue(name, value);
                 if (knob === null) {
@@ -695,12 +691,10 @@ function lowMemActive() {
 // 操作员是否在环境变量里明确要隧道（不含密封配置里的构建默认值）。
 function tunnelForcedByEnv() {
     if (tunnelHardOff() || tunnelModeOff()) return false;
-    const panel = (n) => (HEADER_WRITTEN[n] && HEADER_WRITTEN[n] === env(n))
-        ? '' : env(n);
-    const flag = (panel('TUNNEL_ENABLE') || '').toLowerCase();
+    const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
     if (flag) return truthy(flag);
     return ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN',
-        'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!panel(n));
+        'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
 }
 
 // 把 低内存档交给核心，并记一行日志。

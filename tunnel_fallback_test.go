@@ -58,3 +58,66 @@ func TestMaybeFixedFallbackClearsEnvironPair(t *testing.T) {
 		t.Fatal("republish resurrected dead pair behind fallback")
 	}
 }
+
+func TestRelayHostAfterFixedFallbackUsesLiveTemp(t *testing.T) {
+	t.Setenv("PUBLIC_HOST", "live-temp.trycloudflare.com")
+	s := &runtimeState{envOverrides: map[string]string{
+		"RELAY_CONSOLE": "1",
+		"TUNNEL_SECRET": "dummy-token",
+		"PUBLIC_HOST":   "fixed.example.com",
+	}}
+	if got := s.relayHost(); got != "fixed.example.com" {
+		t.Fatalf("before fallback relayHost=%q want fixed", got)
+	}
+	r := s.reach()
+	r.mu.Lock()
+	r.fixedFallback = true
+	r.mu.Unlock()
+	if got := s.relayHost(); got != "live-temp.trycloudflare.com" {
+		t.Fatalf("after fallback relayHost=%q want live temp", got)
+	}
+}
+
+// Clearing the pair must leave present-but-empty tombstones:
+// the connector module falls back to its Go-runtime environ
+// snapshot for absent names, resurrecting the dead fixed pair.
+func TestPublishRelayEnvClearLeavesTombstones(t *testing.T) {
+	t.Setenv("TUNNEL_SECRET", "dummy-token")
+	t.Setenv("ARGO_AUTH", "dummy-token")
+	t.Setenv("TUNNEL_TOKEN", "dummy-token")
+	t.Setenv("PUBLIC_HOST", "fixed.example.com")
+	t.Setenv("ARGO_DOMAIN", "fixed.example.com")
+	publishRelayEnv(map[string]string{"TUNNEL_SECRET": "", "PUBLIC_HOST": ""})
+	for _, k := range []string{"TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN", "PUBLIC_HOST", "ARGO_DOMAIN"} {
+		v, present := os.LookupEnv(k)
+		if !present || v != "" {
+			t.Fatalf("%s present=%v value=%q, want present-but-empty tombstone", k, present, v)
+		}
+	}
+}
+
+// No pair + stock quic: watchdog escalation must force http2
+// instead of restarting the same UDP-blocked transport, and
+// must not burn the fixed-fallback latch.
+func TestMaybeFixedFallbackProtocolOnly(t *testing.T) {
+	t.Setenv("TUNNEL_SECRET", "")
+	t.Setenv("PUBLIC_HOST", "")
+	t.Setenv("CDN_PROTOCOL", "quic")
+	defer func() {
+		noteSelfPublishedEnv("CDN_PROTOCOL", "")
+	}()
+	s := &runtimeState{envOverrides: map[string]string{}}
+	if !s.maybeFixedFallback() {
+		t.Fatal("quic with no pair: protocol fallback did not trigger")
+	}
+	if os.Getenv("CDN_PROTOCOL") != "http2" {
+		t.Fatal("protocol fallback must force http2")
+	}
+	r := s.reach()
+	r.mu.Lock()
+	burned := r.fixedFallback
+	r.mu.Unlock()
+	if burned {
+		t.Fatal("protocol-only fallback must not burn fixed-fallback latch")
+	}
+}
