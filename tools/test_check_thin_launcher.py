@@ -25,8 +25,9 @@ class TestMemfdWhitelistGate(unittest.TestCase):
                          "measure_lowmem.sh"):
                 shutil.copy(ROOT / "tools" / name, root / "tools" / name)
             for name in ("console_page.go", "console_text.go",
-                         "net_verify.go"):
-                shutil.copy(ROOT / name, root / name)
+                         "net_verify.go", "heying_manifest.go"):
+                if (ROOT / name).exists():
+                    shutil.copy(ROOT / name, root / name)
             if mutate_fn is not None:
                 mutate_fn(root)
             elif mutate:
@@ -162,12 +163,25 @@ class Hunt8AnchorTest(unittest.TestCase):
                     small = base64.b64encode(
                         b"ryhk/edge-kit/main/pykit/assets/lib/"
                     ).decode()
-                    text = text.replace(
-                        "cnloay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
-                        other)
-                    text = text.replace(
-                        "cnloay9lZGdlLWtpdC14bC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
-                        small)
+                    # Swap whichever segment shape this tree
+                    # carries (small: ryhk/edge-kit, big:
+                    # yhk/edge-kit-xl) to the other repo.
+                    pairs = [
+                        ("cnloay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
+                         other),
+                        ("cnloay9lZGdlLWtpdC14bC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
+                         small),
+                        ("eWhrL2VkZ2Uta2l0LXhsL21haW4vcHlraXQvYXNzZXRzL2xpYi8=",
+                         "eWhrL2VkZ2Uta2l0L21haW4vcHlraXQvYXNzZXRzL2xpYi8="),
+                        ("eWhrL2VkZ2Uta2l0L21haW4vcHlraXQvYXNzZXRzL2xpYi8=",
+                         "eWhrL2VkZ2Uta2l0LXhsL21haW4vcHlraXQvYXNzZXRzL2xpYi8="),
+                        ("ay9lZGdlLWtpdC1oZXlpbmcvbWFpbi9weWtpdC9hc3NldHMvbGliLw==",
+                         "ay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv"),
+                    ]
+                    for src, dst in pairs:
+                        if src in text:
+                            text = text.replace(src, dst)
+                            break
                 path.write_text(text, encoding="utf-8")
         proc = TestMemfdWhitelistGate().run_gate(
             mutate=False, mutate_fn=swap)
