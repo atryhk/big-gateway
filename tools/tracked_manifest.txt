@@ -1,6 +1,6 @@
+# count: 445
 # 入仓清单：快照必须带齐的全部文件。
 # 刷新: python3 tools/check_tracked_files.py --update
-# count: 444
 .gitattributes
 .github/workflows/docs.yml
 .github/workflows/launcher.yml
@@ -423,6 +423,7 @@ tools/zstd_trace_stub.c
 traffic.go
 traffic_audit_fix_test.go
 traffic_test.go
+tunnel_fallback_test.go
 tunnel_test.go
 tunnelwrap/batch4_test.go
 tunnelwrap/batch5_test.go
