@@ -527,3 +527,32 @@ func TestBugfix8BRepeatWindowFutureStamp(t *testing.T) {
 		t.Fatalf("future stamp suppressed past clamped window: sends=%d want 3", sends)
 	}
 }
+
+// Integration: a temp hostname the boot snapshot captured
+// from the live environ (classic publish before boot,
+// scrubEnv then wipes libc) is registration evidence until
+// a clear removes it; only then is it residue (CI selftest).
+func TestBugfix8IntSnapshotTempLiveUntilClear(t *testing.T) {
+	s := reachTestState(t)
+	setReachEnv(s, "ARGO_DOMAIN", "boot-name.trycloudflare.com")
+	noteEnvironSnapshotKeys(s, map[string]bool{"ARGO_DOMAIN": true})
+	t.Setenv("PUBLIC_HOST", "")
+	if err := envUnset("PUBLIC_HOST"); err != nil {
+		t.Fatal(err)
+	}
+	// Scrub shape: libc no longer holds it, snapshot does,
+	// and no deliberate clear of ARGO_DOMAIN happened.
+	t.Setenv("ARGO_DOMAIN", "boot-name.trycloudflare.com")
+	if err := envUnset("ARGO_DOMAIN"); err != nil {
+		t.Fatal(err)
+	}
+	noteEnvCleared("ARGO_DOMAIN", false)
+	t.Cleanup(func() { noteEnvCleared("ARGO_DOMAIN", false) })
+	if got := s.relayHost(); got != "boot-name.trycloudflare.com" {
+		t.Fatalf("snapshot live temp relayHost=%q, want boot publish", got)
+	}
+	noteEnvCleared("ARGO_DOMAIN", true)
+	if got := s.relayHost(); got != "" {
+		t.Fatalf("cleared snapshot temp revived %q, want empty", got)
+	}
+}

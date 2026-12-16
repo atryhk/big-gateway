@@ -169,10 +169,19 @@ func (s *runtimeState) relayHost() string {
 			}
 		}
 		// libc held nothing usable: fall through to the snapshot, the sealed
-		// profile and the compiled defaults. A temp name from
-		// those layers is residue the clear already removed
-		// from the environ, not registration evidence.
-		if host := relayHostCandidate(s.getEnv(key, ""), false); host != "" {
+		// profile and the compiled defaults. A temp name the
+		// boot snapshot captured from the live environ is the
+		// connector's publish when no clear has since removed
+		// it: scrubEnv wipes the libc block right after the
+		// snapshot, so the classic/selftest shape (hostname
+		// published before boot) only survives in the snapshot
+		// (CI selftest tunnel_up absent). Once clearPublished
+		// envUnsets the residue, envClearedHas marks it and
+		// the snapshot copy must not resurrect it (team02
+		// P2-1). Settings/profile/default temp names were
+		// never in the snapshot and stay residue.
+		snapLive := s.environSnapshotHas(key) && !envClearedHas(key)
+		if host := relayHostCandidate(s.getEnv(key, ""), snapLive); host != "" {
 			return host
 		}
 	}
