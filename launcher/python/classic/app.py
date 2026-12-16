@@ -339,6 +339,11 @@ def _sanitize_panel_knobs():
     if fatal:
         _knob_reexec(fatal)
 
+# 文件头写进 environ 的键：低内存门控必须能区分“面板真变量”
+# 与文件头默认值，否则 TUNNEL_ENABLE=1 文件头会被误判为操作员
+# 在环境里明确要求，128MB 上硬拉 17MB 隧道模块 OOM。
+_HEADER_WRITTEN = {}
+
 def apply_defaults():
     """把上面那些常量写进环境变量。
 
@@ -346,9 +351,11 @@ def apply_defaults():
     在加载底层库之前写进环境，两边读到的才是同一个东西。
     """
     _sanitize_panel_knobs()
+    _HEADER_WRITTEN.clear()
     for name, value in _SETTINGS_DEFAULTS:
         if value and not os.environ.get(name) and not any(
                 os.environ.get(a) for a in _ALIAS_OF.get(name, ())):
+            _HEADER_WRITTEN[name] = value
             if name in _KNOB_PATTERNS:
                 knob = _knob_value(name, value)
                 if knob is None:
@@ -704,10 +711,15 @@ def _tunnel_forced_by_env():
     """操作员是否在**环境变量**里明确要隧道（不含密封配置里的构建默认值）。"""
     if _tunnel_hard_off() or _tunnel_mode_off():
         return False
-    flag = env("TUNNEL_ENABLE").lower()
+    def panel(name):
+        # 文件头刚写进去的值不是面板变量，不算明确要求。
+        if _HEADER_WRITTEN.get(name) == env(name) and env(name):
+            return ""
+        return env(name)
+    flag = panel("TUNNEL_ENABLE").lower()
     if flag:
         return _truthy(flag)
-    return any(env(name) for name in ("TUNNEL_SECRET", "ARGO_AUTH",
+    return any(panel(name) for name in ("TUNNEL_SECRET", "ARGO_AUTH",
                "TUNNEL_TOKEN", "PUBLIC_HOST", "ARGO_DOMAIN"))
 
 

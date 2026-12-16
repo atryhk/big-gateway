@@ -50,6 +50,10 @@ func TestMaybeFixedFallbackClearsEnvironPair(t *testing.T) {
 	s.envOverrides["TUNNEL_SECRET"] = "dummy-token"
 	s.envOverrides["PUBLIC_HOST"] = "fixed.example.com"
 	s.republishConfiguredFixedHost()
+	defer func() {
+		_ = envUnset("CDN_PROTOCOL")
+		noteSelfPublishedEnv("CDN_PROTOCOL", "")
+	}()
 	if os.Getenv("TUNNEL_SECRET") != "" {
 		t.Fatal("republish resurrected dead pair behind fallback")
 	}
