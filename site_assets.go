@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 func extractArenaAssets(page string) (shell, css, js string) {
@@ -72,12 +73,27 @@ var (
 // half-written picture over a good one.
 var materializeMu sync.Mutex
 
+// materializeGen supersedes stale runs: an in-process
+// restart's materialization used to queue behind the
+// previous run, which kept writing the old baseDir (and
+// evicting the new generation's warmed pictures) to
+// completion. Each call claims a generation before taking
+// the lock; a run that is no longer current stops.
+var materializeGen atomic.Int64
+
 func materializeArenaAssets(baseDir string) {
 	if baseDir == "" {
 		return
 	}
+	gen := materializeGen.Add(1)
 	materializeMu.Lock()
 	defer materializeMu.Unlock()
+	if gen != materializeGen.Load() {
+		return // superseded while queued
+	}
+	current := func() bool {
+		return gen == materializeGen.Load()
+	}
 	dir := filepath.Join(baseDir, "assets")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
@@ -145,9 +161,38 @@ func materializeArenaAssets(baseDir string) {
 	// gating it. Low-memory tiers evict each picture after
 	// writing instead of keeping the whole library resident
 	// for a page nobody may open.
+	// Stale library files: pictures from an older catalogue
+	// and orphaned temp files used to stay forever, so the
+	// disk listing disagreed with the served library. The
+	// gallery directory is generated output; unknown .png
+	// files and our own temp pattern are removed, and an
+	// empty directory squatting on a slug path is cleared
+	// so the write below can land.
+	galleryDir := filepath.Join(dir, "gallery")
+	if entries, err := os.ReadDir(galleryDir); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			slug := strings.TrimSuffix(name, ".png")
+			_, known := galleryExpectedSHA256[slug]
+			switch {
+			case strings.HasPrefix(name, ".") &&
+				strings.Contains(name, ".tmp-"):
+				_ = os.Remove(filepath.Join(galleryDir, name))
+			case strings.HasSuffix(name, ".png") && !known &&
+				!e.IsDir():
+				_ = os.Remove(filepath.Join(galleryDir, name))
+			case strings.HasSuffix(name, ".png") && known &&
+				e.IsDir():
+				_ = os.Remove(filepath.Join(galleryDir, name))
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, galleryMaterializeWorkers())
 	for i := range galleryItems {
+		if !current() {
+			break
+		}
 		slug := galleryItems[i].Slug
 		if galleryDiskCurrent(slug,
 			filepath.Join(dir, "gallery", slug+".png")) {
@@ -159,11 +204,11 @@ func materializeArenaAssets(baseDir string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			data, _ := galleryPNG(slug)
-			if len(data) == 0 {
+			if len(data) == 0 || !current() {
 				return // never materialize an empty picture
 			}
 			write(filepath.Join("gallery", slug+".png"), data)
-			if !lowMemWarmupAllowed() {
+			if !lowMemWarmupAllowed() && current() {
 				// Low-memory or undecided boot: the disk copy
 				// materializes (listing agreement) but the
 				// picture is not retained resident; the next

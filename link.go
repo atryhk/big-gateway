@@ -40,7 +40,7 @@ func normalizeRelayHost(raw string) string {
 	if i := strings.IndexAny(v, "/?#"); i >= 0 {
 		v = strings.TrimSpace(v[:i])
 	}
-	v = strings.TrimSuffix(v, ".")
+	v = strings.ToLower(strings.TrimRight(v, "."))
 	if v == "" || len(v) > 253 {
 		return ""
 	}
@@ -60,6 +60,11 @@ func normalizeRelayHost(raw string) string {
 	// Punycode labels pass; a raw unicode name does not (the
 	// console save rejects it with the format message instead of
 	// silently publishing an unusable spelling).
+	// All-numeric labels are an address shape, not a name
+	// (999.999.999.999, a bare 123): ParseIP rejects the
+	// out-of-range form but publishing it is the same dead
+	// entry. The classic launchers reject these too.
+	allNumeric := true
 	for _, label := range strings.Split(v, ".") {
 		if label == "" || len(label) > 63 ||
 			label[0] == '-' || label[len(label)-1] == '-' {
@@ -67,12 +72,18 @@ func normalizeRelayHost(raw string) string {
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
-			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
-				c >= '0' && c <= '9' || c == '-' {
+			if c >= '0' && c <= '9' {
+				continue
+			}
+			allNumeric = false
+			if c >= 'a' && c <= 'z' || c == '-' {
 				continue
 			}
 			return ""
 		}
+	}
+	if allNumeric {
+		return ""
 	}
 	return v
 }
@@ -91,8 +102,14 @@ func normalizeRelayHost(raw string) string {
 // setenv replaces the entry in place, which is the view getenv(3) has.
 func (s *runtimeState) relayHost() string {
 	// A console-saved fixed hostname wins over the temporary one
-	// still sitting in the environ until the connector republishes.
-	if s.relayConsoleOwned() {
+	// still sitting in the environ until the connector republishes
+	// -- but only as a token+host pair. Host-only (panel env
+	// PUBLIC_HOST with no token, console merely toggled the
+	// relay) means the connector runs quick and the environ
+	// temporary hostname is the live one; the unpaired fixed
+	// name was never registered and must not shadow it.
+	if s.relayConsoleOwned() &&
+		strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET")) != "" {
 		if host := normalizeRelayHost(s.configuredRelayValue("PUBLIC_HOST")); host != "" {
 			return host
 		}
@@ -262,6 +279,7 @@ func (s *runtimeState) adoptRelayHost() {
 		}
 		return
 	}
+	changed := false
 	s.mu.Lock()
 	if gen != s.linkGen {
 		// A clear/off transition landed while this snapshot was
@@ -272,6 +290,7 @@ func (s *runtimeState) adoptRelayHost() {
 		return
 	}
 	if s.argoDomain != host {
+		changed = true
 		s.argoDomain = host
 		s.tunnelHost = host
 		s.tunnelUp = true
@@ -294,4 +313,10 @@ func (s *runtimeState) adoptRelayHost() {
 		s.tunnelErr = ""
 	}
 	s.mu.Unlock()
+	if changed {
+		// A new hostname is a new card: wake the TG watcher
+		// instead of waiting out a permanent/retry_after
+		// sleep earned by the old card.
+		s.wakeTelegramNotify()
+	}
 }

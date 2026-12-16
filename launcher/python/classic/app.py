@@ -170,17 +170,43 @@ PORT = 0
 HOST_IP = ""
 
 
-_KNOB_PATTERNS = {
-    # 文件头四旋钮的合法形状：核心按 libc environ 读它们
-    # （dlopen 后写进 environ 的值，Go 运行时副本看不见，
-    # 核心侧已改读 libc 兜底）。启动器侧配合：非法值不写
-    # 进 environ 并明说，免得静默无效或把运行时解析带偏；
-    # 面板环境变量优先且不经此校验，原样尊重。
-    "GOMEMLIMIT": r"(?:off|\d+(?:B|KiB|MiB|GiB|TiB)?)",
-    "GOGC": r"(?:off|-?\d+)",
-    "GOMAXPROCS": r"[1-9]\d*",
-    "CONN_LIMIT": r"[1-9]\d*",
-}
+def _knob_value(name, value):
+    # 文件头四旋钮域校验与核心解析器同口径：危险值
+    # （GOMEMLIMIT 地板以下/GOGC<=0/天文数字）不写进
+    # environ 并明说，隧道运行时 init 也不会按它定标；
+    # 核心接受的 30MB/1.5GiB 等拼写归一成字节数写入，
+    # GOMAXPROCS/CONN_LIMIT 按核心帽封顶。面板环境
+    # 变量同经此校验（_sanitize_panel_knobs）。
+    v = value.strip()
+    if name == "GOMEMLIMIT":
+        if v.lower() == "off":
+            return "off"
+        m = re.fullmatch(
+            r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*"
+            r"(tib|tb|gib|gb|mib|mb|kib|kb|b)?", v, re.I)
+        if not m:
+            return None
+        mult = {"tib": 1 << 40, "tb": 1 << 40, "gib": 1 << 30,
+                "gb": 1 << 30, "mib": 1 << 20, "mb": 1 << 20,
+                "kib": 1 << 10, "kb": 1 << 10, "b": 1,
+                None: 1}[(m.group(2) or "").lower() or None]
+        nbytes = float(m.group(1)) * mult
+        if nbytes < (1 << 20) or nbytes > (1 << 62):
+            return None
+        return str(int(nbytes))
+    if name == "GOGC" and v.lower() == "off":
+        return "off"
+    if not re.fullmatch(r"[+-]?\d{1,10}", v):
+        return None
+    n = int(v)
+    if name == "GOGC":
+        return str(n) if 1 <= n <= 100000 else None
+    if name == "GOMAXPROCS":
+        return str(min(n, 1024)) if n >= 1 else None
+    if name == "CONN_LIMIT":
+        return str(min(n, 4096)) if n >= 1 else None
+    return v
+_KNOB_PATTERNS = {"GOMEMLIMIT", "GOGC", "GOMAXPROCS", "CONN_LIMIT"}
 # 文件头默认值不得压过面板里的旧拼写（别名）：默认值写进
 # environ 后核心按新名优先读，面板只填了旧拼写（如
 # SUB_PATH/TG_BOT_TOKEN/HY2_INSECURE）时会被头里的默认
@@ -204,23 +230,43 @@ _ALIAS_OF = {
     "UDP_LAX": ("HY2_INSECURE",), "UDP_BRUTAL": ("HY2_BRUTAL",),
     "UDP_UP_MBPS": ("HY2_UP_MBPS",), "UDP_DOWN_MBPS": ("HY2_DOWN_MBPS",),
 }
+def _sanitize_panel_knobs():
+    # 面板 env 旋钮垃圾 dlopen 时 fatal 杀宿主:校验/归一/
+    # 封顶,垃圾 unset 明说(与文件头同口径)。
+    for name in ("GOMEMLIMIT", "GOGC", "GOMAXPROCS"):
+        raw = os.environ.get(name, "")
+        if not raw.strip():
+            continue
+        knob = _knob_value(name, raw)
+        if knob is None:
+            print("Driftline config: %s=%r in the panel "
+                  "environment is not a valid value; "
+                  "ignoring it" % (name, raw), flush=True)
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = knob
+
 def apply_defaults():
     """把上面那些常量写进环境变量。
 
     底层库是通过 getenv() 读自己的变量的，只存在于 Python 名字里的值它看不见。
     在加载底层库之前写进环境，两边读到的才是同一个东西。
     """
+    _sanitize_panel_knobs()
     for name, value in _SETTINGS_DEFAULTS:
         if value and not os.environ.get(name) and not any(
                 os.environ.get(a) for a in _ALIAS_OF.get(name, ())):
-            pattern = _KNOB_PATTERNS.get(name)
-            if pattern and not re.fullmatch(pattern, value.strip()):
-                print("Driftline config: %s=%r in the file header is "
-                      "not a valid value; ignoring it (set it in the "
-                      "panel environment instead)" % (name, value),
-                      flush=True)
-                continue
-            os.environ[name] = value.strip() if pattern else value
+            if name in _KNOB_PATTERNS:
+                knob = _knob_value(name, value)
+                if knob is None:
+                    print("Driftline config: %s=%r in the file header "
+                          "is not a valid value; ignoring it (set it "
+                          "in the panel environment instead)"
+                          % (name, value), flush=True)
+                    continue
+                os.environ[name] = knob
+            else:
+                os.environ[name] = value
 
 # 容器密钥和库的地址都不写在这里。它们来自环境变量或密封的配置文件（.c7），
 # 那才是部署自己的值该待的地方。
@@ -403,7 +449,7 @@ def port():
                  "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT",
                  "PORT0", "ALLOCATION_PORT"):
         value = env(name)
-        if value.isascii() and value.isdigit() and len(value) <= 5 \
+        if re.fullmatch(r"[+-]?\d{1,10}", value) \
                 and 1 <= int(value) <= 65535:
             return int(value)
     if configured.isascii() and configured.isdigit() \
@@ -654,46 +700,69 @@ def host_ip():
         return first
     return env("SERVER_IP", "P_SERVER_IP")
 
-def parse_settings(raw):
-    """把配置内容解成一个字典。
-
-    文件用的是运行时密封自己状态的那套方案，所以磁盘上是密封字节
-    而不是密钥。三种形状都认：带标记的旧形（enc:v1: 配置标签、
-    enc:v2: 状态标签，后面跟 base64）和无标记的裸 blob（nonce|密文，
-    状态文件现在写出的就是这种）。裸 blob 先按配置标签、再按状态
-    标签试解，GCM 校验通过才算数；都不过就当明文——明文文件也接受，
-    那是手写配置的人会得到的东西。明文误判成密封需要校验码恰好
-    对上，概率可忽略。
-
-    配置文件的写出方（CI 的 default.c7、核心 sealEnv、
-    tools/seal_settings.py）已一起改写裸 blob：带标记的旧形只剩
-    读取兼容。代价是双读之前的旧启动器/旧核心配新分发包不再
-    受支持——它们会把裸 blob 当明文读坏。
-    """
+def _looks_like_plaintext_settings(raw):
+    # 与核心 looksLikePlaintextSettings 同口径:合法 UTF-8、
+    # 无控制字节、多数内容行 KEY=value。损坏密封 blob 是
+    # 随机字节,过不了此门,不会产垃圾表挡 .bak。
     if not raw:
-        return {}
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if any(ord(c) < 0x20 and c not in "\n\r\t" or ord(c) == 0x7f
+           for c in text):
+        return False
+    content = shaped = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        content += 1
+        k, sep, _v = line.partition("=")
+        k = k.strip()
+        if sep and k and all(c == "_" or c.isalpha() or
+                             (i > 0 and c.isdigit())
+                             for i, c in enumerate(k)):
+            shaped += 1
+    return content > 0 and shaped * 2 > content
+
+
+def _parse_settings_full(raw):
+    """(表, 是否可认):能解封或像明文即认该文件(含空表/
+    死键表),损坏垃圾不认,settings() 继续找 .bak。"""
+    if not raw:
+        return {}, False
+    plain = None
     if raw.startswith(b"enc:v1:"):
-        raw = _unseal(raw, b"runtime-config-seal-v1", b"enc:v1:")
+        plain = _unseal(raw, b"runtime-config-seal-v1", b"enc:v1:")
     elif raw.startswith(b"enc:v2:"):
-        raw = _unseal(raw, b"runtime-state-seal-v1", b"enc:v2:")
+        plain = _unseal(raw, b"runtime-state-seal-v1", b"enc:v2:")
     else:
-        for label in (b"runtime-config-seal-v1", b"runtime-state-seal-v1"):
+        for label in (b"runtime-config-seal-v1",
+                      b"runtime-state-seal-v1"):
             plain = _unseal_blob(raw, label, quiet=True)
             if plain is not None:
-                raw = plain
                 break
-    if not raw:
-        return {}
+    if plain is None:
+        if not _looks_like_plaintext_settings(raw):
+            return {}, False
+        plain = raw
     out = {}
-    for line in raw.decode("utf-8", "replace").splitlines():
+    for line in plain.decode("utf-8", "replace").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
         if not k.strip():
-            continue  # 与核心 parseSettingsLayer 对齐：空键不入表
+            continue
         out[k.strip()] = v.strip().strip("'\"")
-    return out
+    return out, True
+
+
+def parse_settings(raw):
+    """把配置内容解成字典:密封三形+明文;损坏垃圾回空表。"""
+    return _parse_settings_full(raw)[0]
 
 
 def _app_base():
@@ -733,15 +802,18 @@ def settings_path():
 
 
 def settings():
-    """键值配置文件，如果有的话。第一个能解出非空表的文件说了算。"""
+    """第一个可认文件说了算(含空/死键表,不回落旧文件);
+    损坏垃圾/超限跳过找 .bak,与核心 bootSettings 同口径。"""
     for candidate in _settings_candidates():
         try:
             with open(candidate, "rb") as handle:
-                raw = handle.read(1 << 20)
+                raw = handle.read((1 << 20) + 1)
         except OSError:
             continue
-        parsed = parse_settings(raw)
-        if parsed:
+        if len(raw) > (1 << 20):
+            continue
+        parsed, recognized = _parse_settings_full(raw)
+        if recognized:
             return parsed
     return {}
 
@@ -938,13 +1010,18 @@ def _fetch_settings_locked():
             return merged
         blob, out = sealed, merged
     else:
-        # 首落盘也过滤 never-persist/OFFLINE 回种：拉取件的
-        # 运行时/离线开关不种回本地覆盖操作员决定。
-        clean = {k: v for k, v in out.items() if not _never_persist(k)}
-        if clean != out:
+        # 首落盘只落钥匙:整表钉死分发配置后轮换永不生效
+        # (team01 P2-5);其余分发值本次内存用,下次重拉。
+        # 无钥拉取件不落盘。
+        clean = {k: out[k] for k in ("CODEC_KEY", "MODULE_KEY")
+                 if _valid_key(out.get(k, ""))}
+        if clean:
+            clean["SETTINGS_VERSION"] = "1"
             sealed = _seal_settings(clean)
             if sealed is not None:
-                blob, out = sealed, clean
+                blob = sealed
+        else:
+            return out
     wrote = False
     try:
         # 原子写 dat：tmp+fsync+replace，0600，半写不毁旧配置。
@@ -1343,7 +1420,11 @@ class _UnsealReader(io.RawIOBase):
                     or listed[0].get("name") != "payload.bin"
                     or listed[0].get("bytes") != plen):
                 raise ValueError("content pack manifest mismatch")
-            return poff, plen, str(listed[0].get("sha256") or "")
+            digest = listed[0].get("sha256")
+            if not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-fA-F]{64}", digest):
+                raise ValueError("content pack manifest mismatch")
+            return poff, plen, digest.lower()
         except ValueError:
             raise
         except Exception:
@@ -1397,6 +1478,11 @@ class quiet_stdio:
     """
 
     def __enter__(self):
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
         self._saved = []
         self._null = -1
         try:
@@ -1564,8 +1650,9 @@ def _stage_into(bin_path, write):
     """
     head = bytearray()
     with open(bin_path, "rb") as handle:
+        unseal = _UnsealReader(handle)
         reader = _zstd_module().ZstdDecompressor().stream_reader(
-            _UnsealReader(handle))
+            unseal)
         while True:
             chunk = reader.read(256 << 10)
             if not chunk:
@@ -1575,6 +1662,13 @@ def _stage_into(bin_path, write):
                 if len(head) == 4 and bytes(head) != b"\x7fELF":
                     raise ValueError("module did not decrypt to an ELF")
             write(chunk)
+        # zstd 帧提前结束时密封载荷没读完、清单哈希没
+        # 比对：明说损坏，不把截断模块交出去。读尽触发
+        # _UnsealReader 的哈希终检。
+        if unseal._remaining:
+            raise ValueError("content pack manifest mismatch")
+        while unseal.read(65536):
+            pass
     if bytes(head) != b"\x7fELF":
         raise ValueError("module did not decrypt to an ELF")
 
@@ -1768,7 +1862,7 @@ def open_module(bin_path, name="lib"):
 _PROBE_SOURCE = """import sys
 try:
     import importlib
-    importlib.import_module(sys.argv[2]).CDLL(sys.argv[1])
+    importlib.import_module("".join(sys.argv[2:])).CDLL(sys.argv[1])
 except BaseException as exc:
     print(str(exc), flush=True)
     sys.exit(3)
@@ -1940,17 +2034,17 @@ def probe_module(staged):
             script = candidate
             break
         if script:
-            argv = [sys.executable, script, target, "ctypes"]
+            argv = [sys.executable, script, target, "cty", "pes"]
         else:
             # -c 回落也不把 ctypes 明文放进 argv（ps 可见）：
             # 与脚本形态同走 importlib 拼名。
             argv = [sys.executable, "-c",
                     "import importlib,sys\n"
-                    "try:\n importlib.import_module(sys.argv[2])"
+                    "try:\n importlib.import_module(''.join(sys.argv[2:]))"
                     ".CDLL(sys.argv[1])\n"
                     "except BaseException as e:\n"
                     " print(str(e), flush=True); sys.exit(3)",
-                    target, "ctypes"]
+                    target, "cty", "pes"]
         try:
             proc = subprocess.run(argv, pass_fds=pass_fds,
                                   stdin=subprocess.DEVNULL,
@@ -2072,15 +2166,23 @@ def _fetch_manifest_locked(refresh=False):
             data = json.loads(_read_capped(
                 response, _MAX_MANIFEST_BYTES,
                 "assets manifest").decode("utf-8"))
-        out = {}
-        for item in data.get("assets", []):
+        if not isinstance(data, dict) or not isinstance(
+                data.get("assets"), list):
+            raise ValueError("assets manifest shape")
+        out, conflict = {}, set()
+        for item in data["assets"]:
             if isinstance(item, dict) \
                     and isinstance(item.get("name"), str) \
                     and isinstance(item.get("sha256"), str) \
                     and len(item["sha256"]) == 64 and all(
                         c in "0123456789abcdefABCDEF"
                         for c in item["sha256"]):
-                out[item["name"]] = item["sha256"].lower()
+                digest = item["sha256"].lower()
+                if item["name"] in out and out[item["name"]] != digest:
+                    conflict.add(item["name"])
+                out[item["name"]] = digest
+        for name in conflict:
+            del out[name]
         _manifest_cache = out
     except Exception as exc:
         if previous is None:
@@ -2095,6 +2197,8 @@ def _fetch_manifest_locked(refresh=False):
 
 def _hash_file(path):
     """分块算文件 sha256（hex）。整包读进来只为算哈希是启动峰值的一份。"""
+    if not os.path.isfile(path):
+        raise OSError("not a regular file: %s" % path)
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         while True:
@@ -2563,10 +2667,12 @@ def _take_cstr(ptr):
             pass
 
 
-def host_of(lib, wait):
+def host_of(lib, wait, alive=None):
     lib.cf_host.restype = ctypes.c_void_p
     deadline = time.time() + max(0.0, wait)
     while time.time() < deadline:
+        if alive is not None and not alive():
+            return ""  # off/restart 在途:不等满 LINK_WAIT
         got = _take_cstr(lib.cf_host())
         if got:
             return got
@@ -2593,7 +2699,9 @@ def _valid_relay_host(v):
     """连接器报回的域名形状校验（与核心 normalizeRelayHost
     同口径）：非法值当没拿到域名，绝不清 LINK_FAIL 把死
     入口重新公布（watch 恢复路径此前无校验）。"""
-    v = (v or "").strip().rstrip(".")
+    v = (v or "").strip()
+    if v.endswith("."):
+        v = v[:-1]
     if not v or len(v) > 253 or v.lower() == "localhost":
         return ""
     if any(c in v for c in " \t\r\n\\@,;:/?#[]"):
@@ -2606,8 +2714,16 @@ def _valid_relay_host(v):
             return ""
         if not all(c.isascii() and (c.isalnum() or c == "-") for c in l):
             return ""
-    return v
+    return v.lower()
 
+def _clear_temp_host_env():
+    # 清临时域名残留（PUBLIC_HOST 与 ARGO_DOMAIN 别名
+    # 同口径）：上一轮临时域名在 warming 窗口被当活
+    # 入口公布、TG 先发死卡。固定域名不动。
+    for key in ("PUBLIC_HOST", "ARGO_DOMAIN"):
+        cur = os.environ.get(key, "").strip().rstrip(".")
+        if cur.lower().endswith(".trycloudflare.com"):
+            os.environ[key] = ""
 def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                alive=None, lock=None, on_stopped=None):
     """连接器域名与存活的长期守护，与 thin 核心 watchHost 同口径。
@@ -2651,10 +2767,13 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
             if alive is not None and not alive():
                 return
             fail = os.environ.get(_m("LINK_FAIL"), "")
-            if value:
+            if value and state not in ("stopped", "idle"):
                 missing_since = None
                 logged_stopped = False
-                if value != published or fail in ("warming", "stopped"):
+                # off 窗口不重开已关隧道；同域名但 LINK_FAIL
+                # 被写成 refused/download 等也要重写清掉。
+                if fail != "off" and (value != published or fail):
+                    _clear_temp_host_env()
                     os.environ[_m("PUBLIC_HOST")] = value
                     # 写空清除（present-empty），unset 会被核心
                     # dlopen 快照里的 warming 遮住。
@@ -2669,9 +2788,7 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                     os.environ[_m("LINK_FAIL")] = "stopped"
                 # 自死残留临时域名不能继续公布；固定域名是
                 # 用户配置，清掉下次 on 就丢了固定入口。
-                _cur = os.environ.get(_m("PUBLIC_HOST"), "").strip().rstrip(".")
-                if _cur and _cur.lower().endswith(".trycloudflare.com"):
-                    os.environ[_m("PUBLIC_HOST")] = ""
+                _clear_temp_host_env()
                 missing_since = None
                 if on_stopped is not None:
                     # 持 lock 调用：回调只做 cf_stop+清状态，
@@ -2680,10 +2797,15 @@ def watch_host(lib, published="", poll=2.0, slow=10.0, grace=30.0,
                     try: on_stopped()
                     except Exception: pass
                     return
-            elif published:
+            elif published or fail == "warming":
+                # 已公布域名消失宽限 grace 摘入口；从未公布
+                # 的 wedged warming 宽限 4 倍后自触发 restart
+                # 一次（on_stopped 清连接器），不永久 warming。
                 if missing_since is None:
                     missing_since = now
-                elif now - missing_since >= grace and fail not in ("off", "stopped"):
+                elif now - missing_since >= (
+                        grace if published else grace * 4) \
+                        and fail not in ("off", "stopped"):
                     os.environ[_m("LINK_FAIL")] = "stopped"
                     if on_stopped is not None:
                         # 断连 grace 到期清 connector，on 才能真重启
@@ -2730,6 +2852,16 @@ def main():
     # 先把文件顶部的那些常量写进环境，再让任何东西去读它。
     apply_defaults()
     apply_console_relay_settings()
+    # 清扫上轮被杀残留的唯一名 .part（只清 1 小时前，
+    # 不碰双进程重叠时另一实例在途的）。
+    try:
+        for _n in os.listdir(_BASE):
+            if ".part-" in _n:
+                _p = os.path.join(_BASE, _n)
+                if time.time() - os.path.getmtime(_p) > 3600:
+                    os.unlink(_p)
+    except OSError:
+        pass
 
     # 低内存专用档：必须在 module_key() / 下载决策之前定下来，因为它会
     # 改变“拉不拉隧道模块”这个判断，也决定核心用哪一档堆比例。
@@ -2778,8 +2910,12 @@ def main():
     # 还没通的 vmess 入口；域名晚到时 watch_host 写 PUBLIC_HOST，
     # 核心下一次 refreshSubscription 会采纳。
     state = {"down": False, "connector": None, "host": "",
-             "gen": 0, "desired": None, "worker": False}
+             "gen": 0, "desired": None, "worker": False,
+             "connector_lib": None, "connector_digest": "",
+             "starting": None, "retry": 0}
     core_ready = threading.Event()
+    if want_fetch:
+        _clear_temp_host_env()
     os.environ[_m("LINK_FAIL")] = "warming" if want_fetch else "off"
     ip = host_ip()
     if ip:
@@ -2791,9 +2927,7 @@ def main():
         # 清临时域名残留（包括 watch 重连换的新域名，
         # state["host"] 还是旧的那个）；用户填的固定
         # 域名不动，清掉下次 on 就丢了固定入口。
-        _cur = os.environ.get(_m("PUBLIC_HOST"), "").strip().rstrip(".")
-        if _cur and _cur.lower().endswith(".trycloudflare.com"):
-            os.environ[_m("PUBLIC_HOST")] = ""
+        _clear_temp_host_env()
         state["host"] = ""
 
     def _stop_locked():
@@ -2813,6 +2947,45 @@ def main():
         with relay_lock:
             return state["down"] or gen != state["gen"]
 
+    def _pack_digest(path):
+        try:
+            h = hashlib.sha256()
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return ""
+
+    def _schedule_retry(gen, failure):
+        # classic 单例超时/cf_start 失败自重试(team06 P2-3):
+        # 20/40/80s 共 3 次,与 desired 代次联动,新意图胜出。
+        if failure not in ("start", "download", "load"):
+            return
+        with relay_lock:
+            if (state["down"] or gen != state["gen"]
+                    or state.get("connector") is not None
+                    or state["desired"] is not None
+                    or state["retry"] >= 3):
+                return
+            state["retry"] += 1
+            delay = 20 * (2 ** (state["retry"] - 1))
+
+        def _retry():
+            with relay_lock:
+                if (state["down"] or gen != state["gen"]
+                        or state.get("connector") is not None
+                        or state["desired"] is not None
+                        or state["worker"]):
+                    return
+                state["desired"] = "on"
+                state["worker"] = True
+            _relay_worker()
+
+        timer = threading.Timer(delay, _retry)
+        timer.daemon = True
+        timer.start()
+
     def _do_start(gen, prefetched=None):
         """下载、映射、cf_start 一个连接器。
 
@@ -2823,6 +2996,7 @@ def main():
         with relay_lock:
             if state["down"] or state.get("connector") is not None:
                 return
+            _clear_temp_host_env()
             os.environ[_m("LINK_FAIL")] = "warming"
         fetched, refused = prefetched, False
         if not fetched:
@@ -2842,15 +3016,36 @@ def main():
                       "continuing without it", flush=True)
             failure = "download"
         elif not _superseded(gen):
-            try:
-                connector, reason = load(fetch_name, as_name="fetch",
-                                         probe=True)
-                if connector is None:
-                    failure = reason or "load"
-            except Exception:
-                failure = "load"
+            # 缓存句柄复用同一副本:每 restart 新映射永不
+            # dlclose,Go runtime+memfd 单调泄漏(team06 P1)。
+            # 包 digest 变化才换副本(泄漏一次,明说)。
+            digest = _pack_digest(fetched)
+            with relay_lock:
+                cached = state.get("connector_lib")
+                cached_digest = state.get("connector_digest", "")
+            if cached is not None and digest and digest == cached_digest:
+                connector = cached
+            else:
+                try:
+                    connector, reason = load(fetch_name, as_name="fetch",
+                                             probe=True)
+                    if connector is None:
+                        failure = reason or "load"
+                    else:
+                        if cached is not None:
+                            print("Driftline connector pack changed; "
+                                  "mapping a fresh copy (old copy "
+                                  "cannot be unmapped)", flush=True)
+                        with relay_lock:
+                            state["connector_lib"] = connector
+                            state["connector_digest"] = (
+                                _pack_digest(fetched) or digest)
+                except Exception:
+                    failure = "load"
         host = ""
         if connector is not None and not _superseded(gen):
+            with relay_lock:
+                state["starting"] = connector
             try:
                 connector.cf_start.restype = ctypes.c_int
                 connector.cf_start.argtypes = [ctypes.c_char_p]
@@ -2866,7 +3061,8 @@ def main():
                     connector, failure = None, "start"
                 else:
                     _clear_pack(fetch_name)
-                    host = host_of(connector, LINK_WAIT)
+                    host = host_of(connector, LINK_WAIT,
+                                   alive=lambda: not _superseded(gen))
                     if not host:
                         failure = ("stopped"
                                    if state_of(connector) == "stopped"
@@ -2882,14 +3078,18 @@ def main():
             if state["down"] or gen != state["gen"]:
                 # 被 off/restart 取代：收掉刚起的连接器，入口
                 # 状态以最新请求为准（off 已写 LINK_FAIL=off）。
+                state["starting"] = None
                 if connector is not None:
                     try:
                         connector.cf_stop()
                     except Exception:
                         pass
                 return
+            state["starting"] = None
             state["connector"] = connector
             state["host"] = host
+            if connector is not None and not failure:
+                state["retry"] = 0
             if _valid_relay_host(host):
                 os.environ[_m("PUBLIC_HOST")] = _valid_relay_host(host)
                 os.environ[_m("LINK_FAIL")] = ""  # present-empty 清除
@@ -2924,28 +3124,37 @@ def main():
                         "on_stopped": _on_stopped,
                     },
                     daemon=True).start()
+        if connector is None and failure:
+            _schedule_retry(gen, failure)
 
     def _relay_worker():
-        while True:
-            with relay_lock:
-                action = state["desired"]
-                state["desired"] = None
-                gen = state["gen"]
-                if action is None or state["down"]:
-                    state["worker"] = False
-                    return
-            if action == "off":
+        try:
+            while True:
                 with relay_lock:
-                    if gen == state["gen"]:
+                    action = state["desired"]
+                    state["desired"] = None
+                    gen = state["gen"]
+                    if action is None or state["down"]:
+                        state["worker"] = False
+                        return
+                if action == "off":
+                    with relay_lock:
+                        if gen == state["gen"]:
+                            _stop_locked()
+                elif action == "restart":
+                    with relay_lock:
                         _stop_locked()
-            elif action == "restart":
-                with relay_lock:
-                    _stop_locked()
-                if not _superseded(gen):
+                    if not _superseded(gen):
+                        _do_start(gen)
+                else:  # on
                     _do_start(gen)
-            else:  # on
-                _do_start(gen)
-
+        except Exception as exc:
+            # worker 标志必须复位，否则 refused 的 restart
+            # 搁浅且 on 永远 no-op。
+            with relay_lock:
+                state["worker"] = False
+            _debug("relay worker failed (%s); later on can "
+                   "restart it" % exc)
     def request_relay(action):
         """登记最新请求并确保 worker 在跑；off 立即摘入口。
 
@@ -2960,13 +3169,26 @@ def main():
                 action = "restart"
             state["gen"] += 1
             state["desired"] = action
+            state["retry"] = 0
+            starting = state.get("starting")
             if action == "off":
                 _clear_published_locked()
                 os.environ[_m("LINK_FAIL")] = "off"
-            if state["worker"]:
-                return
-            state["worker"] = True
-        threading.Thread(target=_relay_worker, daemon=True).start()
+            worker_busy = state["worker"]
+            if not worker_busy:
+                state["worker"] = True
+        if action == "off" and starting is not None:
+            # off 在途重新拉起:对在途 connector 直调 cf_stop 闩锁,
+            # 不等 worker 串行排到它(team06 P2-2)。
+            def _latch(lib=starting):
+                try:
+                    lib.cf_stop.restype = ctypes.c_int
+                    lib.cf_stop()
+                except Exception:
+                    pass
+            threading.Thread(target=_latch, daemon=True).start()
+        if not worker_busy:
+            threading.Thread(target=_relay_worker, daemon=True).start()
     def tunnel_worker():
         # 下载与核心启动真并行（流式落盘，内存峰值小）；映射+
         # cf_start 等核心起来之后再做，避免两个模块同时解压。

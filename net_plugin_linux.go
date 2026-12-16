@@ -71,7 +71,6 @@ import (
 	"encoding/hex"
 	"io"
 	"os"
-	"strings"
 	"unsafe"
 )
 
@@ -84,8 +83,10 @@ type dlNetPlugin struct{ handle unsafe.Pointer }
 func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
 	// Defense in depth at the dlopen boundary: an empty or
 	// malformed digest never maps a module, whatever the
-	// caller believed about the manifest.
-	if !validSHA256Hex(strings.ToLower(strings.TrimSpace(want))) {
+	// caller believed about the manifest. want is one
+	// digest, or "fresh,prev" (see parseWantDigests).
+	wants, ok := parseWantDigests(want)
+	if !ok {
 		return nil, "refused"
 	}
 	fd := int(C.net_memfd_create())
@@ -108,7 +109,14 @@ func loadNetPluginStream(body io.Reader, want string) (netPlugin, string) {
 		f.Close()
 		return nil, "load"
 	}
-	if want != "" && hex.EncodeToString(sum.Sum(nil)) != strings.ToLower(want) {
+	got := hex.EncodeToString(sum.Sum(nil))
+	matched := false
+	for _, w := range wants {
+		if got == w {
+			matched = true
+		}
+	}
+	if !matched {
 		f.Close()
 		return nil, "refused"
 	}

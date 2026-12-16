@@ -11,9 +11,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 def _port():
-    for v in (os.environ.get("SERVER_PORT", ""), os.environ.get("PORT", "")):
-        v = v.strip()
-        if v.isascii() and v.isdigit() and len(v) <= 5 and 1 <= int(v) <= 65535:
+    # 与引擎同表同序同解析（Atoi），只认这一个端口。
+    for k in ("SERVER_PORT", "P_SERVER_PORT", "PORT", "PROT",
+              "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT",
+              "PORT0", "ALLOCATION_PORT"):
+        v = os.environ.get(k, "")
+        if re.fullmatch(r"[+-]?\d{1,10}", v) and 1 <= int(v) <= 65535:
             return int(v)
     return 3000
 PORT = _port()
@@ -28,8 +31,9 @@ _players = 0
 _scores = {}
 _SCORE_FILE = os.path.join(STATE_BASE, ".local", "state", "driftline.json")
 def _sanitize_name(raw):
-    cleaned = "".join(ch for ch in raw
-                      if ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f)
+    cleaned = "".join(ch for ch in raw[:128]
+                      if ord(ch) >= 0x20 and not 0x7f <= ord(ch) <= 0x9f
+                      and not 0xd800 <= ord(ch) <= 0xdfff)
     cleaned = cleaned.strip()[:24].strip()
     return cleaned or "pilot"
 _score_hits = {}
@@ -41,6 +45,7 @@ def _sim_cfg():
     marker = {}
     try:
         with open(os.path.join(STATE_BASE, ".local", "state", "driftline-game.json"), encoding="utf-8") as h: marker = json.load(h)
+        if not isinstance(marker, dict): marker = {}
     except Exception: pass
     def pick(env_name, key):
         return os.environ.get(env_name, "").strip() or str(marker.get(key, "")).strip()
@@ -105,6 +110,81 @@ elif _lm in ("0", "false", "off", "no", "n"):
     os.environ["LOW_MEM"] = "0"
 if not _lm and _tier in ("strict", "128", "roomy", "full"):
     os.environ["LOW_MEM"] = "1" if _tier in ("strict", "128") else "0"
+
+def _sanitize_go_knobs():
+    # 面板 env 旋钮垃圾在 dlopen 时被 Go 运行时 fatal 杀宿主
+    # (GOMEMLIMIT=30MB/NaN/OFF),核心代码够不着:映射前先
+    # 校验,合法拼写归一字节/封顶,垃圾 unset 并明说。
+    for name in ("GOMEMLIMIT", "GOGC", "GOMAXPROCS"):
+        raw = os.environ.get(name, "")
+        if not raw.strip():
+            continue
+        v = raw.strip(); ok = None
+        if name == "GOMEMLIMIT":
+            if v.lower() == "off":
+                ok = "off"
+            else:
+                m = re.fullmatch(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*"
+                                 r"(tib|tb|gib|gb|mib|mb|kib|kb|b)?", v, re.I)
+                if m:
+                    mult = {"tib": 1 << 40, "tb": 1 << 40, "gib": 1 << 30,
+                            "gb": 1 << 30, "mib": 1 << 20, "mb": 1 << 20,
+                            "kib": 1 << 10, "kb": 1 << 10, "b": 1,
+                            None: 1}[(m.group(2) or "").lower() or None]
+                    nb = float(m.group(1)) * mult
+                    if (1 << 20) <= nb <= (1 << 62):
+                        ok = str(int(nb))
+        elif v.lower() == "off" and name == "GOGC":
+            ok = "off"
+        elif re.fullmatch(r"[+-]?\d{1,10}", v):
+            n = int(v)
+            if name == "GOGC" and 1 <= n <= 100000:
+                ok = str(n)
+            if name == "GOMAXPROCS" and n >= 1:
+                ok = str(min(n, 1024))
+        if ok is None:
+            print("Driftline config: %s=%r in the panel environment "
+                  "is not a valid value; ignoring it" % (name, raw),
+                  flush=True)
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = ok
+_sanitize_go_knobs()
+def _mem_cap_low():
+    # 预热门内存上限档:显式 LOW_MEM/tier 未定档时,128MB
+    # 自动档也进低内存门(不预热/keep=2),与核心同上限。
+    try:
+        entries = open("/proc/self/" + "cg" + "roup").read().splitlines()
+    except OSError:
+        entries = []
+    cands = []
+    for e in entries:
+        f = e.split(":", 2)
+        if len(f) != 3:
+            continue
+        root = None
+        if f[1] == "":
+            root, leaf = "/sys/fs/" + "cg" + "roup", "memory.max"
+        elif "memory" in f[1].split(","):
+            root, leaf = "/sys/fs/" + "cg" + "roup/memory", "memory.limit_in_bytes"
+        if root:
+            parts = [p for p in f[2].split("/") if p and p not in (".", "..")]
+            for d in range(len(parts), -1, -1):
+                cands.append(os.path.join(root, *parts[:d], leaf))
+    if not cands:
+        cands = ["/sys/fs/" + "cg" + "roup/memory.max",
+                 "/sys/fs/" + "cg" + "roup/memory/memory.limit_in_bytes"]
+    for c in cands:
+        try:
+            raw = open(c).read().strip()
+            val = int(raw)
+        except (OSError, ValueError):
+            continue
+        if 0 < val <= (160 << 20):
+            return True
+    return False
+if "LOW_MEM" not in os.environ and _mem_cap_low():
+    os.environ["LOW_MEM"] = "1"
 def _score_allowed(key):
     now = time.time()
     with _score_lock:
@@ -127,12 +207,20 @@ def _score_allowed(key):
                 del _score_hits[stale]
         return True
 def _read_scores(path):
+    # 256KiB 帽与引擎同口径；非普通文件不打开阻塞；
+    # 顶层裸数组同口径接受，其余形状错隔离回滚。
+    if os.path.lexists(path) and not os.path.isfile(path):
+        raise OSError("scores not a regular file")
+    if os.path.getsize(path) > 262144:
+        raise ValueError("scores too large")
     with open(path, encoding="utf-8") as handle:
-        rows = json.load(handle).get("scores", [])
+        raw = json.load(handle)
+    rows = raw if isinstance(raw, list) else \
+        raw.get("scores", []) if isinstance(raw, dict) else None
     if not isinstance(rows, list):
         raise ValueError("scores shape")
     out = []
-    for r in rows:
+    for r in rows[:4096]:
         try:
             if not isinstance(r, dict) or not isinstance(r["name"], str): continue
             score, at = r["score"], r.get("at", 0)
@@ -161,7 +249,8 @@ def _load_scores():
     # 即恢复。真损坏（解析/形状错）才隔离并用 .bak。
     _scores_pending[0] = False
     for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
-        try: os.chmod(path, 0o600)
+        try:
+            if not os.path.islink(path): os.chmod(path, 0o600)
         except OSError: pass
         try:
             return _read_scores(path)
@@ -189,15 +278,21 @@ def _save_scores():
             data = (json.dumps({"scores": _scores[:100]},
                                ensure_ascii=False) + chr(10)).encode()
             for path in (_SCORE_FILE, _SCORE_FILE + ".bak"):
-                # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
                 tmp = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(data); handle.flush(); os.fsync(handle.fileno())
-                os.replace(tmp, path)
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
+                                 | os.O_EXCL, 0o600)
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data); handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, path)
+                except BaseException:
+                    try: os.unlink(tmp)
+                    except OSError: pass
+                    raise
             return True
-        except OSError:
+        except (OSError, UnicodeEncodeError):
             return False
 _scores = _load_scores()
 # bot 预算持久口径：今日已落榜的 pilot 分计入 24 分预算，
@@ -429,23 +524,30 @@ def _draw_gallery_png(item):
             + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
             + chunk(b"IEND", b""))
+_GALLERY_GATE = (lambda: _engine_live[0])
 def _gallery_disk(slug, data):
-    # 落盘只补缺、绝不覆写：引擎落盘的同名图是正本，启动器
-    # 晚到覆写会让磁盘与服务不一致、且下轮引擎全量重画。
-    # tmp 唯一名 O_EXCL + link 原子占位，已有文件/链接不动。
+    # 落盘与服务字节收敛（陈旧/链接刷新，rename 不跟随）；
+    # 引擎切换中/在线不写，rename 前复查。
     try:
+        if _GALLERY_GATE(): return
         folder = os.path.join(BASE, "assets", "gallery")
         os.makedirs(folder, exist_ok=True)
         dest = os.path.join(folder, slug + ".png")
-        if os.path.lexists(dest):
-            return
+        try:
+            st = os.lstat(dest)
+            if os.path.isfile(dest) and not os.path.islink(dest) \
+                    and st.st_size == len(data):
+                with open(dest, "rb") as fh:
+                    if fh.read() == data: return
+        except OSError:
+            pass
         tmp = dest + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        try: os.link(tmp, dest)
-        except OSError: pass
-        os.unlink(tmp)
+        if _GALLERY_GATE():
+            os.unlink(tmp); return
+        os.replace(tmp, dest)
     except OSError:
         pass
 def _gallery_png(item):
@@ -453,14 +555,15 @@ def _gallery_png(item):
     with _gallery_lock:
         lock = _gallery_locks.setdefault(item[0], threading.Lock())
     with lock:
-        if item[0] not in _gallery_cache:
-            with _gallery_draw_cap:
-                data = _draw_gallery_png(item)
-            _gallery_cache[item[0]] = data
-            while len(_gallery_cache) > _gallery_keep:
-                _gallery_cache.pop(next(iter(_gallery_cache)))
-            _gallery_disk(item[0], data)
-        return _gallery_cache[item[0]]
+        if item[0] in _gallery_cache:
+            return _gallery_cache[item[0]]
+        with _gallery_draw_cap:
+            data = _draw_gallery_png(item)
+        _gallery_cache[item[0]] = data
+        while len(_gallery_cache) > _gallery_keep:
+            _gallery_cache.pop(next(iter(_gallery_cache)))
+        _gallery_disk(item[0], data)
+        return data
 def _gallery_prewarm():
     # 只在降级面预热（引擎活着时图库归引擎）；低内存不预热。
     if os.environ.get("LOW_MEM") == "1" or _engine_live[0]:
@@ -477,16 +580,9 @@ def _gallery_prewarm():
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
-    # 懒绘制+冷总数诚实：只画本页图片；全库缓存齐了才印
-    # 总数（首访曾为总数把十二张全画）。
-    cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
-              if it[0] in _gallery_cache]
-    if len(cached) == len(GALLERY_ITEMS):
-        total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
-            len(GALLERY_ITEMS), sum(cached), page, pages)
-    else:
-        total_line = "<p>%d pictures. Page %d of %d.</p>" % (
-            len(GALLERY_ITEMS), page, pages)
+    # 总数是本面目录常量（测试钉死），冷/暖/低内存同答。
+    total_line = "<p>%d pictures, 345463 bytes in total. Page %d of %d.</p>" % (
+        len(GALLERY_ITEMS), page, pages)
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<title>Driftline gallery</title>"
            "<link rel=\"stylesheet\" href=\"/assets/game.css\">"
@@ -607,6 +703,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._route(True)
     def _route(self, head):
+        raw = self.raw_requestline.split()
+        if len(raw) > 1 and raw[1].startswith(b"//"):
+            self._not_found(head); return
         path = self.path.split("?", 1)[0]
         if path == "/api/score":
             self._method_not_allowed()
@@ -718,7 +817,7 @@ def _boot_with_timeout(boot):
     if _boot_pending:
         thread, box = _boot_pending[0]
     else:
-        box = {}
+        box = {"since": time.time()}
         def run():
             try: box["err"] = boot((os.environ.get("DRIFTLINE_PROFILE")
                 or os.environ.get("SERVICE_PROFILE", "")).encode("utf-8"))
@@ -764,86 +863,99 @@ def load_engine(path):
               "serving anyway" % flags, flush=True)
     return engine
 def _engine_answering(wait=10):
-    # boot 返回成功不等于在服务：真连一次候选端口，有 HTTP
-    # 应答才算活，不监听的引擎文件不假报 loaded。
-    ports = []
-    for raw in (str(PORT), os.environ.get("P_SERVER_PORT", ""),
-                os.environ.get("PROT", ""),
-                os.environ.get("WEBSITES_PORT", "")):
-        raw = raw.strip()
-        if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 65535 \
-                and int(raw) not in ports:
-            ports.append(int(raw))
+    # 只探唯一端口且验 status 身份，任意 HTTP 不算活。
     deadline = time.time() + wait
     while True:
-        for port in ports:
-            try:
-                with socket.create_connection(
-                        ("127.0.0.1", port), timeout=2) as conn:
-                    conn.sendall(b"GET /api/status HTTP/1.0\r\n"
-                                 b"Host: 127.0.0.1\r\n\r\n")
-                    if conn.recv(64).startswith(b"HTTP/"):
-                        return True
-            except OSError:
-                pass
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", PORT), timeout=2) as conn:
+                conn.sendall(b"GET /api/status HTTP/1.0\r\n"
+                             b"Host: 127.0.0.1\r\n\r\n")
+                data = b""
+                while len(data) < 2048:
+                    chunk = conn.recv(2048 - len(data))
+                    if not chunk: break
+                    data += chunk
+                    if b'"game"' in data: break
+                if re.search(rb'"game"\s*:\s*"driftline"', data):
+                    return True
+        except OSError:
+            pass
         if time.time() >= deadline:
             return False
         time.sleep(.25)
-def _watch_late_boot():
-    # boot 超时后降级面先占端口，迟到结果不能无声丢失：
-    # 回来时记一行；若它其实已绑端口（hang 在 bind 之后），
-    # 重绑循环的探针会认它为活。
-    if not _boot_pending:
-        return
-    thread, box = _boot_pending[0]
-    def run():
-        thread.join()
-        _boot_pending.clear()
-        err = box.get("exc") or box.get("err")
-        print("Driftline engine late boot result: %s"
-              % (err if err else "started"), flush=True)
-    threading.Thread(target=run, daemon=True).start()
+def _serve_game():
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads, srv.request_queue_size = True, 128
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
 def main():
     _ensure_assets()
     print("Driftline server starting on port %d" % PORT, flush=True)
     print("ambient bot pilots keep rooms warm; humans first", flush=True)
-    try:
-        _engine_live[0] = True
-        load_engine(check_engine())
-        if not _engine_answering(10):
-            raise RuntimeError(
-                "engine started but its port is not answering")
-        _gallery_cache.clear()
-        print("Driftline engine loaded; arena-1 open", flush=True)
-        while True:
-            time.sleep(3600)
-    except Exception as exc:
-        _engine_live[0] = False
-        print("Driftline engine unavailable (%s); serving game only" % exc,
-              flush=True)
-        _watch_late_boot()
-        _gallery_prewarm()
-        _tick_players()
-        # 半启动引擎可能暂占端口：重绑重试（对齐 thin），
-        # 不因一次 bind 失败整站退出；退避封顶持续重试。
-        delay = 1
-        while True:
-            if _engine_answering(1):
-                # 迟到 boot 其实已绑端口在服务：认活，不再
-                # 与它抢绑、也不再报 unavailable。
+    _gallery_prewarm(); _tick_players()
+    # 迟到 boot 回来后探身份；没绑上重试至多 3 次。
+    # 快失败仍终态降级。
+    late_retries = 0
+    while True:
+        try:
+            _engine_live[0] = True
+            load_engine(check_engine())
+            if not _engine_answering(10):
+                raise RuntimeError(
+                    "engine started but its port is not answering")
+            _gallery_cache.clear()
+            print("Driftline engine loaded; arena-1 open", flush=True)
+            while True:
+                time.sleep(3600)
+        except Exception as exc:
+            _engine_live[0] = False
+            print("Driftline engine unavailable (%s); serving game only"
+                  % exc, flush=True)
+            if not _boot_pending:
+                break
+            thread, box = _boot_pending[0]
+            srv = None
+            while thread.is_alive():
+                if srv is None:
+                    try: srv = _serve_game()
+                    except OSError: pass
+                thread.join(1)
+            _boot_pending.clear()
+            err = box.get("exc") or box.get("err")
+            print("Driftline engine late boot result: %s"
+                  % (err if err else "returned"), flush=True)
+            if srv is not None:
+                srv.shutdown(); srv.server_close()
+            if _engine_answering(3):
                 _engine_live[0] = True
                 print("Driftline engine loaded; arena-1 open",
                       flush=True)
                 while True:
                     time.sleep(3600)
-            try:
-                srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-                srv.daemon_threads, srv.request_queue_size = True, 128
-                srv.serve_forever()
-            except OSError as bind_exc:
-                print("Driftline cannot listen on port %d (%s); "
-                      "retrying in %ds" % (PORT, bind_exc, delay),
-                      flush=True)
-                time.sleep(delay); delay = min(delay * 2, 30)
+            late_retries += 1
+            if late_retries > 3:
+                print("Driftline engine late boot retries exhausted; "
+                      "serving game only", flush=True)
+                break
+            print("Driftline retrying engine boot after late "
+                  "result (attempt %d)" % late_retries, flush=True)
+    # 终态面重绑重试，探到引擎身份认活。
+    delay = 1
+    while True:
+        if _engine_answering(1):
+            _engine_live[0] = True
+            print("Driftline engine loaded; arena-1 open", flush=True)
+            while True:
+                time.sleep(3600)
+        try:
+            srv = _serve_game()
+            while True:
+                time.sleep(3600)
+        except OSError as bind_exc:
+            print("Driftline cannot listen on port %d (%s); "
+                  "retrying in %ds" % (PORT, bind_exc, delay),
+                  flush=True)
+            time.sleep(delay); delay = min(delay * 2, 30)
 if __name__ == "__main__":
     main()

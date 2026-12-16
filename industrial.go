@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"html"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,17 +112,26 @@ func (s *runtimeState) panelAccessToken() string {
 // is accepted only inside its recorded grace window, never as
 // the current token again.
 func (s *runtimeState) subTokenAccepted(tok string) bool {
-	if s.checkHoneypot(tok) {
-		return false
+	// A duplicated x-sub-token header arrives comma-joined by
+	// the head parser; each presented spelling must face the
+	// decoy check, not only the joined string.
+	for _, part := range strings.Split(tok, ",") {
+		if s.checkHoneypot(part) {
+			return false
+		}
 	}
 	return s.subTokenAcceptedInner(tok)
 }
 
 // maxGraceWindow bounds any grace deadline, however it arrived
-// (console, panel, profile, hand-edited settings): a deadline
-// further out is capped, and an unparseable/overflowing one is
-// no grace at all -- ParseInt overflow used to clamp to
-// MaxInt64 and accept a burned token forever.
+// (console, panel, profile, hand-edited settings). A deadline
+// further out than the window is no grace at all, exactly like
+// an unparseable/overflowing one: clamping it to now+window on
+// every read rolled the cap forward forever, so a year-2100
+// UNTIL from the panel/profile accepted a burned token
+// permanently. The console already refuses such input; the
+// acceptance path now agrees. (Rotation shifting a grace slot
+// writes its own anchored 24h deadline, see capUntil there.)
 const maxGraceWindow = 30 * 24 * time.Hour
 
 func graceUntil(raw string, now time.Time) int64 {
@@ -128,14 +139,20 @@ func graceUntil(raw string, now time.Time) int64 {
 	if err != nil || until <= 0 {
 		return 0
 	}
-	if cap := now.Add(maxGraceWindow).Unix(); until > cap {
-		return cap
+	if until > now.Add(maxGraceWindow).Unix() {
+		return 0
 	}
 	return until
 }
 
 func (s *runtimeState) subTokenAcceptedInner(tok string) bool {
 	want := strings.TrimSpace(s.getEnv("ACCESS_TOKEN", ""))
+	if want == "" {
+		// Open subscription: every token is accepted, burned
+		// ones included -- rejecting only the burned spelling
+		// was an oracle confirming a value had been rotated.
+		return true
+	}
 	now := time.Now()
 	// Grace slots first for burned tokens: the pre-rotation
 	// token is burned and grace-accepted at the same time.
@@ -151,9 +168,6 @@ func (s *runtimeState) subTokenAcceptedInner(tok string) bool {
 	}
 	if tok != "" && tokenBurned(s, tok) {
 		return false
-	}
-	if want == "" {
-		return true
 	}
 	return s.tokenOK(tok, want)
 }
@@ -242,8 +256,14 @@ func (s *runtimeState) subTokensAccepted(toks []string, clientKey string) bool {
 		distinct = append(distinct, tok)
 	}
 	for _, tok := range distinct {
-		if s.checkHoneypot(tok) {
-			return false
+		// Duplicated headers arrive comma-joined; check each
+		// presented spelling against the decoy. Acceptance
+		// still judges the joined value as one token, so a
+		// genuine token containing a comma is not split.
+		for _, part := range strings.Split(tok, ",") {
+			if s.checkHoneypot(part) {
+				return false
+			}
 		}
 	}
 	now := time.Now()
@@ -312,6 +332,7 @@ func resetHoneypotAlertGate() {
 	honeypotAlertGate.Unlock()
 	pendingHoneypotMu.Lock()
 	pendingHoneypot = nil
+	pendingHoneypotOwner = nil
 	pendingHoneypotMu.Unlock()
 }
 
@@ -323,7 +344,8 @@ func resetHoneypotAlertGate() {
 // instead of resetting it. A pending alert still inside its
 // failure backoff (nextTry in the future) blocks the claim: a
 // fresh hit must not bypass the backoff and re-fire early.
-func claimHoneypotAlert(now time.Time, sending bool) (bool, int, int) {
+func claimHoneypotAlert(s *runtimeState, now time.Time, sending bool) (bool, int, int) {
+	restorePendingHoneypotAlert(s)
 	honeypotAlertGate.Lock()
 	defer honeypotAlertGate.Unlock()
 	pendingHoneypotMu.Lock()
@@ -374,7 +396,7 @@ func (s *runtimeState) checkHoneypot(tok string) bool {
 	now := time.Now()
 	result := s.rotateOnHoneypotResult(now)
 	enabled := s.tgNotifyEnabled()
-	alert, suppressed, attempts := claimHoneypotAlert(now, enabled)
+	alert, suppressed, attempts := claimHoneypotAlert(s, now, enabled)
 	s.honeypotMu.Lock()
 	if alert {
 		s.lastHoneypotAlert = now
@@ -437,6 +459,153 @@ func honeypotAlertBackoff(attempts int) time.Duration {
 var pendingHoneypotMu sync.Mutex
 var pendingHoneypot *pendingHoneypotAlert
 
+// pendingHoneypotOwner is the state whose sealed settings carry
+// the queued alert, so paths without a state handle (backoff
+// stamping) can still persist it.
+var pendingHoneypotOwner *runtimeState
+
+// honeypotPendingKey is the sealed-settings record of the queued
+// alert: "result,stampUnix,suppressed,attempts,nextTryUnix". The
+// queue used to be process memory only, so a restart during a
+// notification outage (or with notifications off) silently lost
+// the intrusion alert forever -- the decoy had already rotated,
+// so nothing re-triggered it.
+const honeypotPendingKey = "HONEYPOT_PENDING"
+
+func encodePendingHoneypot(p *pendingHoneypotAlert) string {
+	nextTry := int64(0)
+	if !p.nextTry.IsZero() {
+		nextTry = p.nextTry.Unix()
+	}
+	return fmt.Sprintf("%d,%d,%d,%d,%d", int(p.result),
+		p.stamp.Unix(), p.suppressed, p.attempts, nextTry)
+}
+
+func decodePendingHoneypot(raw string) *pendingHoneypotAlert {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) != 5 {
+		return nil
+	}
+	nums := make([]int64, 5)
+	for i, part := range parts {
+		n, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+		if err != nil {
+			return nil
+		}
+		nums[i] = n
+	}
+	if nums[0] < 0 || nums[0] > int64(rotateHoneypotOnly) ||
+		nums[1] <= 0 || nums[2] < 0 || nums[2] > 1000000 ||
+		nums[3] < 0 || nums[3] > 1000000 || nums[4] < 0 {
+		return nil
+	}
+	p := &pendingHoneypotAlert{
+		result:     rotateResult(nums[0]),
+		stamp:      time.Unix(nums[1], 0),
+		suppressed: int(nums[2]),
+		attempts:   int(nums[3]),
+	}
+	if nums[4] > 0 {
+		p.nextTry = time.Unix(nums[4], 0)
+	}
+	return p
+}
+
+// persistPendingHoneypotAlert seals the current queue (or its
+// absence) into the owner's settings. Best-effort with a loud
+// log: the in-memory queue still retries this process either way.
+func persistPendingHoneypotAlert(s *runtimeState) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		return
+	}
+	pendingHoneypotMu.Lock()
+	pending := pendingHoneypot
+	pendingHoneypotMu.Unlock()
+	value := ""
+	if pending != nil {
+		value = encodePendingHoneypot(pending)
+	}
+	if err := s.persistAdminSettingsMode(
+		map[string]string{honeypotPendingKey: value}, true); err != nil {
+		consoleLogPush("[warn] 安全告警：待发告警落盘失败（内存中仍会重试）")
+	}
+}
+
+// restorePendingHoneypotAlert reloads the queued alert from the
+// sealed settings layer after a restart. Settings-layer only
+// (read from disk, never the merged view), so an environ/profile
+// value cannot forge an alert. Called lazily from the flush and
+// claim paths -- the TG watcher polls flush, so a restored alert
+// sends on the first poll after notifications are on.
+func restorePendingHoneypotAlert(s *runtimeState) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		return
+	}
+	pendingHoneypotMu.Lock()
+	if pendingHoneypot != nil {
+		pendingHoneypotOwner = s
+		pendingHoneypotMu.Unlock()
+		return
+	}
+	pendingHoneypotMu.Unlock()
+	layer := readSettingsLayer(filepath.Join(baseDir,
+		"driftline-settings.dat"))
+	p := decodePendingHoneypot(layer[honeypotPendingKey])
+	if p == nil {
+		return
+	}
+	pendingHoneypotMu.Lock()
+	if pendingHoneypot == nil {
+		pendingHoneypot = p
+		pendingHoneypotOwner = s
+	}
+	pendingHoneypotMu.Unlock()
+}
+
+// clearPersistedPendingHoneypotAlert drops the sealed record
+// after delivery (or a permanent refusal), unless a newer alert
+// has queued meanwhile -- that one is persisted instead.
+func clearPersistedPendingHoneypotAlert(s *runtimeState, stamp time.Time) {
+	pendingHoneypotMu.Lock()
+	queued := pendingHoneypot != nil
+	pendingHoneypotMu.Unlock()
+	if queued {
+		persistPendingHoneypotAlert(s)
+		return
+	}
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		return
+	}
+	layer := readSettingsLayer(filepath.Join(baseDir,
+		"driftline-settings.dat"))
+	if p := decodePendingHoneypot(layer[honeypotPendingKey]); p != nil &&
+		p.stamp.After(stamp) {
+		return // a newer alert's record; not ours to clear
+	}
+	if layer[honeypotPendingKey] == "" {
+		return
+	}
+	persistPendingHoneypotAlert(s)
+}
+
 func queuePendingHoneypotAlert(s *runtimeState, result rotateResult, stamp time.Time, suppressed, attempts int) {
 	queuePendingHoneypotAlertRetry(s, result, stamp, suppressed, attempts, time.Time{})
 }
@@ -446,8 +615,11 @@ func queuePendingHoneypotAlert(s *runtimeState, result rotateResult, stamp time.
 // where flush saw an expired nextTry and retried inside the
 // backoff it was supposed to honour.
 func queuePendingHoneypotAlertRetry(s *runtimeState, result rotateResult, stamp time.Time, suppressed, attempts int, nextTry time.Time) {
+	restorePendingHoneypotAlert(s)
 	pendingHoneypotMu.Lock()
-	defer pendingHoneypotMu.Unlock()
+	if s != nil {
+		pendingHoneypotOwner = s
+	}
 	if old := pendingHoneypot; old != nil {
 		if old.attempts > attempts {
 			attempts = old.attempts
@@ -462,17 +634,27 @@ func queuePendingHoneypotAlertRetry(s *runtimeState, result rotateResult, stamp 
 			nextTry:    nextTry,
 			attempts:   attempts,
 		}
+		pendingHoneypotMu.Unlock()
+		persistPendingHoneypotAlert(s)
 		return
 	}
 	pendingHoneypot = &pendingHoneypotAlert{result: result, stamp: stamp,
 		suppressed: suppressed, attempts: attempts, nextTry: nextTry}
+	pendingHoneypotMu.Unlock()
+	persistPendingHoneypotAlert(s)
 }
 
 func setPendingHoneypotNextTry(t time.Time) {
 	pendingHoneypotMu.Lock()
-	defer pendingHoneypotMu.Unlock()
+	owner := pendingHoneypotOwner
+	changed := false
 	if pendingHoneypot != nil && pendingHoneypot.nextTry.Before(t) {
 		pendingHoneypot.nextTry = t
+		changed = true
+	}
+	pendingHoneypotMu.Unlock()
+	if changed {
+		persistPendingHoneypotAlert(owner)
 	}
 }
 
@@ -481,6 +663,7 @@ func setPendingHoneypotNextTry(t time.Time) {
 // direct alert is already in flight the queued hits merge into
 // the suppressed pool instead of sending a second card.
 func (s *runtimeState) flushPendingHoneypotAlert() {
+	restorePendingHoneypotAlert(s)
 	if !s.tgNotifyEnabled() {
 		return
 	}
@@ -565,6 +748,24 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 			return false
 		}
 	}
+	// Escape retires a rotated set; without the ROTATED marker
+	// (legacy file, marker stripped as stock, hand edit) there
+	// is no rotated set, and a panel-token change must not make
+	// an unrelated persist tombstone the decoy/grace entries.
+	// Same precondition as retireRotationEscapeAtBoot and
+	// rotationOwned.
+	s.mu.RLock()
+	marker := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+	s.mu.RUnlock()
+	if layer != nil && layer["ACCESS_TOKEN_ROTATED"] == "1" {
+		marker = true
+	}
+	if updates != nil && updates["ACCESS_TOKEN_ROTATED"] == "1" {
+		marker = true
+	}
+	if !marker {
+		return false
+	}
 	panel := s.panelAccessToken()
 	if panel == "" {
 		return false
@@ -602,7 +803,7 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 	if known[panel] {
 		return false
 	}
-	if recorded != "-" && tokenFingerprint(panel) == recorded {
+	if recorded != "-" && tokenFingerprint(panel) == strings.ToLower(recorded) {
 		return false
 	}
 	if s.burnedFingerprints(layer)[tokenFingerprint(panel)] {
@@ -713,7 +914,15 @@ func (s *runtimeState) rotateOnHoneypotResult(now time.Time) rotateResult {
 	// must not keep a burned token accepted past the rotation.
 	graceCap := now.Add(honeypotGrace).Unix()
 	capUntil := func(raw string) int64 {
-		until := graceUntil(raw, now)
+		// Anchored cap, written to disk below: a far-future
+		// deadline is pulled back to the rotation grace, an
+		// unparseable/overflowing one is no grace. (The
+		// acceptance path rejects far deadlines outright;
+		// here the shifted slot gets a real, fixed deadline.)
+		until, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || until <= 0 {
+			return 0
+		}
 		if until > graceCap {
 			return graceCap
 		}
@@ -734,18 +943,25 @@ func (s *runtimeState) rotateOnHoneypotResult(now time.Time) rotateResult {
 		prevUntil := capUntil(s.getEnv("ACCESS_TOKEN_PREV_UNTIL", ""))
 		prev2Until := capUntil(s.getEnv("ACCESS_TOKEN_PREV2_UNTIL", ""))
 		switch {
-		case prev != "" && prev != cur && prevUntil > now.Unix():
+		case prev != "" && prev != cur && prev != oldHP && prevUntil > now.Unix():
 			updates["ACCESS_TOKEN_PREV2"] = prev
 			updates["ACCESS_TOKEN_PREV2_UNTIL"] = strconv.FormatInt(prevUntil, 10)
-		case prev2 != "" && prev2Until > now.Unix():
+		case prev2 != "" && prev2 != oldHP && prev2Until > now.Unix():
 			// Retained PREV2: same cap, token kept.
 			updates["ACCESS_TOKEN_PREV2_UNTIL"] = strconv.FormatInt(prev2Until, 10)
 		case prev2 != "":
 			updates["ACCESS_TOKEN_PREV2"] = ""
 			updates["ACCESS_TOKEN_PREV2_UNTIL"] = ""
 		}
-		updates["ACCESS_TOKEN_PREV"] = cur
-		updates["ACCESS_TOKEN_PREV_UNTIL"] = strconv.FormatInt(graceCap, 10)
+		if cur == oldHP {
+			// The current token IS the decoy value just
+			// proved leaked: no grace for it.
+			updates["ACCESS_TOKEN_PREV"] = ""
+			updates["ACCESS_TOKEN_PREV_UNTIL"] = ""
+		} else {
+			updates["ACCESS_TOKEN_PREV"] = cur
+			updates["ACCESS_TOKEN_PREV_UNTIL"] = strconv.FormatInt(graceCap, 10)
+		}
 		result = rotateDone
 	} else {
 		// Honeypot-only: no current token to rotate, but the
@@ -975,7 +1191,7 @@ func (s *runtimeState) notifyHoneypot(rotated bool, stamp time.Time, suppressed 
 	if rotated {
 		result = rotateDone
 	}
-	alert, merged, attempts := claimHoneypotAlert(time.Now(), true)
+	alert, merged, attempts := claimHoneypotAlert(s, time.Now(), true)
 	if !alert {
 		return
 	}
@@ -999,7 +1215,14 @@ func (s *runtimeState) notifyHoneypotResult(result rotateResult, stamp time.Time
 // attempts+1 and a backoff from the prior count, so retries
 // through the real flush path keep backing off to the cap.
 func (s *runtimeState) notifyHoneypotResultAttempts(result rotateResult, stamp time.Time, suppressed, attempts int) bool {
-	err := s.sendTelegramText(s.honeypotCardResult(time.Now(), result, suppressed))
+	// The card carries the hit time, not the send time: a
+	// queued alert flushed hours later must not misdate the
+	// intrusion.
+	cardAt := stamp
+	if cardAt.IsZero() {
+		cardAt = time.Now()
+	}
+	err := s.sendTelegramText(s.honeypotCardResult(cardAt, result, suppressed))
 	honeypotAlertGate.Lock()
 	honeypotAlertGate.inFlight = false
 	// Success and failure both stamp the gate at completion:
@@ -1020,20 +1243,22 @@ func (s *runtimeState) notifyHoneypotResultAttempts(result rotateResult, stamp t
 			// instead of queueing it for the life of the
 			// process; the console log line is the record.
 			consoleLogPush("[warn] 安全告警：告警发送被永久拒绝，已放弃重试，请检查通知配置")
+			clearPersistedPendingHoneypotAlert(s, stamp)
 			return false
 		}
 		consoleLogPush("[warn] 安全告警：告警发送失败，已排队重试")
+		// Self-computed backoff is capped; Telegram's
+		// retry_after is not (same ruling as the watcher):
+		// retrying inside the flood window extends the ban.
 		delay := honeypotAlertBackoff(attempts)
 		if ra := tgRetryAfter(err); ra > delay {
 			delay = ra
-		}
-		if delay > honeypotAlertBackoffCap {
-			delay = honeypotAlertBackoffCap
 		}
 		queuePendingHoneypotAlertRetry(s, result, stamp, suppressed,
 			attempts+1, time.Now().Add(delay))
 		return false
 	}
+	clearPersistedPendingHoneypotAlert(s, stamp)
 	return true
 }
 

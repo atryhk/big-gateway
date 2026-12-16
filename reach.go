@@ -495,7 +495,12 @@ type reachState struct {
 	// initial "on" cannot resurrect a just-cleared tunnel.
 	pairClearedSticky bool
 
-	connectorAttempt     int
+	connectorAttempt int
+	// lastConnectorReason is the LINK_FAIL verdict the
+	// previous watchdog tick saw: refused first-sighting
+	// scheduling keys on the reason transition, not the
+	// shared attempt counter other failures inflated.
+	lastConnectorReason  string
 	connectorNextTry     time.Time
 	connectorStableSince time.Time
 	// warmingSince: first watchdog tick that saw
@@ -749,6 +754,12 @@ func (s *runtimeState) applyForm(manual bool) reachForm {
 	}
 	r := s.reach()
 	r.formApplyMu.Lock()
+	if s.reachStopped() {
+		// Queued behind formApplyMu while rt1 latched: the
+		// entry check above already passed (team19 P2-2).
+		r.formApplyMu.Unlock()
+		return s.currentForm()
+	}
 	in := s.currentFormInput()
 	f := deriveForm(in)
 	// Credential-pair transition, sampled on every apply: the
@@ -847,6 +858,9 @@ var relayDecisionMu sync.Mutex
 func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleared bool) {
 	relayDecisionMu.Lock()
 	defer relayDecisionMu.Unlock()
+	if s.reachStopped() && !in.intent.offline && !in.intent.explicitOff {
+		return // rt1 latched while queued on relayDecisionMu
+	}
 	r := s.reach()
 	r.mu.Lock()
 	hook := r.connectorFn
@@ -1370,6 +1384,9 @@ const connectorWarmingTimeout = 10 * time.Minute
 func (s *runtimeState) connectorWatchdog() {
 	relayDecisionMu.Lock()
 	defer relayDecisionMu.Unlock()
+	if s.reachStopped() {
+		return // never restart a connector behind rt1
+	}
 	f := s.currentForm()
 	if !f.wantConnector {
 		return
@@ -1378,12 +1395,21 @@ func (s *runtimeState) connectorWatchdog() {
 	reason := s.linkFailure()
 	r := s.reach()
 	now := r.now()
+	r.mu.Lock()
+	prevReason := r.lastConnectorReason
+	r.lastConnectorReason = reason
+	r.mu.Unlock()
 	if reason == "" || reason == "warming" {
 		s.mu.RLock()
-		up := s.tunnelUp
+		up, domain := s.tunnelUp, s.argoDomain
 		s.mu.RUnlock()
 		r.mu.Lock()
-		if up && reason == "" {
+		// Warming over a live temporary hostname is a
+		// confirmed link (registration assigned the name):
+		// it earns the stable-ladder reset like reason=="",
+		// instead of clearing the stable clock every tick
+		// and inheriting a stale high backoff tier.
+		if up && (reason == "" || isTempRelayHost(domain)) {
 			r.warmingSince = time.Time{}
 			if r.connectorStableSince.IsZero() {
 				r.connectorStableSince = now
@@ -1417,6 +1443,7 @@ func (s *runtimeState) connectorWatchdog() {
 			!now.Before(r.connectorNextTry) &&
 			!in.intent.explicitOff && !in.intent.offline
 		var actionHook func(string)
+		prevAttempt := r.connectorAttempt
 		if escalate {
 			r.connectorAttempt++
 			r.connectorNextTry = now.Add(backoffFor(r.connectorAttempt))
@@ -1427,8 +1454,16 @@ func (s *runtimeState) connectorWatchdog() {
 		if escalate {
 			if actionHook != nil {
 				actionHook("restart")
-			} else {
-				s.writeRelayWant("restart")
+			} else if err := s.writeRelayWant("restart"); err != nil {
+				// The signal never landed: do not consume
+				// the backoff ladder for it. Retry next
+				// minute with the warming clock already
+				// past the timeout.
+				r.mu.Lock()
+				r.connectorAttempt = prevAttempt
+				r.connectorNextTry = now.Add(time.Minute)
+				r.warmingSince = now.Add(-connectorWarmingTimeout)
+				r.mu.Unlock()
 			}
 		}
 		return
@@ -1455,12 +1490,18 @@ func (s *runtimeState) connectorWatchdog() {
 		r.mu.Unlock()
 		return
 	}
-	if reason == "refused" && r.connectorAttempt == 0 {
-		r.connectorAttempt = 1
+	if reason == "refused" && prevReason != "refused" {
+		// First sighting of this refused episode only
+		// schedules, whatever the shared attempt counter
+		// inherited from stopped/warming failures.
+		if r.connectorAttempt == 0 {
+			r.connectorAttempt = 1
+		}
 		r.connectorNextTry = now.Add(15 * time.Minute)
 		r.mu.Unlock()
 		return
 	}
+	prevAttempt := r.connectorAttempt
 	r.connectorAttempt++
 	base := backoffFor(r.connectorAttempt)
 	if reason == "refused" && base < 15*time.Minute {
@@ -1486,8 +1527,16 @@ func (s *runtimeState) connectorWatchdog() {
 		actionHook("restart")
 	} else if hook != nil {
 		hook(true)
-	} else {
-		s.writeRelayWant("restart") // fresh generation each time
+	} else if err := s.writeRelayWant("restart"); err != nil {
+		// Signal never landed (fresh generation each
+		// time, but the write itself failed): roll the
+		// ladder back and retry in a minute instead of
+		// parking the refused/stopped self-heal for the
+		// full backoff with no error surface.
+		r.mu.Lock()
+		r.connectorAttempt = prevAttempt
+		r.connectorNextTry = now.Add(time.Minute)
+		r.mu.Unlock()
 	}
 }
 

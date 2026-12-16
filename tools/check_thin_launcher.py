@@ -7,6 +7,7 @@ classic 保持完整逻辑，两组只共享游戏叙事。
 
 Run: python3 tools/check_thin_launcher.py
 """
+import base64
 import os
 import re
 import sys
@@ -83,10 +84,15 @@ SELF_REPORT = COMMON_SELF_REPORT
 # py offline 849 行 41384B、node offline 919 行 41204B。
 # 取舍声明：.prev 长期留一份真引擎是生存优先的明示代价
 # （供给断/坏新版/UPDATE=0 靠它），不以砍回退换瘦身。
-# 上限按实测+小余量调至 py thin 1490/71680、node thin
-# 1520/66560、offline 960 行、43008B；敏感词/长行/
+# fix7 归因再调: D组 .prev 本体候选/探针身份/端口表/
+# 图库收敛/榜有界/迟到 boot 回落 + 集成 面板旋钮垃圾
+# 校验/cgroup 预热门,三仓实测 py thin 1625-1645 行
+# 75342-77537B、node thin 1630-1646 行 69796-70978B、
+# offline py 961/45720B、node 1038/45564B。
+# 上限按实测+小余量调至 thin 1680 行、py 79360B、
+# node 72704B、offline 1070 行/47104B;敏感词/长行/
 # base64/hex 白名单不放宽。再涨仍须重新归因。
-THIN_LINE_LIMIT = {"python": 1490, "node": 1520}
+THIN_LINE_LIMIT = {"python": 1680, "node": 1680}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -101,10 +107,10 @@ THIN_LINE_LIMIT = {"python": 1490, "node": 1520}
 # 每文件约 +200B），node thin 34816->35328、offline py
 # 26624->27136；防膨胀意图不变，再涨仍须重新归因。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
-    ("thin", "python"): (71680, 2, 1748),
-    ("thin", "node"): (66560, 2, 256),
-    ("offline", "python"): (43008, 2, 1748),
-    ("offline", "node"): (43008, 2, 256),
+    ("thin", "python"): (79360, 2, 1748),
+    ("thin", "node"): (72704, 2, 256),
+    ("offline", "python"): (47104, 2, 1748),
+    ("offline", "node"): (47104, 2, 256),
 }
 
 # base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
@@ -228,20 +234,83 @@ def read(rel):
         return handle.read()
 
 
+# 形态锚：key_id 前缀 -> pack 仓名。锚点取产品代码
+# net_verify.go 的 key_id 前缀（不在 tools 同步复制面内）：
+# hunt8 第16队 P2-1，旧版仓名唯一来源是同树 publish_pack，
+# thin/measure/publish 四处一致串仓全绿。publish_pack 的
+# DEFAULT_REPO 与 KEY_ID_PREFIX 必须与锚一致。
+FORM_REPO = {
+    "driftline-release-128mb": "edge-kit",
+    "driftline-release-big": "edge-kit-xl",
+    "heying": "edge-kit-heying",
+}
+
+
+def anchor_form(root=ROOT):
+    """(key_id 前缀, pack 仓名) 外部锚；读不到返回空。"""
+    text = ""
+    for rel in ("net_verify.go", "heying_manifest.go"):
+        try:
+            with open(os.path.join(root, rel),
+                      encoding="utf-8") as fh:
+                text += fh.read()
+        except OSError:
+            continue
+    if not text:
+        return "", ""
+    for prefix, repo in FORM_REPO.items():
+        if '"%s-"' % prefix in text:
+            return prefix, repo
+    return "", ""
+
+
 def expected_pack_repo(root=ROOT):
-    """本仓 pack 仓名（publish_pack.DEFAULT_REPO，三仓各钉
-    本仓）。资产地址按此精确匹配：旧版只查 edge-kit 前缀，
-    edge-kit-xl 串成 edge-kit（拉错形态包）仍 PASS
-    （bug-hunt7 第16队 P2-5）。"""
+    """本仓 pack 仓名（net_verify.go 形态锚派生）。"""
+    return anchor_form(root)[1]
+
+
+def publish_repo(root=ROOT):
     try:
         with open(os.path.join(root, "tools", "publish_pack.py"),
                   encoding="utf-8") as fh:
-            match = re.search(
-                r'^DEFAULT_REPO = "atryhk/([A-Za-z0-9_.-]+)"',
-                fh.read(), re.M)
+            text = fh.read()
     except OSError:
+        return "", ""
+    repo = re.search(r'^DEFAULT_REPO = "atryhk/([A-Za-z0-9_.-]+)"',
+                     text, re.M)
+    prefix = re.search(r'^KEY_ID_PREFIX = "([^"]+)"', text, re.M)
+    return (repo.group(1) if repo else "",
+            prefix.group(1) if prefix else "")
+
+
+def classic_pack_url(lang, text):
+    """classic DEFAULT_PACK_URL 解码值（b64 两段或明文）。"""
+    match = re.search(r"DEFAULT_PACK_URL\s*=\s*(.*?)(?:\n\n|\nconst |\n[A-Z_]+ =)",
+                      text, re.S)
+    block = match.group(1) if match else ""
+    plain = re.search(r"https://raw\.githubusercontent\.com/"
+                      r"[^\"']+", block)
+    if plain:
+        return plain.group(0)
+    if lang == "python":
+        parts = re.findall(r'b64decode\("([A-Za-z0-9+/=]+)"\)',
+                           block)
+    else:
+        parts = re.findall(
+            r"Buffer\.from\('([A-Za-z0-9+/=]+)', 'base64'\)",
+            block)
+    try:
+        return "".join(base64.b64decode(part).decode()
+                       for part in parts)
+    except Exception:
         return ""
-    return match.group(1) if match else ""
+
+
+def contains_word(text, word):
+    """自报词命中：英文词大小写不敏感（Decoy/DECOY 同判）。"""
+    if word.isascii():
+        return word.lower() in text.lower()
+    return word in text
 
 
 def asset_repo_violations(text, repo):
@@ -285,7 +354,7 @@ def main():
         check("%s thin differs from classic" % lang, thin != classic)
         for word in SELF_REPORT:
             check("%s classic has no self-report %s" % (lang, word),
-                  word not in classic)
+                  not contains_word(classic, word))
         # memfd whitelist: exactly the engine content-pack load
         # form (one create call naming the plugin), nothing else.
         n_memfd = thin.count("memfd_create")
@@ -293,7 +362,8 @@ def main():
               n_memfd <= 2 and "driftline-engine.so" in thin,
               f"{n_memfd} create call(s)")
         for word in SENSITIVE:
-            check("%s thin has no %s" % (lang, word), word not in thin)
+            check("%s thin has no %s" % (lang, word),
+                  not contains_word(thin, word))
         residue = b64_violations(lang, thin)
         check("%s thin base64 only for index signature verify" % lang,
               not residue, ",".join(residue))
@@ -332,11 +402,12 @@ def main():
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         offline = read("launcher/%s/offline/%s" % (lang, fn))
         lines = offline.count("\n") + 1
-        check("%s offline under 960 lines" % lang, lines < 960,
+        check("%s offline under 1070 lines" % lang, lines < 1070,
               "%d lines" % lines)
         check_size("offline", lang, offline)
         for word in SENSITIVE:
-            check("%s offline has no %s" % (lang, word), word not in offline)
+            check("%s offline has no %s" % (lang, word),
+                  not contains_word(offline, word))
         offline_low = offline.lower()
         for word in B64_RESIDUE:
             check("%s offline has no %s" % (lang, word),
@@ -380,7 +451,8 @@ def main():
         except OSError:
             check("console source %s present" % rel, False)
             continue
-        hits = [word for word in SELF_REPORT if word in console_src]
+        hits = [word for word in SELF_REPORT
+                if contains_word(console_src, word)]
         check("console source %s plain wording" % rel, not hits,
               ",".join(hits))
     try:
@@ -389,6 +461,29 @@ def main():
         policy = ""
     check("signing policy declares classic manifest form",
           '"classic_manifest"' in policy)
+    # 资产地址外部锚 + classic 解码钉（hunt8 第16队 P2-1）：
+    # publish/measure/thin/classic 四处必须与 net_verify.go
+    # 形态锚一致，一致串仓也红。
+    anchor_prefix, anchor_repo = anchor_form()
+    pub_repo, pub_prefix = publish_repo()
+    check("asset anchor from net_verify key_id",
+          bool(anchor_repo), anchor_prefix or "anchor unreadable")
+    check("publish_pack repo matches anchor",
+          pub_repo == anchor_repo and bool(anchor_repo),
+          "%s vs anchor %s" % (pub_repo, anchor_repo))
+    if pub_prefix:
+        check("publish_pack key_id prefix matches anchor",
+              pub_prefix == anchor_prefix,
+              "%s vs %s" % (pub_prefix, anchor_prefix))
+    for lang, fn in (("python", "app.py"), ("node", "index.js")):
+        classic = read("launcher/%s/classic/%s" % (lang, fn))
+        url = classic_pack_url(lang, classic)
+        check("%s classic pack url decoded exact repo" % lang,
+              bool(anchor_repo) and url.startswith(
+                  "https://raw.githubusercontent.com/atryhk/%s/"
+                  % anchor_repo)
+              and not asset_repo_violations(url, anchor_repo),
+              url or "undecodable")
     # 手动测量脚本与发布器默认仓同钉本仓：合影 measure_lowmem
     # 曾逐字复制小影版指向 edge-kit，测的不是合影形态。
     repo = expected_pack_repo()

@@ -57,6 +57,7 @@ package main
 // 128 MB 整会漏掉这些机器。
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -334,9 +335,11 @@ func bootSettings() map[string]string {
 			}
 			out[k] = v
 		}
-		if len(out) > 0 {
-			return out
-		}
+		// Recognizable file (unsealed or plaintext-shaped)
+		// decides even when its table is empty/dead-key only:
+		// falling through to .bak/default replayed old
+		// decisions the core no longer holds (team01 P2-6).
+		return out
 	}
 	return map[string]string{}
 }
@@ -687,6 +690,12 @@ func lowMemDrainLimit() int64 {
 // 操作员在文件头写 30MB 指的就是 30MiB 那一档）、off。
 // 返回 (字节数, 是否有效)；off 返回 (-1, true)，调用方
 // 以 SetMemoryLimit(MaxInt64) 落地。0/负数/垃圾无效。
+// 注意适用面：这套宽容语法只对 libc-only 值（classic
+// 文件头 setenv）成立，核心自己解析落地；面板 exec 值
+// 在 dlopen 时先被 Go 运行时按它自己的语法解析，30MB/
+// OFF/NaN 在任何核心代码运行前就 fatal 杀宿主，核心
+// 够不着——面板旋钮必须由启动器在 dlopen 前校验清洗
+// （hunt8 team07 P2-1，启动器面挂账）。
 func parseGoMemLimit(raw string) (int64, bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "off" {
@@ -714,7 +723,12 @@ func parseGoMemLimit(raw string) (int64, bool) {
 		}
 	}
 	n, err := strconv.ParseFloat(s, 64)
-	if err != nil || n <= 0 {
+	// ParseFloat accepts NaN/+Inf: both comparisons below
+	// are false for NaN, so it used to convert to
+	// MinInt64 and read as "off" -- silently disabling
+	// the limit instead of warning and falling back
+	// (hunt8 team07 P2-1 附带).
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
 		return 0, false
 	}
 	bytes := n * mult

@@ -24,6 +24,16 @@
     并判红（go.sum/package-lock 哈希文件除外，只报告）——
     凭据藏进大文件/zip/.so 不再等于没扫到。
 
+hunt8 第20队补：运行时秘密名（TUNNEL_SECRET/ACCESS_TOKEN/
+UDP_MASK_KEY/NOTIFY_TOKEN/ADMIN_PASSWORD/MODULE_KEY 等）
+无引号 env/YAML/URL query/Dockerfile ENV/k8s value/YAML
+锚点形态同判、大小写不敏感、值含点；裸值形状（文档裸
+64-hex、SEED=<64hex>、等号后裸 44 base64、裸 43
+base64url/88 base64、.rst/.sh 文档面）；UUID 名绑定；
+豁免收窄（哈希文件只免 b64-44 一类、公钥块只免首块且
+条数上限、自测文件豁免删除改拼接夹具）；反引号/三引号、
+PGP PEM/32 字折行、GOCSPX/sk_live/xapp、UTF-16 NUL。
+
 语法族覆盖（bug-hunt7 第20队）：YAML 冒号种子、Go :=/类型
 名、Python 类型标注/括号/bytes 前缀、下标赋值
 environ["EDGE_TOKEN"]=、YAML 块标量（值在下一行）、缩进
@@ -54,10 +64,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SHAPES = {
     "pem-private-key": re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\r?\n"
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[ \t]*\r?\n"
         r"(?:[ \t]*(?:Proc-Type|DEK-Info|Comment|Version):"
         r"[^\r\n]*\r?\n)*"
-        r"(?:[ \t]*\r?\n)?[ \t]*[A-Za-z0-9+/=]{40,}"),
+        r"(?:[ \t]*\r?\n)?[ \t]*[A-Za-z0-9+/=]{32,}"),
+    "google-oauth-secret": re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}\b"),
+    "stripe-live-key": re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b"),
+    "slack-app-token": re.compile(r"\bxapp-[A-Za-z0-9-]{10,}\b"),
     "tg-bot-token": re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"),
     "github-token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
     "github-pat": re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
@@ -75,45 +88,99 @@ SHAPES = {
         # := / : (YAML) / = / 类型标注 seed: str = / Go 类型名
         # const seed string =，值可带括号与 bytes 前缀。
         r"(?:\s*:\s*[A-Za-z_][A-Za-z0-9_.]*\s*=|\s*:=|\s*[:=]"
-        r"|\s+[A-Za-z_][A-Za-z0-9_.]*\s*=)\s*\(?\s*b?[\"']"
+        r"|\s+[A-Za-z_][A-Za-z0-9_.]*\s*=)\s*\(?\s*b?"
+        r"(?:\"\"\"|\x27\x27\x27|[\"'`])"
         r"(?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?"
         r"|[0-9a-fA-F]{64}|[A-Za-z0-9+/]{86}==|[A-Za-z0-9_-]{86}==?)"
-        r"[\"']"),
+        r"(?:\"\"\"|\x27\x27\x27|[\"'`])"
+        # 裸种子值：SEED=<64hex> / seed: <44 base64>（无引号）。
+        r"|(?:seed|signing[_-]?key|private[_-]?key)"
+        r"[A-Za-z0-9_]*\s*[:=]\s*"
+        r"(?:[0-9a-fA-F]{64}|[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43})"
+        r"(?![A-Za-z0-9+/=_-])"),
     # 通用秘密变量名（password/token/secret/api-key 等）赋
     # 64-hex/44-base64/长令牌字面量：种子类名之外的日常写法。
     "generic-secret-literal": re.compile(
         r"(?i)(?:password|passwd|secret|credential|api[_-]?key"
         r"|auth[_-]?token|access[_-]?token|token)"
-        r"[A-Za-z0-9_]*\s*(?::=|[:=])\s*\(?\s*b?[\"']"
+        r"[A-Za-z0-9_]*\s*(?::=|[:=])\s*\(?\s*b?"
+        r"(?:\"\"\"|\x27\x27\x27|[\"'`])"
         r"(?:[0-9a-fA-F]{64}|[A-Za-z0-9+/]{43}="
-        r"|[A-Za-z0-9_-]{32,})[\"']"),
+        r"|[A-Za-z0-9+/]{86}==|[A-Za-z0-9_-]{86}==?"
+        r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        r"|[A-Za-z0-9_-]{32,})(?:\"\"\"|\x27\x27\x27|[\"'`])"),
+    # 通用秘密名无引号裸值：password=<20+ 混合字母数字>。
+    "generic-secret-bare": re.compile(
+        r"(?i)(?:password|passwd|secret|credential|api[_-]?key"
+        r"|auth[_-]?token|access[_-]?token)"
+        r"[A-Za-z0-9_]*\s*[:=]\s*[\"']?"
+        r"(?=[A-Za-z0-9+/=_.-]*[0-9])"
+        r"(?=[A-Za-z0-9+/=_.-]*[A-Za-z])"
+        r"[A-Za-z0-9+/=_.-]{20,}(?![A-Za-z0-9+/=_.-])"),
+    # UUID 名绑定（UUID 即 HY2/VLESS/VMess 凭据本体）。
+    "uuid-literal": re.compile(
+        r"(?i)(?:uuid|hy2[_-]?password|vless[_-]?id|vmess[_-]?id)"
+        r"[A-Za-z0-9_]*\s*[:=]\s*[\"']?"
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
     # secret 名被赋非表达式字面量：YAML 无引号/引号键、流式
     # 映射、export 行、行内 env 赋值、JSON 键同判（旧版只认
     # 行首裸名，export EDGE_TOKEN=... 直接绕过）。
     "secret-env-literal": re.compile(
-        r"(?m)(?:^|[\s{,;])(?:export\s+)?[\"']?"
-        r"(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)[\"']?\s*[:=]\s*"
-        r"(?!\$\{\{)(?![\"']?\$\{\{)[\"']?[A-Za-z0-9+/=_-]{16,}"
+        r"(?im)(?:^|[\s{,;?&])(?:export\s+)?[\"']?"
+        r"(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
+        r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
+        r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY|API_PATH_SEED"
+        r"|HY2_PASSWORD|OBFS_PASSWORD)[\"']?\s*[:=]\s*"
+        r"(?:&[A-Za-z0-9_-]+\s+)?"
+        r"(?!\$\{\{)(?![\"']?\$\{\{)[\"']?"
+        r"[A-Za-z0-9+/=_.\-]{12,}"
         # 下标赋值 environ["EDGE_TOKEN"] = "..."（名后是 "]）。
         r"|(?:environ|env|getenv)\s*\[\s*[\"']"
-        r"(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)[\"']\s*\]"
-        r"\s*=\s*[\"'][A-Za-z0-9+/=_-]{16,}[\"']"
+        r"(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
+        r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
+        r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)[\"']\s*\]"
+        r"\s*=\s*[\"'][A-Za-z0-9+/=_.\-]{12,}[\"']"
         # YAML 块标量：值在下一行缩进裸写。
-        r"|^[ \t]*[\"']?(?:MANIFEST[_]SIGNING[_]KEY|EDGE[_]TOKEN)"
+        r"|^[ \t]*[\"']?(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
+        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
+        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
         r"[\"']?\s*:\s*[>|][+-]?\s*\r?\n[ \t]+"
-        r"(?!\$\{\{)[A-Za-z0-9+/=_-]{16,}"),
+        r"(?!\$\{\{)[A-Za-z0-9+/=_.\-]{12,}"
+        # Dockerfile ENV NAME value（空格形）。
+        r"|^ENV\s+(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
+        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
+        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
+        r"\s+(?!\$)[A-Za-z0-9+/=_.\-]{12,}"
+        # k8s env 列表：- name: EDGE_TOKEN / value: <值>。
+        r"|name:\s*[\"']?(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
+        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
+        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
+        r"[\"']?\s*\r?\n\s*value:\s*[\"']?"
+        r"(?!\$\{\{)[A-Za-z0-9+/=_.\-]{12,}"),
 }
 B64_44 = re.compile(
     r"[\"'](?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?)[\"']")
 # 裸 44 字 base64（无引号写进文档）：前后不得是引号/base64
 # 字母表字符，避免与引号形重复计数、避免长串截段误报。
 B64_44_BARE = re.compile(
-    r"(?<![A-Za-z0-9+/=\"'])[A-Za-z0-9+/]{43}="
+    r"(?<![A-Za-z0-9+/\"'])[A-Za-z0-9+/]{43}="
     r"(?![A-Za-z0-9+/=])")
 # 文档面（md/txt/yml/yaml/json/toml）裸引号 64-hex：代码面
 # 有测试向量合法存在，只在文档面判；代码面靠种子/通用名。
-DOC_HEX64 = re.compile(r"[\"'][0-9a-fA-F]{64}[\"']")
-DOC_SUFFIXES = (".md", ".txt", ".yml", ".yaml", ".json", ".toml")
+DOC_HEX64 = re.compile(
+    r"[\"'][0-9a-fA-F]{64}[\"']"
+    r"|(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+DOC_SUFFIXES = (".md", ".txt", ".yml", ".yaml", ".json", ".toml",
+                ".rst", ".sh", ".env", ".ini", ".cfg", ".conf",
+                ".properties")
+# 文档面裸 43 base64url（REALITY 私钥拼写）/裸+引号 88。
+DOC_B64_43 = re.compile(
+    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+DOC_B64_88 = re.compile(
+    r"[\"'][A-Za-z0-9+/]{86}==[\"']"
+    r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{86}==(?![A-Za-z0-9+/=])")
 # 公钥白名单块与路径绑定：块内 44 字 base64 是发布公钥。
 # 同名块出现在别的文件不豁免——种子粘进任意文件再套个
 # UPDATE_KEYS 壳不能自证是公钥。releaseKeys 是 Go 引擎侧
@@ -137,11 +204,8 @@ EXEMPTIONS = {
     ("launcher/python/classic/app.py", "tg-bot-token"),
     ("launcher/node/classic/index.js", "tg-bot-token"),
     ("tools/test_check_binary_hygiene.py", "slack-token"),
-    # 自测夹具里 secret 名赋假字面量是被测形态本身；只免这一
-    # 类，其余类别照扫（旧 SELF_FILES 整文件豁免已删，hunt7
-    # 第20队：真令牌粘进五份门禁文件任意位置都不扫）。
-    ("tools/test_check_source_credentials.py",
-     "secret-env-literal"),
+    # 自测文件豁免已删（hunt8 第20队 P2-5）：夹具改拼接
+    # 构造，短令牌粘进自测文件同样红。
 }
 # 哈希清单文件精确路径：任意目录放同名文件不豁免（旧版
 # endswith 判定，docs/package-lock.json/evilgo.sum 全放行）。
@@ -154,9 +218,10 @@ HASH_FILES = {
     "launcher/node/offline/package-lock.json",
 }
 # 哈希文件里合法存在的类别（完整性哈希本身）。
+# 只免完整性哈希本体一类：种子赋值/通用秘密/文档 hex64
+# 在哈希文件里无合法来源，照扫（hunt8 第20队 P2-5）。
 HASH_OK_CATEGORIES = {"b64-44-outside-pubkey-allowlist",
-                      "seed-literal", "generic-secret-literal",
-                      "doc-hex64"}
+                      "doc-b64url-43", "doc-b64-88"}
 # 二进制后缀：扫不了就报告+判红，不静默跳过（凭据藏 zip/.so
 # 等于绕过源码面扫描；真要入仓二进制须在此显式豁免并说明）。
 BINARY_SUFFIXES = (".png", ".jpg", ".jpeg", ".so", ".bin",
@@ -180,34 +245,118 @@ GUARDS = {
     # 直接跳过（hunt7 P2-1 第一项）。
     "seed-literal": ("=", ":"),
     "generic-secret-literal": ("=", ":"),
-    "secret-env-literal": ("TOKEN", "SIGNING_KEY"),
+    "secret-env-literal": ("token", "signing_key", "tunnel_secret",
+                           "udp_mask_key", "admin_password",
+                           "module_key", "codec_key",
+                           "api_path_seed", "hy2_password",
+                           "obfs_password"),
+    "generic-secret-bare": ("=", ":"),
+    "uuid-literal": ("uuid", "hy2", "vless", "vmess"),
+    "google-oauth-secret": "GOCSPX-",
+    "stripe-live-key": "sk_live_",
+    "slack-app-token": "xapp-",
 }
 
+
+
+_EXPANDED_SECRET_NAMES = {
+    "TUNNEL_SECRET", "ACCESS_TOKEN", "UDP_MASK_KEY",
+    "NOTIFY_TOKEN", "TG_BOT_TOKEN", "ADMIN_PASSWORD",
+    "MODULE_KEY", "CODEC_KEY", "API_PATH_SEED",
+    "HY2_PASSWORD", "OBFS_PASSWORD"}
+_SECRET_NAME_RE = re.compile(
+    r"(MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
+    r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
+    r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY|API_PATH_SEED"
+    r"|HY2_PASSWORD|OBFS_PASSWORD)", re.I)
+
+
+def _count_shape(rel, category, pattern, text):
+    """形状计数 + 面/值长过滤（防测试夹具假值误伤）。
+
+    扩展运行时秘密名：文档/配置面值 >=20（UDP_MASK_KEY
+    16-hex、ACCESS_TOKEN hex/uuid >=16 例外），代码面
+    >=24；原 EDGE/MANIFEST 两名全文件照旧。代码标识符链
+    （app.TunnelSecret）不是值。UUID/通用裸值在测试文件
+    里是夹具，代码面只抓非测试文件（真值形状另有
+    seed/b64/hex 类兜底）。"""
+    matches = list(pattern.finditer(text))
+    if category == "secret-env-literal":
+        doc_face = rel.lower().endswith(DOC_SUFFIXES)
+        count = 0
+        for match in matches:
+            frag = match.group(0)
+            name_match = _SECRET_NAME_RE.search(frag)
+            name = name_match.group(1).upper() \
+                if name_match else ""
+            value = re.split(r"[:=]\s*", frag)[-1] \
+                .strip("\"\x27 \t")
+            if not doc_face and re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*"
+                    r"(\.[A-Za-z_][A-Za-z0-9_]*)+", value):
+                continue
+            if name not in _EXPANDED_SECRET_NAMES:
+                count += 1
+            elif doc_face:
+                if len(value) >= 20 or (
+                        name == "UDP_MASK_KEY" and len(value) >= 16
+                        and re.fullmatch(r"[0-9a-fA-F]+", value)) or (
+                        name == "ACCESS_TOKEN" and len(value) >= 16
+                        and re.fullmatch(
+                            r"[0-9a-fA-F-]+", value)):
+                    count += 1
+            elif len(value) >= 24:
+                count += 1
+        return count
+    if category in ("uuid-literal", "generic-secret-bare"):
+        if rel.endswith(("_test.go",)) or "/test_" in rel \
+                or rel.startswith("tools/test_"):
+            return 0
+    return len(matches)
 
 def scan_text(rel, text):
     """一份文本的违规 [(类别, 计数)]，不含命中值。"""
     hits = []
+    lowered = text.lower()
     for category, pattern in SHAPES.items():
         if (rel, category) in EXEMPTIONS:
             continue
         guard = GUARDS.get(category)
-        if guard and not any(g in text for g in
+        if guard and not any(g.lower() in lowered for g in
                              (guard if isinstance(guard, tuple)
                               else (guard,))):
             continue
-        count = len(pattern.findall(text))
+        count = _count_shape(rel, category, pattern, text)
         if count:
             hits.append((category, count))
     rest = text
     for block in PUBKEY_BLOCKS.get(rel, ()):
-        rest = block.sub("", rest)
+        # 只免首块且条数上限 4（hunt8 P2-5：同文件再写一个
+        # UPDATE_KEYS 块、或块内塞任意多 44 字串，不豁免）。
+        match = block.search(rest)
+        if match:
+            entries = B64_44.findall(match.group(0))
+            if len(entries) <= 4:
+                rest = rest[:match.start()] + rest[match.end():]
     count = len(B64_44.findall(rest)) + len(B64_44_BARE.findall(rest))
     if count:
         hits.append(("b64-44-outside-pubkey-allowlist", count))
     if rel.lower().endswith(DOC_SUFFIXES):
-        count = len(DOC_HEX64.findall(rest))
+        count = sum(
+            1 for m in DOC_HEX64.finditer(rest)
+            if not re.search(r"(?:sha256|sha512):$",
+                             rest[max(0, m.start() - 8):m.start()]))
         if count:
             hits.append(("doc-hex64", count))
+        bare43 = [c for c in DOC_B64_43.findall(rest)
+                  if any(ch.isdigit() for ch in c)
+                  and any(ch.isupper() for ch in c)
+                  and any(ch.islower() for ch in c)]
+        if bare43:
+            hits.append(("doc-b64url-43", len(bare43)))
+        count = len(DOC_B64_88.findall(rest))
+        if count:
+            hits.append(("doc-b64-88", count))
     return hits
 
 
@@ -268,6 +417,10 @@ def main():
                 print("NOTE: %s 非 UTF-8 文本，未扫" % rel)
                 fails.append("%s: unscanned-non-utf8" % rel)
                 continue
+            if "\x00" in text:
+                print("NOTE: %s 含 NUL（疑似 UTF-16 无 BOM），未扫" % rel)
+                fails.append("%s: unscanned-utf16-nul" % rel)
+                continue
             scanned += 1
             for category, count in scan_hash_text(rel, text):
                 fails.append("%s: %s x%d（哈希文件里的非哈希类"
@@ -287,6 +440,10 @@ def main():
         except (OSError, UnicodeDecodeError):
             print("NOTE: %s 非 UTF-8 文本，未扫" % rel)
             fails.append("%s: unscanned-non-utf8" % rel)
+            continue
+        if "\x00" in text:
+            print("NOTE: %s 含 NUL（疑似 UTF-16 无 BOM），未扫" % rel)
+            fails.append("%s: unscanned-utf16-nul" % rel)
             continue
         scanned += 1
         for category, count in scan_text(rel, text):

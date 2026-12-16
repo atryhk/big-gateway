@@ -408,3 +408,133 @@ class Hunt7SecretsTest(unittest.TestCase):
         drifted["main.yml"] = drifted["main.yml"][1:]
         self.assertTrue(check_topology(
             copy.deepcopy(docs), patterns_by_file=drifted))
+
+
+class Hunt8TopologyTest(unittest.TestCase):
+    """hunt8 第14队：真实 workflow doc 变异必须判红。"""
+
+    def _docs(self):
+        from tools.check_workflow_secrets import load_docs
+        return load_docs()
+
+    def _topology(self, docs):
+        from tools.check_workflow_secrets import check_topology
+        patterns = {}
+        for name in ("main.yml", "launcher.yml"):
+            trig = docs[name].get("on", docs[name].get(True)) or {}
+            patterns[name] = (trig.get("push") or {}).get("paths") or []
+        return check_topology(docs, patterns_by_file=patterns)
+
+    def _gate_step(self, docs):
+        for step in docs["main.yml"]["jobs"]["gate"]["steps"]:
+            if "check_workflow_secrets.py" in (step.get("run") or ""):
+                return step
+        raise AssertionError("gate step not found")
+
+    def test_real_docs_pass_topology(self):
+        self.assertEqual(self._topology(self._docs()), [])
+
+    def test_gate_step_conditional_skip(self):
+        docs = self._docs()
+        self._gate_step(docs)["if"] = (
+            "github.event_name == 'pull_request'")
+        self.assertTrue(self._topology(docs))
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]) or
+                        self._topology(docs))
+
+    def test_gate_job_continue_on_error(self):
+        docs = self._docs()
+        docs["main.yml"]["jobs"]["gate"]["continue-on-error"] = True
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]))
+
+    def test_shell_and_defaults_and_checkout_swap(self):
+        docs = self._docs()
+        self._gate_step(docs)["shell"] = "echo {0}"
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]))
+        docs = self._docs()
+        docs["main.yml"]["defaults"] = {"run": {"shell": "echo {0}"}}
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]))
+        docs = self._docs()
+        for step in docs["main.yml"]["jobs"]["gate"]["steps"]:
+            if "checkout" in (step.get("uses") or ""):
+                step["with"] = {"persist-credentials": False,
+                                "repository": "attacker/repo",
+                                "ref": "main", "path": "."}
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]))
+
+    def _pub_steps(self, docs):
+        jobs = docs["main.yml"]["jobs"]
+        job = jobs.get("release") or jobs["publish"]
+        return job["steps"]
+
+    def test_publish_step_condition_exact(self):
+        for cond in ("steps.fresh.outputs.fresh == 'true' || true",
+                     "!(steps.fresh.outputs.fresh == 'true')",
+                     "${{ steps.fresh.outputs.fresh == 'true' }}"
+                     " || ${{ true }}"):
+            docs = self._docs()
+            for step in self._pub_steps(docs):
+                run = step.get("run") or ""
+                if "gh release upload" in run or \
+                        "publish_heying.js" in run or \
+                        "publish_pack.py" in run:
+                    step["if"] = cond
+                    break
+            self.assertTrue(self._topology(docs), cond)
+
+    def test_unmarked_publish_step(self):
+        docs = self._docs()
+        self._pub_steps(docs).append({
+            "name": "sneaky",
+            "env": {"GH_TOKEN": "${{ github.token }}"},
+            "run": "gh api repos/x/y/releases -f tag_name=latest"})
+        self.assertTrue(self._topology(docs))
+
+    def test_fresh_step_env_unpinned(self):
+        docs = self._docs()
+        for step in self._pub_steps(docs):
+            if step.get("id") == "fresh":
+                step["env"] = {"GH_TOKEN": "${{ github.token }}",
+                               "PYTHONPATH": "/tmp/stub"}
+        self.assertTrue(self._topology(docs))
+        self.assertTrue(check_doc("main.yml", docs["main.yml"]))
+
+    def test_concurrency_reserved_group(self):
+        evil = copy.deepcopy(BASE)
+        evil["jobs"]["gate"]["concurrency"] = {
+            "group": "LATEST-RELEASE-MAIN",
+            "cancel-in-progress": True}
+        self.assertTrue(check_doc("evil.yml", evil))
+        evil2 = copy.deepcopy(BASE)
+        evil2["concurrency"] = {
+            "group": "build-push-refs/heads/main",
+            "cancel-in-progress": True}
+        self.assertTrue(check_doc("evil.yml", evil2))
+
+    def test_vars_implicit_if(self):
+        for cond in ("vars.MY_SECRET != ''",
+                     "vars['MY_SECRET'] != ''",
+                     "toJSON(vars) != ''"):
+            fails = mutated(lambda d, c=cond: d["jobs"]["gate"]
+                            ["steps"].append(
+                                {"if": c, "run": "true"}))
+            self.assertTrue(fails, cond)
+
+    def test_uppercase_workflow_variant_and_dup_keys(self):
+        import os
+        import tempfile
+        from tools.check_workflow_secrets import (
+            check_yaml_structure, workflow_variant_files)
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf)
+            for name in ("ok.yml", "evil.YML", "evil.YAML"):
+                with open(os.path.join(wf, name), "w") as fh:
+                    fh.write("name: x\n")
+            os.makedirs(os.path.join(tmp, ".github", "Workflows"))
+            variants = workflow_variant_files(tmp)
+            self.assertEqual(len(variants), 3, variants)
+            with open(os.path.join(wf, "ok.yml"), "w") as fh:
+                fh.write("name: x\njobs:\n  a:\n    runs-on: u\n"
+                         "    runs-on: u\n")
+            self.assertTrue(check_yaml_structure(tmp))

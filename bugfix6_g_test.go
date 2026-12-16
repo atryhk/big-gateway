@@ -1,8 +1,8 @@
 package main
 
 // fix6 G组钉子：跨段计数地板（启动器真实缓存形状）、UUID 不可
-// 由公开地址离线算出、签名 P3（坏首钥/重复条目/浮点计数）与
-// .sig 拉取失败回落。缓存样本按启动器真实产出形状写：小/大影
+// 由公开地址离线算出、签名 P3（坏首钥/重复条目/严格信封）与
+// .sig 拉取失败回落。fix7 起信封严格整数、合影删死代码。缓存样本按启动器真实产出形状写：小/大影
 // driftline-assets.json 全字符串表、计数是字符串；合影
 // index-cache.json 计数是数字、带 assets/prev_assets/revoked。
 // 禁止手写数字计数冒充小/大影形状（hunt7 第15/17队假绿根源）。
@@ -165,7 +165,7 @@ func TestBugfix6GManifestDigestDuplicateConflict(t *testing.T) {
 	}
 }
 
-func TestBugfix6GVerifyBadFirstKeyAndFloatEnvelope(t *testing.T) {
+func TestBugfix6GVerifyBadFirstKeyAndStrictEnvelope(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -186,29 +186,31 @@ func TestBugfix6GVerifyBadFirstKeyAndFloatEnvelope(t *testing.T) {
 		"driftline-release-128mb-", "driftline-release-big-", "heying-",
 	} {
 		keyID := prefix + fp
-		// version/计数/过期写成整数值浮点（1.0/5.0）：启动器
-		// py/node 接受，Go 段不得劈叉拒。
 		body := []byte(fmt.Sprintf(
-			`{"version":1.0,"key_id":%q,"rollback_counter":5.0,`+
-				`"expires_at":%d.0,"assets":[]}`, keyID, expires))
+			`{"version":1,"key_id":%q,"rollback_counter":5,`+
+				`"expires_at":%d,"assets":[]}`, keyID, expires))
 		sig := []byte(fmt.Sprintf(
 			`{"alg":"ed25519","key_id":%q,"signature":%q}`, keyID,
 			base64.StdEncoding.EncodeToString(ed25519.Sign(priv, body))))
 		if verifyManifest(body, sig) {
 			verified++
 		}
-		// 非整数浮点计数仍拒。
-		bad := []byte(fmt.Sprintf(
-			`{"version":1,"key_id":%q,"rollback_counter":5.5,`+
-				`"expires_at":%d,"assets":[]}`, keyID, expires))
-		badSig := []byte(fmt.Sprintf(
-			`{"alg":"ed25519","key_id":%q,"signature":%q}`, keyID,
-			base64.StdEncoding.EncodeToString(ed25519.Sign(priv, bad))))
-		if verifyManifest(bad, badSig) {
-			t.Fatalf("non-integral counter accepted for prefix %q", prefix)
+		// 信封类型统一（fix7）：浮点拼写 py 启动器拒
+		// （type(counter) is not int），Go 段同拒，不再按
+		// fix6 的错误前提接受 1.0/5.0；非整数浮点同拒。
+		for _, bad := range []string{
+			fmt.Sprintf(`{"version":1.0,"key_id":%q,"rollback_counter":5.0,"expires_at":%d,"assets":[]}`, keyID, expires),
+			fmt.Sprintf(`{"version":1,"key_id":%q,"rollback_counter":5.5,"expires_at":%d,"assets":[]}`, keyID, expires),
+		} {
+			badSig := []byte(fmt.Sprintf(
+				`{"alg":"ed25519","key_id":%q,"signature":%q}`, keyID,
+				base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(bad)))))
+			if verifyManifest([]byte(bad), badSig) {
+				t.Fatalf("non-plain-integer envelope accepted for prefix %q: %s", prefix, bad)
+			}
 		}
 		if counter, _ := manifestEnvelopeCounter(body); counter != 5 {
-			t.Fatalf("manifestEnvelopeCounter float = %d, want 5", counter)
+			t.Fatalf("manifestEnvelopeCounter = %d, want 5", counter)
 		}
 	}
 	if verified != 1 {

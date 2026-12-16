@@ -328,7 +328,16 @@ func TestBugfix6CPresenceDistinctCapAndBudget(t *testing.T) {
 		t.Fatal("other address refused")
 	}
 	st.presenceLeft("c:k1", "198.51.100.7")
-	if !st.presenceReserveBudget("c:new", "198.51.100.7",
+	// fix7: the released slot is reusable, but a ninth
+	// distinct creation from the same address inside the
+	// minute is charged the distinct-creation rate (the
+	// sequential forged-cookie walk); another address, or
+	// the same address after the window, reuses it.
+	if st.presenceReserveBudget("c:new", "198.51.100.7",
+		presenceMaxSockets, presenceMaxPerIP) {
+		t.Fatal("ninth distinct creation in a minute admitted")
+	}
+	if !st.presenceReserveBudget("c:new", "198.51.100.10",
 		presenceMaxSockets, presenceMaxPerIP) {
 		t.Fatal("released distinct slot not reusable")
 	}

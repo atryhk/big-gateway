@@ -89,3 +89,17 @@ jobs: {}
                          '"go.mod"]\njobs: {}\n')
             self.assertEqual(load_patterns("main.yml", root=tmp),
                              ["**.go", "go.mod"])
+
+
+class Hunt8FreshnessTest(unittest.TestCase):
+    def test_empty_patterns_fail_closed(self):
+        self.assertFalse(decide("a", "b", "ahead",
+                                ["README.md"], [])[0])
+
+    def test_glob_semantics(self):
+        from tools.release_freshness import _matches
+        self.assertTrue(_matches(["config+.json"], "configg.json"))
+        self.assertFalse(_matches(["tools/*.py"], "tools/sub/x.py"))
+        self.assertTrue(_matches(["tools/*.py"], "tools/x.py"))
+        self.assertTrue(_matches(["**.go"], "a/b.go"))
+        self.assertTrue(_matches(["**.go"], "b.go"))

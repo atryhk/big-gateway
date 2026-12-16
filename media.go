@@ -331,6 +331,16 @@ func mediaIPBlocked(ip net.IP) bool {
 			v4[0] == 198 && v4[1] == 51 && v4[2] == 100, // TEST-NET-2
 			v4[0] == 203 && v4[1] == 0 && v4[2] == 113:  // TEST-NET-3
 			return true
+		case v4[0] == 192 && v4[1] == 31 && v4[2] == 196, // AS112
+			v4[0] == 192 && v4[1] == 52 && v4[2] == 193, // AMT
+			v4[0] == 192 && v4[1] == 88 && v4[2] == 99,  // 6to4 relay (deprecated)
+			v4[0] == 192 && v4[1] == 175 && v4[2] == 48, // AS112-v4
+			v4[0] == 192 && v4[1] == 12 && v4[2] == 109, // AS112
+			v4[0] == 198 && v4[1] == 97 && v4[2] == 38:  // AS112
+			// IANA special-purpose anycast/infrastructure
+			// space, the IPv4 half of the table the IPv6
+			// side already carried.
+			return true
 		}
 		return false
 	}
@@ -380,6 +390,12 @@ func mediaValidateTarget(u *url.URL, publicImg bool) ([]net.IP, error) {
 // the fetcher at arbitrary public ports; only the operator-added
 // item URL itself may name a non-standard port.
 func mediaValidateTargetPort(u *url.URL, publicImg bool, extraPort int) ([]net.IP, error) {
+	return mediaValidateTargetPortCtx(context.Background(), u,
+		publicImg, extraPort)
+}
+
+func mediaValidateTargetPortCtx(ctx context.Context, u *url.URL,
+	publicImg bool, extraPort int) ([]net.IP, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("scheme not allowed")
 	}
@@ -389,6 +405,12 @@ func mediaValidateTargetPort(u *url.URL, publicImg bool, extraPort int) ([]net.I
 	host := u.Hostname()
 	if host == "" || strings.ContainsAny(host, " \t\r\n\x00") {
 		return nil, fmt.Errorf("bad host")
+	}
+	if net.ParseIP(host) == nil && mediaHostStaticBlocked(host) {
+		// localhost./.internal/numeric-spelling hosts: the
+		// resolver may still parse some of these as loopback
+		// (inet_aton forms), so refuse before resolving.
+		return nil, fmt.Errorf("non-public address")
 	}
 	port := u.Port()
 	pnum := 443
@@ -417,9 +439,9 @@ func mediaValidateTargetPort(u *url.URL, publicImg bool, extraPort int) ([]net.I
 		}
 		return []net.IP{ip}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	ips, err := net.DefaultResolver.LookupIP(rctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return nil, fmt.Errorf("resolve failed")
 	}
@@ -429,6 +451,19 @@ func mediaValidateTargetPort(u *url.URL, publicImg bool, extraPort int) ([]net.I
 		}
 	}
 	return ips, nil
+}
+
+// mediaCancelBody ties a response body to its hop context:
+// Close cancels the context the request ran under.
+type mediaCancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *mediaCancelBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // mediaFetch performs one SSRF-gated request, following at most 5
@@ -446,15 +481,28 @@ func (s *runtimeState) mediaFetch(ctx context.Context, rawurl, method string,
 // playlist/segment URLs are upstream-controlled. Operator-added
 // prog items pass 0 and keep redirect freedom (blocked service
 // ports and non-public addresses still apply on every hop).
+// mediaFetchTotalTimeout bounds the fetch-to-headers phase
+// across all redirect hops. Per-hop timeouts alone summed to
+// ~9-10 minutes worst case (resolve+dial+TLS+headers+drain
+// per hop) holding a stream slot, and a client disconnect
+// did not cancel it. The body phase keeps the caller's
+// context (segment/prog lifetimes); only header arrival is
+// budgeted here.
+var mediaFetchTotalTimeout = 45 * time.Second
+
 func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method string,
 	headers map[string]string, publicImg bool, allowedPort int) (*http.Response, string, error) {
+	fetchDeadline := time.Now().Add(mediaFetchTotalTimeout)
 	current := rawurl
 	for hop := 0; hop <= 5; hop++ {
 		u, err := url.Parse(current)
 		if err != nil {
 			return nil, "", fmt.Errorf("bad url")
 		}
-		ips, err := mediaValidateTargetPort(u, publicImg, allowedPort)
+		vctx, vcancel := context.WithDeadline(ctx, fetchDeadline)
+		ips, err := mediaValidateTargetPortCtx(vctx, u,
+			publicImg, allowedPort)
+		vcancel()
 		if err != nil {
 			return nil, "", err
 		}
@@ -487,8 +535,10 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 				return nil, lastErr
 			},
 		}
-		req, err := http.NewRequestWithContext(ctx, method, current, nil)
+		hopCtx, hopCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(hopCtx, method, current, nil)
 		if err != nil {
+			hopCancel()
 			return nil, "", err
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36")
@@ -501,11 +551,59 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 		client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, "", err
+		// Header-arrival budget across hops: run Do aside
+		// and abandon (cancel) it past the deadline. The
+		// request context is the caller's, so cancelling
+		// here must not kill a body that arrived in time --
+		// the timer only fires while headers are missing.
+		type fetchResult struct {
+			resp *http.Response
+			err  error
 		}
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		done := make(chan fetchResult, 1)
+		go func() {
+			r, e := client.Do(req)
+			done <- fetchResult{r, e}
+		}()
+		var resp *http.Response
+		remain := time.Until(fetchDeadline)
+		if remain <= 0 {
+			hopCancel()
+			return nil, "", fmt.Errorf("fetch timeout")
+		}
+		timer := time.NewTimer(remain)
+		select {
+		case fr := <-done:
+			timer.Stop()
+			if fr.err != nil {
+				hopCancel()
+				return nil, "", fr.err
+			}
+			resp = fr.resp
+			// Body lifetime owns the hop context from
+			// here: closing the body cancels it, so a
+			// long stream is not cut by the header
+			// budget and no cancel func leaks.
+			resp.Body = &mediaCancelBody{
+				ReadCloser: resp.Body, cancel: hopCancel}
+		case <-timer.C:
+			hopCancel() // abort the in-flight Do
+			return nil, "", fmt.Errorf("fetch timeout")
+		case <-ctx.Done():
+			timer.Stop()
+			hopCancel()
+			return nil, "", ctx.Err()
+		}
+		// Only real redirects are followed. 300/304/305/306
+		// used to enter the redirect branch, find no
+		// Location and 502 -- which made the forwarded
+		// If-None-Match/If-Modified-Since revalidation
+		// unusable (every 304 became a full refetch or an
+		// error). They return to the caller as-is; the
+		// streamer already frames 304 bodyless.
+		if resp.StatusCode == 301 || resp.StatusCode == 302 ||
+			resp.StatusCode == 303 || resp.StatusCode == 307 ||
+			resp.StatusCode == 308 {
 			loc := resp.Header.Get("Location")
 			// Bounded drain with a deadline: a slow-drip
 			// redirect body held the stream slot for the
@@ -530,6 +628,11 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 			if err != nil {
 				return nil, "", fmt.Errorf("bad redirect")
 			}
+			// A fragment is client-side only; a Location
+			// carrying one used to fail the next hop's
+			// validation and 502 the whole chain.
+			next.Fragment = ""
+			next.RawFragment = ""
 			if u.Scheme == "https" && next.Scheme == "http" {
 				// Downgrade: the operator's Referer must not
 				// travel in cleartext, and an upstream-controlled
@@ -675,7 +778,11 @@ func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead
 	} else {
 		hdr.WriteString("Transfer-Encoding: chunked\r\n")
 	}
-	for _, h := range []string{"Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+	for _, h := range []string{"Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-Encoding"} {
+		// Content-Encoding included: an upstream answering
+		// a Range request with a gzip/br body used to have
+		// the label swallowed, handing the player
+		// unlabelled compressed bytes.
 		if v := resp.Header.Get(h); v != "" && !strings.ContainsAny(v, "\r\n") {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", h, v)
 		}
@@ -1239,7 +1346,17 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		return true
 	}
 	if !probe("HEAD", nil) {
-		probe("GET", map[string]string{"Range": "bytes=0-0"})
+		probe("GET", map[string]string{
+			"Range": "bytes=0-65535"})
+	} else if item.Kind == "prog" {
+		// HEAD has no body to sniff and bytes=0-0 is one
+		// byte: a generic-typed playlist off a non-.m3u8
+		// path classified prog and only the stream-time
+		// sniff saved it. One ranged GET decides; a failed
+		// GET keeps the HEAD verdict (probe mutates only
+		// on success).
+		probe("GET", map[string]string{
+			"Range": "bytes=0-65535"})
 	}
 	if item.Unverified {
 		// Probe verified nothing, but the path still classifies:
@@ -1446,7 +1563,7 @@ func (s *runtimeState) mediaItemPage(item *mediaItem) string {
 		html.EscapeString(item.Title) + "</h1>" +
 		"<" + tag + " controls autoplay style=\"max-width:100%\" src=\"" + html.EscapeString(src) + "\"></" + tag + ">" +
 		"<p>流链接（6 小时有效，可复制给外部播放器）：<code>" + html.EscapeString(src) + "</code></p>" +
-		"<p>HLS 在非 Safari 浏览器请复制链接用 VLC/mpv 播放。</p>" +
+		"<p>HLS 在非 Safari 浏览器请复制链接用 VLC/mpv 播放。DRM 加密流（SAMPLE-AES/FairPlay 等）不支持。</p>" +
 		"<p><a href=\"/media/desk\">返回媒体台</a></p></body></html>"
 }
 
@@ -1522,13 +1639,30 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		// Head probe only for a real ranged slice; an upstream
 		// ignoring Range answers 200 from byte 0 and that body
 		// is sniffed in place below (it used to stream raw).
-		if !isPlaylist && mediaRangeSkipsHead(req.headers["range"]) &&
-			resp.StatusCode == 206 {
-			isPlaylist = s.mediaSniffPlaylist(ctx, cancel, item,
-				item.URL, 0)
+		// The slice shape is read off the response
+		// Content-Range, not the client's Range header: a
+		// misaligned 206 to a bytes=0- request skipped both
+		// probe and sniff and streamed raw. A probe that
+		// cannot decide fails closed (502), never streams
+		// the unverified slice.
+		skipsHead := mediaRespSkipsHead(resp)
+		if !isPlaylist && skipsHead && resp.StatusCode == 206 {
+			var conclusive bool
+			isPlaylist, conclusive = s.mediaSniffPlaylist(
+				ctx, item, item.URL, 0)
+			if !conclusive {
+				_ = resp.Body.Close()
+				s.mediaRecord(mediaStat{At: start.Unix(),
+					Item: id, Kind: "prog",
+					Entry:  mediaEntryKind(s, req),
+					Ms:     time.Since(start).Milliseconds(),
+					Status: 502})
+				_ = writeResponse(bw, req, 502, plainContent,
+					[]byte("源站取回失败"), nil, keep)
+				return keep
+			}
 		}
-		if !isPlaylist && (resp.StatusCode != 206 ||
-			!mediaRangeSkipsHead(req.headers["range"])) {
+		if !isPlaylist && (resp.StatusCode != 206 || !skipsHead) {
 			var sniffed bool
 			var sniffErr error
 			prefix, sniffed, sniffErr = mediaReadSniffPrefix(
@@ -1554,8 +1688,12 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 				// fragment: refetch whole and rewrite,
 				// never serve a truncated playlist as 200.
 				_ = resp.Body.Close()
-				return s.mediaHLSPlaylist(bw, req, keep, item,
-					item.URL, 0, exp)
+				// Prog port policy (redirect freedom),
+				// same as the initial fetch: the item
+				// port 502'd a playlist that redirected
+				// to a non-standard port.
+				return s.mediaHLSPlaylistPort(bw, req, keep,
+					item, item.URL, 0, exp, 0)
 			}
 			return s.mediaHLSPlaylistRespCancel(bw, req, keep, item,
 				final, 0, exp, resp, start, cancel)

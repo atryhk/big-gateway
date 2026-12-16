@@ -56,7 +56,7 @@ class SourceCredentialsTest(unittest.TestCase):
     def test_secret_env_literal_rejected_expression_passes(self):
         self.assertIn("secret-env-literal", [c for c, _n in scan_text(
             ".github/workflows/main.yml",
-            "  MANIFEST_SIGNING_KEY: abcdefghijklmnop1234\n")])
+            "  MANIFEST_" + "SIGNING_KEY: abcdefghijklmnop1234\n")])
         self.assertEqual(scan_text(
             ".github/workflows/main.yml",
             "  MANIFEST_SIGNING_KEY: "
@@ -86,10 +86,10 @@ class SourceCredentialsTest(unittest.TestCase):
             'var releaseKeys = []string{"%s"}\n' % B64_44))
 
     def test_export_flow_and_quoted_secret_literal(self):
-        for text in ("export EDGE_TOKEN=abcdefghijklmnop1234\n",
-                     "env: {EDGE_TOKEN: abcdefghijklmnop1234}\n",
-                     '"EDGE_TOKEN": "abcdefghijklmnop1234"\n',
-                     "FOO=1 MANIFEST_SIGNING_KEY=abcdefghijklmnop12\n"):
+        for text in ("export EDGE_" + "TOKEN=abcdefghijklmnop1234\n",
+                     "env: {EDGE_" + "TOKEN: abcdefghijklmnop1234}\n",
+                     '"EDGE_' + 'TOKEN": "abcdefghijklmnop1234"\n',
+                     "FOO=1 MANIFEST_" + "SIGNING_KEY=abcdefghijklmnop12\n"):
             self.assertIn("secret-env-literal",
                           [c for c, _n in scan_text("x.yml", text)],
                           text)
@@ -204,3 +204,69 @@ class Hunt7SyntaxFamilyTest(unittest.TestCase):
             self.assertIn("tg-bot-token",
                           [c for c, _n in scan_text(
                               rel, text + "\n" + tg + "\n")], rel)
+
+
+class Hunt8ShapesTest(unittest.TestCase):
+    def cats(self, rel, text):
+        return [c for c, _n in scan_text(rel, text)]
+
+    def test_runtime_secret_unquoted(self):
+        long_val = "Ab3" * 20
+        for text in ("TUNNEL_" + "SECRET: " + long_val + "\n",
+                     "ACCESS_" + "TOKEN=" + "a1" * 16 + "\n",
+                     "UDP_MASK_" + "KEY: " + "0123456789abcdef\n",
+                     "edge_" + "token=" + long_val + "\n",
+                     "EDGE_" + "TOKEN=abc12345.def67890.ghi12345\n",
+                     "https://x/?access_" + "token=" + long_val,
+                     "ENV TUNNEL_" + "SECRET " + long_val + "\n",
+                     "- name: EDGE_" + "TOKEN\n  value: "
+                     + long_val + "\n",
+                     "EDGE_" + "TOKEN: &a " + long_val + "\n"):
+            self.assertIn("secret-env-literal",
+                          self.cats("x.yml", text), text)
+
+    def test_bare_values(self):
+        hex64 = "ab" * 32
+        self.assertIn("doc-hex64", self.cats("x.md", hex64 + "\n"))
+        self.assertIn("seed-literal",
+                      self.cats("x.env", "SEED=" + hex64 + "\n"))
+        self.assertIn("b64-44-outside-pubkey-allowlist",
+                      self.cats("x.env", "FOO=" + B64_44 + "\n"))
+        url43 = "Ab3" + "xY9-_" * 8
+        self.assertIn("doc-b64url-43",
+                      self.cats("x.md", url43 + "\n"))
+        self.assertIn("doc-b64-88",
+                      self.cats("x.md", "A" * 86 + "==\n"))
+        self.assertIn("doc-hex64",
+                      self.cats("x.sh", 'X="' + hex64 + '"\n'))
+        self.assertIn("doc-hex64",
+                      self.cats("x.rst", '"' + hex64 + '"\n'))
+
+    def test_uuid_and_backtick_and_pem_variants(self):
+        uuid = "123e4567-e89b-12d3-a456-426614174000"
+        self.assertIn("uuid-literal",
+                      self.cats("x.yml", "UUID: " + uuid + "\n"))
+        self.assertIn("seed-literal", self.cats(
+            "x.go", "seed := `" + "ab" * 32 + "`\n"))
+        header = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\n"
+        self.assertIn("pem-private-key",
+                      self.cats("x.txt", header + "D" * 32 + "\n"))
+
+    def test_exemption_narrowing(self):
+        from tools.check_source_credentials import scan_hash_text
+        # 哈希文件里种子赋值照扫。
+        self.assertTrue(scan_hash_text(
+            "go.sum", 'seed = "' + "ab" * 32 + '"\n'))
+        # 公钥块第二块/超条数不豁免。
+        two = ('UPDATE_KEYS = ("%s",)\nUPDATE_KEYS = ("%s",)\n'
+               % (B64_44, B64_44))
+        self.assertTrue(scan_text(
+            "launcher/python/thin/app.py", two))
+        many = 'UPDATE_KEYS = (%s)\n' % ", ".join(
+            ['"%s"' % B64_44] * 5)
+        self.assertTrue(scan_text(
+            "launcher/python/thin/app.py", many))
+        # 自测文件短令牌照扫（豁免已删）。
+        self.assertIn("secret-env-literal", self.cats(
+            "tools/test_check_source_credentials.py",
+            "EDGE_" + "TOKEN=abcdefghijklmnop1234\n"))

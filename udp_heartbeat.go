@@ -25,6 +25,7 @@ type udpHeartbeat struct {
 	mu       sync.Mutex
 	conn     *net.UDPConn
 	port     int
+	partial  bool // bound IPv4-only after the dual-stack bind failed
 	err      string
 	requests int64
 	replies  int64
@@ -102,6 +103,7 @@ func (s *runtimeState) syncUDPHeartbeat() {
 			_ = h.conn.Close()
 			h.conn = nil
 			h.port = 0
+			h.partial = false
 		}
 		h.err = ""
 		return
@@ -115,10 +117,12 @@ func (s *runtimeState) syncUDPHeartbeat() {
 	}
 	var conn *net.UDPConn
 	var lastErr error
+	partial := false
 	for _, network := range []string{"udp", "udp4"} {
 		c, err := net.ListenUDP(network, &net.UDPAddr{Port: s.hy2Port})
 		if err == nil {
 			conn = c
+			partial = network == "udp4"
 			break
 		}
 		lastErr = err
@@ -129,6 +133,7 @@ func (s *runtimeState) syncUDPHeartbeat() {
 	}
 	h.conn = conn
 	h.port = s.hy2Port
+	h.partial = partial
 	h.err = ""
 	go s.udpHeartbeatLoop(conn)
 }
@@ -149,6 +154,7 @@ func (s *runtimeState) udpHeartbeatLoop(conn *net.UDPConn) {
 			if h.conn == conn {
 				h.conn = nil
 				h.port = 0
+				h.partial = false
 				h.err = "read: " + err.Error()
 			}
 			h.mu.Unlock()
@@ -191,7 +197,12 @@ func (s *runtimeState) stopUDPHeartbeat() {
 		_ = h.conn.Close()
 		h.conn = nil
 		h.port = 0
+		h.partial = false
 	}
+	// A stopped listener's old bind/write error is not
+	// current state; the status line kept reporting it
+	// (and ahead of the UDP_GAME=0 line) after the stop.
+	h.err = ""
 }
 
 // watchUDPHeartbeat starts the convergence watcher once per state:
@@ -239,6 +250,15 @@ func (s *runtimeState) watchUDPHeartbeat() {
 	}()
 }
 
+// hy2LiveForHeartbeat reports whether the HY2 inbound is
+// actually live on the shared port right now.
+func (s *runtimeState) hy2LiveForHeartbeat() bool {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.engineBuilt && r.liveUDP
+}
+
 // udpHeartbeatStatus is the honest console line: listening, off by
 // operator choice, owned by HY2, or the bind error. Never claims
 // to listen when it does not.
@@ -247,13 +267,28 @@ func (s *runtimeState) udpHeartbeatStatus() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch {
+	case h.conn != nil && h.partial:
+		// Dual-stack bind failed and only IPv4 bound: the
+		// v6 side has no responder, say so instead of
+		// claiming the whole port.
+		return fmt.Sprintf("UDP 游戏心跳独立监听中（仅 IPv4，端口 %d，请求 %d/应答 %d）", h.port, h.requests, h.replies)
 	case h.conn != nil:
 		return fmt.Sprintf("UDP 游戏心跳独立监听中（端口 %d，请求 %d/应答 %d）", h.port, h.requests, h.replies)
-	case h.err != "":
-		return "UDP 游戏心跳未监听：" + h.err
 	case !s.udpGameStandaloneEnabled():
 		return "UDP 游戏心跳已关（UDP_GAME=0）"
-	default:
+	case h.err != "":
+		return "UDP 游戏心跳未监听：" + h.err
+	case s.hy2LiveForHeartbeat():
+		if !s.udpGameEnabled() {
+			// Mask/game gate closed on the shared socket:
+			// HY2 owns the port but game replies are off.
+			return "UDP 游戏心跳已关（UDP_MASK/UDP_GAME 门控，HY2 端口不应答游戏包）"
+		}
 		return "UDP 游戏心跳由 HY2 端口应答"
+	default:
+		// Engine never built / HY2 not live and no
+		// standalone listener: nobody answers. The old
+		// line claimed HY2 answered anyway.
+		return "UDP 游戏心跳未监听（引擎未就绪）"
 	}
 }

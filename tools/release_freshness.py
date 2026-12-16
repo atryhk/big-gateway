@@ -96,6 +96,35 @@ def load_patterns(workflow, root=ROOT):
     return patterns
 
 
+def _glob_body(pattern):
+    """GitHub/minimatch glob -> regex：* 不跨 /，** 跨 /，
+    ? 单字符不跨 /，+ 为前一字符量词（config+.json 匹配
+    configg.json，hunt8 第14队 P3-5 欠匹配修复）。"""
+    out = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append(r"(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(r".*")
+            i += 2
+        elif char == "*":
+            out.append(r"[^/]*")
+            i += 1
+        elif char == "?":
+            out.append(r"[^/]")
+            i += 1
+        elif char == "+" and out:
+            out.append("+")
+            i += 1
+        else:
+            out.append(re.escape(char))
+            i += 1
+    return "".join(out) + r"\Z"
+
+
 def _matches(patterns, path):
     """GitHub paths 语义子集（与 check_workflow_paths 同口径）。"""
     result = None
@@ -103,9 +132,9 @@ def _matches(patterns, path):
         negated = raw.startswith("!")
         pattern = raw[1:] if negated else raw
         if "/" not in pattern:
-            body = r"(?:^|.*/)" + fnmatch.translate(pattern)
+            body = r"(?:^|.*/)" + _glob_body(pattern)
         else:
-            body = fnmatch.translate(pattern).replace("[^/]*", ".*")
+            body = _glob_body(pattern)
         if re.match(body, path):
             result = not negated
     return bool(result)
@@ -115,6 +144,10 @@ def decide(sha, head, compare_status, changed_files, patterns):
     """(fresh, reason) 纯判定，自测钉住。"""
     if not sha or not head:
         return False, "missing sha/head"
+    if not patterns:
+        # 空路径表无法判定触发面，fail-closed（纯函数边角，
+        # hunt8 第14队 P3-5：旧版 sha!=head+空表判 fresh）。
+        return False, "empty patterns"
     if sha == head:
         return True, "branch head"
     if compare_status not in ("ahead", "identical"):
@@ -178,6 +211,8 @@ def main(argv):
             compare = _api(
                 "/repos/%s/compare/%s...%s" % (repo, sha, head),
                 token)
+            if len(compare.get("files") or []) >= 300:
+                raise ValueError("compare file list truncated")
             files = changed_files(compare)
             fresh, reason = decide(
                 sha, head, compare.get("status", ""), files,

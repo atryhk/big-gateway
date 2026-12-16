@@ -565,7 +565,7 @@ AES-GCM 密封，但写出的是无标记的裸字节（`nonce | 密文`），�
 | `SIM_PLAYERS` / `SIM_LEVEL` / `SIM_MAX` / `SIM_TZ` | Ambient pilots（bot 暖场）：竞技场由 bot 飞行员暖场避免空房，在线人数随本地时间昼夜起伏，真人加入后 bot 逐步让位，排行榜包含 bot 对局分数。`SIM_PLAYERS=0` 关闭；`SIM_LEVEL=quiet\|normal\|lively`（128MB 低内存默认 quiet）；`SIM_TZ` 昼夜时区 |
 | `UDP_BRUTAL` / `UDP_UP_MBPS` / `UDP_DOWN_MBPS` | Hysteria2 Brutal 拥塞控制：大影默认开（下载100/上传50），`UDP_BRUTAL=0` 关；只在客户端也声明带宽时才生效（NekoBox 里填下载 100 / 上传 50），否则仍是 BBR；不填则默认 100 / 50 上限 |
 | `API_PATH` | 订阅路径，默认 `/zhkarc`；填了就用你填的（可带前导 `/`） |
-| `API_PATH_SEED` | `true` 时不使用 `/zhkarc`，改为按实例身份派生（重启不变、各部署不同） |
+| `API_PATH_SEED` | `true` 时不使用 `/zhkarc`，改为按 REALITY 私钥 HMAC 派生（重启不变、各部署不同、不可由公开地址复算） |
 | `ACCESS_TOKEN` | 设置后订阅必须带 `?token=`，否则一律 404 |
 | `NOTIFY_CHAT` | Telegram 通知 chat ID；默认 `1461525118`；构建时留空 = 使用内置默认 |
 | `NOTIFY_TOKEN` | Telegram bot token；默认由 GitHub Actions 构建注入；构建时留空 = 使用内置默认 |
@@ -586,6 +586,8 @@ Argo 隧道可用且订阅出现 `vmess://` 后，核心会向 `NOTIFY_CHAT` 发
 
 > 默认订阅路径就是 `/zhkarc`，升级后客户端不需要改。路径字符串在二进制里是异或
 > 混淆存放的，`strings librt-x86.so | grep zhkarc` 查不到。
+> **默认叠加暴露（务必看）**：默认订阅路径固定、未设 `ACCESS_TOKEN` 时订阅开放、直连订阅走明文 http、后台可用内置默认口令——四项叠加时，知道 IP:端口的人一条 GET 就能拿到全部节点凭据（UUID/HY2 密码、REALITY 公钥与 short-id、混淆密码、VMess id 同包），或用默认口令进后台改配置。公网部署至少做两件：设 `ACCESS_TOKEN`（或 `API_PATH_SEED=1` 换派生路径）、改后台口令；能走 https/隧道入口就不要明文直连订阅。
+>
 > 不希望 URL 里带固定词的话，设 `API_PATH_SEED=1` 换成派生路径。
 
 #### 节点文件（默认开启）

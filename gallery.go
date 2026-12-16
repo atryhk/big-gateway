@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 type galleryItem struct {
@@ -143,7 +144,18 @@ func galleryDiskCurrent(slug, path string) bool {
 		return false
 	}
 	size := galleryExpectedSize[slug]
-	f, err := os.Open(path)
+	// Lstat before open, open non-blocking: a FIFO (or a
+	// symlink to one) planted at the picture path used to
+	// wedge this check in os.Open forever -- materializeMu
+	// held, every later picture and every in-process
+	// restart's materialization queued behind it. A symlink
+	// is not current either; the write path replaces it by
+	// rename without following it.
+	if st, err := os.Lstat(path); err != nil ||
+		!st.Mode().IsRegular() || st.Size() != int64(size) {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}

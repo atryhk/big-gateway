@@ -182,7 +182,8 @@ CASES = [
     ("tools/signing_policy.json", {"main.yml", "launcher.yml"}),
     ("tools/requirements-classic-ci.txt", {"main.yml", "launcher.yml"}),
     ("tools/check_dependency_pins.py", {"main.yml", "launcher.yml"}),
-    ("tools/check_tracked_files.py", {"main.yml", "launcher.yml"}),
+    ("tools/check_tracked_files.py",
+     {"main.yml", "launcher.yml", "docs.yml"}),
     ("tools/check_probe_face.py", {"main.yml", "launcher.yml"}),
     ("tools/test_publish_pack.py", {"launcher.yml"}),
     ("tools/validate_dispatch_inputs.py", {"main.yml"}),
@@ -190,9 +191,16 @@ CASES = [
     ("launcher/node/classic/package.json", {"launcher.yml"}),
     ("launcher/node/thin/package.json", {"launcher.yml"}),
 
-    # 文档：哪个都不跑。
-    ("DEPLOY.md", set()),
-    ("README.md", set()),
+    # 文档：纯文档轻门 docs.yml 跑凭据扫描（hunt8 第20队
+    # P2-2），不构建不发布。
+    ("DEPLOY.md", {"docs.yml"}),
+    ("README.md", {"docs.yml"}),
+    ("docs/guide.rst", {"docs.yml"}),
+    ("tools/check_console_plain.py", {"main.yml", "launcher.yml"}),
+    ("tools/tracked_manifest.txt",
+     {"main.yml", "launcher.yml", "docs.yml"}),
+    (".github/workflows/docs.yml",
+     {"main.yml", "launcher.yml", "docs.yml"}),
 ]
 
 
@@ -200,7 +208,7 @@ def main():
     fails = []
 
     # 先检查文件本身：重复键会让 GitHub 整个拒绝，后面所有路径判断都没意义。
-    for name in ("main.yml", "launcher.yml"):
+    for name in ("main.yml", "launcher.yml", "docs.yml"):
         for key, first, again in check_no_duplicate_keys(name):
             print("FAIL  %s: '%s' 出现两次（第 %d 行和第 %d 行）" % (
                 name, key, first, again))
@@ -212,15 +220,12 @@ def main():
         else:
             print("PASS  %-40s %s" % (name, "唯一顶层键 + jobs 可解析"))
 
-    main_paths = load_paths("main.yml")
-    launcher_paths = load_paths("launcher.yml")
+    paths_by_name = {name: load_paths(name) for name in
+                     ("main.yml", "launcher.yml", "docs.yml")}
 
     for path, want in CASES:
-        got = set()
-        if matches(main_paths, path):
-            got.add("main.yml")
-        if matches(launcher_paths, path):
-            got.add("launcher.yml")
+        got = {name for name, patterns in paths_by_name.items()
+               if matches(patterns, path)}
 
         ok = got == want
         mark = "PASS" if ok else "FAIL"

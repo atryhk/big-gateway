@@ -512,6 +512,7 @@ func TestBugfix6BWatcherWakeAndRetryAfter(t *testing.T) {
 	stop := make(chan struct{})
 	s2.mu.Lock()
 	s2.stopCh = stop
+	s2.running = true // fix7 F: watcher only starts on a running runtime
 	s2.mu.Unlock()
 	s2.startTelegramNotify()
 	// Enable + force, then wake via the console-save path.

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"regexp"
@@ -251,31 +252,183 @@ func tunnelTransitionCap(raw, tier string, limit int64) (memLimit int64, procs i
 	return 32 << 20, 2, true
 }
 
+// --- runtime knob provenance (hunt8 team07 P2-2/P3-5) ---
+//
+// A knob in the live environ is not proof this runtime was
+// sized by it. A panel (exec-time) value was read by the Go
+// runtime at dlopen; a classic file-header value was setenv'd
+// by the launcher after exec and exists only in the libc
+// block -- the runtime never saw it. The old tune skipped
+// every cap when the environ was merely non-empty, so a
+// header GOMEMLIMIT=30MiB left this heap completely uncapped
+// (not 30, not the tier), a header GOGC=50 lost even the
+// standing 40, and a header value the core rejects
+// (512KiB, GOGC=0) still suppressed the tunnel cap.
+// decideKnob separates the three shapes per knob, mirroring
+// the core parsers in lowmem.go (separate module, same rules):
+//
+//	knobTier   no value, or a value the core rules reject:
+//	           apply the tier/default cap, never skip it.
+//	knobApply  a valid value the runtime has not applied
+//	           (libc-only, or capped below the raw spelling):
+//	           apply the parsed value here.
+//	knobLeave  a valid exec-time value, already applied by
+//	           the runtime at dlopen: leave it alone.
+//
+// A garbage exec-time GOMEMLIMIT never reaches here (the
+// runtime fatals at dlopen -- only the launcher can sanitize
+// panel knobs before mapping, hunt8 team07 P2-1); garbage
+// GOGC/GOMAXPROCS exec values are silently ignored by the
+// runtime, so they land in knobTier and get the default/tier.
+const (
+	knobTier = iota
+	knobApply
+	knobLeave
+)
+
+// execEnvironLookupTunnel reads one name from the kernel's
+// exec-time environ block, like the core's execEnvironLookup.
+// readable=false is not evidence of absence; decideKnob then
+// applies a valid live value itself, which is harmless when
+// the runtime already applied the same value.
+func execEnvironLookupTunnel(key string) (value string, readable bool) {
+	raw, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range strings.Split(string(raw), "\x00") {
+		k, v, found := strings.Cut(entry, "=")
+		if found && k == key {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", true
+}
+
+// knob parsers return (value, valid, exact): exact=false
+// when the value was capped below the raw spelling, so an
+// exec-time value still needs the cap applied by hand.
+func parseTunnelMemLimit(raw string) (int64, bool, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "off" {
+		return -1, true, true
+	}
+	if s == "" {
+		return 0, false, false
+	}
+	mult := float64(1)
+	for _, sm := range []struct {
+		suffix string
+		mult   float64
+	}{
+		{"tib", 1 << 40}, {"tb", 1 << 40},
+		{"gib", 1 << 30}, {"gb", 1 << 30},
+		{"mib", 1 << 20}, {"mb", 1 << 20},
+		{"kib", 1 << 10}, {"kb", 1 << 10},
+		{"b", 1},
+	} {
+		if strings.HasSuffix(s, sm.suffix) {
+			mult = sm.mult
+			s = strings.TrimSpace(strings.TrimSuffix(s, sm.suffix))
+			break
+		}
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+		return 0, false, false
+	}
+	bytes := n * mult
+	if bytes < 1<<20 || bytes > float64(int64(1)<<62) {
+		return 0, false, false
+	}
+	return int64(bytes), true, true
+}
+
+func parseTunnelGCPercent(raw string) (int64, bool, bool) {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "off") {
+		return -1, true, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 || n > 100000 {
+		return 0, false, false
+	}
+	return int64(n), true, true
+}
+
+func parseTunnelMaxProcs(raw string) (int64, bool, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0, false, false
+	}
+	if n > 1024 {
+		return 1024, true, false
+	}
+	return int64(n), true, true
+}
+
+func decideKnob(live, execVal string, execReadable bool,
+	parse func(string) (int64, bool, bool)) (int, int64) {
+	if strings.TrimSpace(live) == "" {
+		return knobTier, 0
+	}
+	v, ok, exact := parse(live)
+	if !ok {
+		return knobTier, 0
+	}
+	if execReadable && exact &&
+		strings.TrimSpace(execVal) == strings.TrimSpace(live) {
+		return knobLeave, v
+	}
+	return knobApply, v
+}
+
 func tuneLowMemRuntime() {
-	// An explicit GOGC wins here too (the core already
-	// respects it; this runtime used to stomp it with 40
-	// in every profile).
-	if strings.TrimSpace(getenvLive("GOGC")) == "" {
+	limit := cgroupMemoryLimit()
+	// Tier caps for this boot, when a tier applies at all.
+	var memTier int64
+	procsTier := 0
+	hasTier := false
+	if lowMemRequested() {
+		memTier, procsTier, hasTier = tunnelMemLimit(limit), 1, true
+	} else if memLimit, procs, ok := tunnelTransitionCap(
+		getenvLive("LOW_MEM"), getenvLive("RESOURCE_TIER"), limit); ok {
+		memTier, procsTier, hasTier = memLimit, procs, true
+	}
+	decide := func(key string,
+		parse func(string) (int64, bool, bool)) (int, int64, string) {
+		live := getenvLive(key)
+		execVal, readable := execEnvironLookupTunnel(key)
+		action, v := decideKnob(live, execVal, readable, parse)
+		return action, v, live
+	}
+	// GOGC: standing default 40 in every profile; a valid
+	// libc-only value applies, garbage falls back to 40
+	// instead of the runtime default 100.
+	if action, v, _ := decide("GOGC", parseTunnelGCPercent); action == knobApply {
+		debug.SetGCPercent(int(v))
+	} else if action == knobTier {
 		debug.SetGCPercent(40)
 	}
-	if lowMemRequested() {
-		if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
-			debug.SetMemoryLimit(tunnelMemLimit(cgroupMemoryLimit()))
+	if action, v, live := decide("GOMEMLIMIT", parseTunnelMemLimit); action == knobApply {
+		if v < 0 { // off
+			debug.SetMemoryLimit(1 << 62)
+		} else {
+			debug.SetMemoryLimit(v)
 		}
-		if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
-			runtime.GOMAXPROCS(1)
-		}
-		return
+	} else if action == knobTier && hasTier {
+		debug.SetMemoryLimit(memTier)
+	} else if action == knobTier && strings.TrimSpace(live) != "" {
+		// Rejected explicit value on a roomy boot: clear
+		// whatever the runtime applied from the exec
+		// spelling (e.g. 512KiB) instead of keeping a
+		// soft limit the core refused on its side.
+		debug.SetMemoryLimit(1 << 62)
 	}
-	if memLimit, procs, ok := tunnelTransitionCap(
-		getenvLive("LOW_MEM"), getenvLive("RESOURCE_TIER"),
-		cgroupMemoryLimit()); ok {
-		if strings.TrimSpace(getenvLive("GOMEMLIMIT")) == "" {
-			debug.SetMemoryLimit(memLimit)
-		}
-		if strings.TrimSpace(getenvLive("GOMAXPROCS")) == "" {
-			runtime.GOMAXPROCS(procs)
-		}
+	if action, v, _ := decide("GOMAXPROCS", parseTunnelMaxProcs); action == knobApply {
+		runtime.GOMAXPROCS(int(v))
+	} else if action == knobTier && hasTier {
+		runtime.GOMAXPROCS(procsTier)
 	}
 }
 
@@ -536,7 +689,17 @@ func start(localURL string) int {
 
 	// Configuration fingerprint for adopt-vs-restart below.
 	// The token is hashed, never stored raw.
-	fpSum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" + proto + "\x00" + localURL))
+	// Fingerprint domain: a published quick-tunnel hostname
+	// in PUBLIC_HOST is this connector's own output, not
+	// configuration -- fingerprinting it made the next
+	// same-config cf_start miss adopt and churn a fresh
+	// hostname (hunt8 team06 P3-1). Normalise it away (and
+	// case/trailing dot, which are not configuration either).
+	domainFP := strings.ToLower(strings.TrimSuffix(domain, "."))
+	if token == "" && strings.HasSuffix(domainFP, ".trycloudflare.com") {
+		domainFP = ""
+	}
+	fpSum := sha256.Sum256([]byte(token + "\x00" + domainFP + "\x00" + proto + "\x00" + localURL))
 	fingerprint := hex.EncodeToString(fpSum[:])
 
 	mu.Lock()
@@ -577,11 +740,20 @@ func start(localURL string) int {
 	// (running >=45s, never registered). Refusing (the old
 	// rc=1) left the tunnel down until the 20s retry.
 	deadline := time.Now().Add(startPrevWait)
+	var lastPrevDone chan struct{}
+	var lastPrevGen int
 	var myGen int
 	var quitCh chan struct{}
 	var myDone chan struct{}
 	for {
 		if stopLatched() {
+			// A latched start that was waiting out a slow
+			// previous exit must not orphan that exit's
+			// stdio redirect / singleton (hunt8 team06
+			// P2-1): arm the gen-tagged async restore.
+			if lastPrevDone != nil {
+				armAsyncRestore(lastPrevDone, lastPrevGen)
+			}
 			return 1
 		}
 		mu.Lock()
@@ -602,6 +774,7 @@ func start(localURL string) int {
 			continue
 		}
 		prevDone := done
+		lastPrevDone = prevDone
 		if prevDone == nil {
 			// Claim atomically with the prev-exit check.
 			running = true
@@ -618,8 +791,23 @@ func start(localURL string) int {
 			break
 		}
 		mu.Unlock()
+		// The exiting connector's stdio generation is the
+		// restore tag: gen has already bumped past it
+		// when a stop began the exit.
+		stdioMu.Lock()
+		lastPrevGen = g_stdioGen
+		stdioMu.Unlock()
 		remain := time.Until(deadline)
 		if remain <= 0 {
+			// Restart-in-place timeout (hunt8 team06
+			// P2-1): the internal stop bumped gen without
+			// arming a restore, so the old connector's
+			// late exit orphaned the stdio redirect and
+			// the cross-copy singleton for good -- cf_stop
+			// could not clear either, and every later copy
+			// timed out on the singleton. Arm the same
+			// gen-tagged async restore cf_stop uses.
+			armAsyncRestore(prevDone, lastPrevGen)
 			return 1
 		}
 		slice := remain
@@ -648,11 +836,18 @@ func start(localURL string) int {
 	// (bounded, latch-interruptible) for the old copy to
 	// finish leaving. Roll the claim back on abort/timeout
 	// so cf_stop waiters and state stay honest.
+	errMu.Lock()
+	lastErr = ""
+	errMu.Unlock()
+	// Rollback keeps started=true: a start was asked for and
+	// did not land, which is "stopped", not the "idle" of
+	// never-asked (hunt8 team06 P3-4) -- watchdog callers
+	// keying off idle misread a singleton timeout as a
+	// tunnel nobody wanted.
 	if !acquireConnectorSingleton(myGen, deadline, stopLatched) {
 		mu.Lock()
 		if gen == myGen {
 			running = false
-			started = false
 			quit = nil
 			if done == myDone {
 				done = nil
@@ -667,7 +862,6 @@ func start(localURL string) int {
 		mu.Lock()
 		if gen == myGen {
 			running = false
-			started = false
 			quit = nil
 			if done == myDone {
 				done = nil
@@ -677,9 +871,6 @@ func start(localURL string) int {
 		close(myDone)
 		return 1
 	}
-	errMu.Lock()
-	lastErr = ""
-	errMu.Unlock()
 
 	hostMu.Lock()
 	hostname = ""
@@ -825,9 +1016,16 @@ func connectorExited(myGen int) {
 		// resurrect, and state() tells stopped from idle
 		// via started, not via a retained hostname.
 		clearHostState()
-		restoreStdioIfGen(myGen)
-		releaseConnectorSingleton(myGen)
 	}
+	// Restore/release are generation-tagged and safe for a
+	// superseded generation too: after a restart-in-place
+	// timeout the gen has already bumped, and gating these
+	// on current orphaned the redirect and the singleton
+	// permanently (hunt8 team06 P2-1). A newer start that
+	// took the descriptors/lock over re-tagged both, so
+	// the old gen's restore/release are no-ops there.
+	restoreStdioIfGen(myGen)
+	releaseConnectorSingleton(myGen)
 }
 
 // --- cross-copy connector singleton -----------------------------------
@@ -858,12 +1056,21 @@ var (
 	singletonDir string
 )
 
+// noteSingletonDegraded surfaces a singleton degradation in
+// cf_lasterr: the old shape latched singletonBroken forever
+// with no log or state anywhere, so the double-connector
+// behaviour it exists to prevent silently regressed
+// (hunt8 team06 P3-8). Degrading still beats refusing the
+// tunnel (survival first); being invisible does not.
+func noteSingletonDegraded(err error) {
+	errMu.Lock()
+	lastErr = "connector singleton unavailable: " + err.Error()
+	errMu.Unlock()
+}
+
 func connectorSingletonFd() (int, bool) {
 	singletonMu.Lock()
 	defer singletonMu.Unlock()
-	if singletonBroken {
-		return -1, false
-	}
 	if singletonFd >= 0 {
 		return singletonFd, true
 	}
@@ -876,9 +1083,16 @@ func connectorSingletonFd() (int, bool) {
 	}
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		// Not latched: the directory may appear later
+		// (state dir created after first start), and a
+		// permanent degrade for a transient open
+		// failure is exactly the silent regression
+		// above. Retry on the next start.
 		singletonBroken = true
+		noteSingletonDegraded(err)
 		return -1, false
 	}
+	singletonBroken = false
 	singletonFd = fd
 	return fd, true
 }
@@ -904,6 +1118,7 @@ func acquireConnectorSingleton(myGen int, deadline time.Time, stopLatched func()
 			return true
 		}
 		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+			noteSingletonDegraded(err)
 			return true // degraded, see above
 		}
 		if stopLatched() || time.Now().After(deadline) {
@@ -973,7 +1188,31 @@ func redirectStdioToPipe(myGen int) func() {
 // previously looked like full capture: captureFailed stayed
 // false, the fixed-hostname fallback never armed, and
 // connector output leaked to the console.
+// ensureStdioFds opens /dev/null placeholders for any of
+// fd 0/1/2 closed at exec (hunt8 team06 P3-6): otherwise
+// os.Pipe lands on fd 1 or 2, Dup(1/2) copies the pipe's
+// read end as the "saved console", and restore puts a pipe
+// read end back as stdout -- console forwarding then fails
+// forever. Panel hosts always provide stdio; this is the
+// latent shape, closed cheaply.
+func ensureStdioFds() {
+	for _, fd := range []int{0, 1, 2} {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err == nil {
+			continue
+		}
+		flags := unix.O_WRONLY
+		if fd == 0 {
+			flags = unix.O_RDONLY
+		}
+		// Open returns the lowest free fd, which is the
+		// missing stdio slot itself when slots are
+		// filled in order.
+		_, _ = unix.Open("/dev/null", flags, 0)
+	}
+}
+
 func redirectStdioToPipeFull(myGen int) (func(), bool) {
+	ensureStdioFds()
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, false
@@ -1150,11 +1389,17 @@ func forwardDriftlineLine(line string) {
 	if now.Sub(consoleWindow) > time.Minute {
 		consoleWindow, consoleCount = now, 0
 	}
-	consoleCount++
-	if consoleCount > consoleForwardPerMinute {
+	if consoleCount >= consoleForwardPerMinute {
 		return
 	}
-	writeConsoleLine(consoleFd, []byte(line+"\n"))
+	// Count only lines that actually reached the console:
+	// counting attempts let a full pipe burn the whole
+	// minute's quota on dropped lines, silencing the
+	// console for a minute after it drained (hunt8
+	// team06 P3-5).
+	if writeConsoleLine(consoleFd, []byte(line+"\n")) {
+		consoleCount++
+	}
 }
 
 // writeConsoleLine forwards one line without ever blocking
@@ -1171,13 +1416,25 @@ func forwardDriftlineLine(line string) {
 // takes it whole without blocking; a partial write drops
 // the rest rather than looping.
 func writeConsoleLine(fd int, out []byte) bool {
-	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
-	n, err := unix.Poll(pfd, 0)
-	if err != nil || n == 0 || pfd[0].Revents&unix.POLLOUT == 0 {
-		return false
+	// Poll before every write, including the remainder of
+	// a partial write (tty/signal shapes): each write is
+	// still preceded by a POLLOUT proof, so none can
+	// block, and a torn line is completed when the
+	// console is writable instead of dropped mid-line
+	// (hunt8 team06 P3-5). A non-writable remainder drops.
+	for len(out) > 0 {
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		n, err := unix.Poll(pfd, 0)
+		if err != nil || n == 0 || pfd[0].Revents&unix.POLLOUT == 0 {
+			return false
+		}
+		written, err := unix.Write(fd, out)
+		if err != nil || written <= 0 {
+			return false
+		}
+		out = out[written:]
 	}
-	written, err := unix.Write(fd, out)
-	return err == nil && written == len(out)
+	return true
 }
 
 // Connector log lines this module reacts to, in the pinned client's
@@ -1349,6 +1606,12 @@ func observeConnectorOutput(probe []byte, myGen int, force bool) {
 // however the connector's output is split across reads.
 func drain(pipeR *os.File, myGen int) {
 	const lineCap = 4096
+	// Tail overlap for event probing: 256B lost a
+	// registration whose connIndex= sat further than that
+	// from the marker on one long line (hunt8 team06
+	// P3-7). 8KiB covers any plausible connector line;
+	// replaying complete lines is idempotent.
+	const tailCap = 8192
 	chunk := make([]byte, 32<<10)
 	var line []byte
 	overflow := false
@@ -1362,17 +1625,17 @@ func drain(pipeR *os.File, myGen int) {
 				probe = append(probe[:0], tail...)
 				probe = append(probe, data...)
 				observeConnectorOutput(probe, myGen, false)
-				if len(probe) > 256 {
-					tail = append(tail[:0], probe[len(probe)-256:]...)
+				if len(probe) > tailCap {
+					tail = append(tail[:0], probe[len(probe)-tailCap:]...)
 				} else {
 					tail = append(tail[:0], probe...)
 				}
-			} else if len(data) >= 256 {
-				tail = append(tail[:0], data[len(data)-256:]...)
+			} else if len(data) >= tailCap {
+				tail = append(tail[:0], data[len(data)-tailCap:]...)
 			} else {
 				tail = append(tail, data...)
-				if len(tail) > 256 {
-					tail = append(tail[:0], tail[len(tail)-256:]...)
+				if len(tail) > tailCap {
+					tail = append(tail[:0], tail[len(tail)-tailCap:]...)
 				}
 			}
 			for len(data) > 0 {
@@ -1534,15 +1797,39 @@ func cfStopBeginMode(latch bool) (doneCh chan struct{}, oldGen int, wasRunning, 
 		// Repeat/never-started stop: do not bump gen, or a
 		// still-pending earlier stop would stop reading as
 		// "stopping" (its pending record keys off gen-1).
+		pendingDone := done
 		mu.Unlock()
 		clearHostState()
-		restoreStdioIfGen(oldGen)
+		// Residual redirect from a superseded generation
+		// (restart timeout / latch abort) has a stdio gen
+		// this branch's oldGen no longer matches, so the
+		// gen-tagged restore left the orphan in place
+		// forever (hunt8 team06 P2-1/P3-4). Restore the
+		// residue when nothing is still exiting; arm the
+		// async restore when a previous connector is.
+		if pendingDone != nil && !chanClosed(pendingDone) {
+			stdioMu.Lock()
+			residualGen := g_stdioGen
+			stdioMu.Unlock()
+			if residualGen != 0 {
+				armAsyncRestore(pendingDone, residualGen)
+			}
+		} else {
+			restoreResidualStdio()
+		}
 		releaseConnectorSingleton(oldGen)
 		return nil, oldGen, false, true
 	}
 	quit = nil
 	running = false
-	started = false
+	if latch {
+		started = false
+	}
+	// Internal restart-in-place stop keeps started: the
+	// connector was asked for and a replacement is coming;
+	// clearing it made a restart timeout report "idle"
+	// (never asked) instead of "stopped" (hunt8 team06
+	// P3-4).
 	gen++
 	doneCh = done
 	if wasRunning && doneCh != nil {
@@ -1588,9 +1875,69 @@ func clearStopPending(doneCh chan struct{}, oldGen int) {
 // installing its own). The timeout is the caller's choice --
 // 0 polls -- which is what makes the stop interruptible for
 // lock-holding callers instead of a fixed inline stall.
+func chanClosed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// armAsyncRestore arms the gen-tagged stdio/singleton
+// restore for a connector generation still exiting,
+// deduped per generation. Shared by cf_stop's slow-exit
+// path, start's restart-in-place timeout, and the
+// residual-redirect cleanup in cfStopBeginMode -- the
+// shapes that used to orphan both (hunt8 team06 P2-1).
+func armAsyncRestore(doneCh chan struct{}, gen int) {
+	if doneCh == nil || gen == 0 {
+		return
+	}
+	mu.Lock()
+	arm := stopRestoreArmedGen != gen
+	if arm {
+		stopRestoreArmedGen = gen
+	}
+	mu.Unlock()
+	if arm {
+		go func() {
+			<-doneCh
+			clearStopPending(doneCh, gen)
+			restoreStdioIfGen(gen)
+			releaseConnectorSingleton(gen)
+		}()
+	}
+}
+
+// restoreResidualStdio restores a leftover redirect whose
+// generation no longer matches the current gen, but only
+// when no other copy holds the singleton: restoring our
+// saved descriptors over another copy's live redirect
+// would put its connector output on the console. Acquiring
+// the flock (same-fd re-entry succeeds for our own hold)
+// proves no other copy is mid-connector; the sentinel gen
+// -1 cannot collide with a real generation.
+func restoreResidualStdio() {
+	stdioMu.Lock()
+	hasResidual := g_restoreStdio != nil
+	stdioMu.Unlock()
+	if !hasResidual {
+		return
+	}
+	if !acquireConnectorSingleton(-1, time.Now(),
+		func() bool { return false }) {
+		return // another copy owns the connector now
+	}
+	stdioMu.Lock()
+	restoreStdioLocked()
+	stdioMu.Unlock()
+	releaseConnectorSingleton(-1)
+}
+
 func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int {
 	if doneCh == nil {
-		restoreStdioIfGen(oldGen)
+		restoreResidualStdio()
 		releaseConnectorSingleton(oldGen)
 		return 0
 	}
@@ -1606,20 +1953,7 @@ func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int 
 	// leaves. An unconditional timer restore put fd 1/2 back
 	// while a still-running connector kept writing -- its
 	// shutdown output landed on the real console.
-	mu.Lock()
-	arm := stopRestoreArmedGen != oldGen
-	if arm {
-		stopRestoreArmedGen = oldGen
-	}
-	mu.Unlock()
-	if arm {
-		go func() {
-			<-doneCh
-			clearStopPending(doneCh, oldGen)
-			restoreStdioIfGen(oldGen)
-			releaseConnectorSingleton(oldGen)
-		}()
-	}
+	armAsyncRestore(doneCh, oldGen)
 	return 2
 }
 

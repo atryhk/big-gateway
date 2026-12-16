@@ -21,8 +21,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"runtime"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -101,7 +101,7 @@ static void *serve(void *arg){
   listen(s,16);
   for(;;){ int c=accept(s,NULL,NULL); if(c<0) continue;
     char buf[1024]; recv(c,buf,sizeof buf,0);
-    const char *r="HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"engine\":\"ok\"}";
+    const char *r="HTTP/1.0 200 OK\r\nContent-Length: 31\r\n\r\n{\"game\":\"driftline\",\"engine\":1}";
     send(c,r,strlen(r),0); close(c); }
   return NULL;
 }

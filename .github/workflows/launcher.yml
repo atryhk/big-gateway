@@ -32,6 +32,7 @@ on:
       - 'tools/shadow_ledger.py'
       - 'tools/golden/**'
       - 'tools/release_freshness.py'
+      - 'tools/tracked_manifest.txt'
       - '.github/workflows/**'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
@@ -56,6 +57,7 @@ on:
       - 'tools/shadow_ledger.py'
       - 'tools/golden/**'
       - 'tools/release_freshness.py'
+      - 'tools/tracked_manifest.txt'
       - '.github/workflows/**'
       - '!tools/check_assets.py'
       - '!tools/check_disk_secrets.py'
@@ -180,10 +182,15 @@ jobs:
           python3 tools/check_workflow_secrets.py
           python3 tools/check_dependency_pins.py
           python3 tools/check_source_credentials.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files tools.test_check_console_plain
 
       - name: Probe face checklist (fallback routes/assets)
-        run: python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden && python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher
+        run: |
+          set -euo pipefail
+          python3 tools/check_probe_face.py
+          python3 tools/shadow_ledger.py --golden
+          python3 tools/check_console_plain.py
+          python3 -m unittest tools.test_shadow_ledger tools.test_check_thin_launcher
 
       - name: Every check script is called somewhere
         # M8 already happened once: eight product checks were listed in the
@@ -192,7 +199,10 @@ jobs:
         # tools/check_*.js and fails if any of them is not actually invoked
         # in main.yml or launcher.yml. A new check script that is not wired
         # into a step fails here instead of rotting. Stdlib only, no pip.
-        run: python3 tools/check_tracked_files.py && python3 tools/ci_check_coverage.py
+        run: |
+          set -euo pipefail
+          python3 tools/check_tracked_files.py
+          python3 tools/ci_check_coverage.py
 
   release:
     name: Publish launcher bundle
@@ -209,7 +219,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
-      # 与 main.yml release 同组互斥（同抢 latest）。
+      # 与 main.yml release 分组并行（资产名不交叠，
+      # create 竞态有兜底）；组名独占防外部抢占。
       group: latest-release-launcher
       cancel-in-progress: false
     steps:

@@ -1207,16 +1207,10 @@ function galleryPNG(item) {
 function galleryPage(page) {
   const pages = Math.ceil(GALLERY_ITEMS.length / 6);
   page = Math.min(Math.max(page || 1, 1), pages);
-  // Cold total stays honest: sum only already-drawn pictures and
-  // omit the grand total until the library is fully cached; the
-  // first view used to draw all twelve just to print it.
-  const cached = GALLERY_ITEMS.filter((it) => galleryCache[it[0]]);
-  const totalLine = cached.length === GALLERY_ITEMS.length
-    ? '<p>' + GALLERY_ITEMS.length + ' pictures, ' +
-      cached.reduce((n, it) => n + galleryCache[it[0]].length, 0) +
-      ' bytes in total. Page ' + page + ' of ' + pages + '.</p>'
-    : '<p>' + GALLERY_ITEMS.length + ' pictures. Page ' + page +
-      ' of ' + pages + '.</p>';
+  // Catalogue-constant total, cold or warm (measured sum).
+  const totalLine = '<p>' + GALLERY_ITEMS.length +
+    ' pictures, 346657 bytes in total. Page ' + page +
+    ' of ' + pages + '.</p>';
   let out = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
     '<title>Driftline gallery</title>' +
     '<link rel="stylesheet" href="/assets/game.css">' +

@@ -100,3 +100,55 @@ jobs:
                 fh.write(body)
             self.assertEqual(called_scripts(tmp),
                              {"check_assets.py"})
+
+
+class Hunt8ExecutionSemanticsTest(unittest.TestCase):
+    def test_chained_and_continuation_swallow(self):
+        for run in ("python3 tools/check_x.py && true || true\n",
+                    "python3 tools/check_x.py && echo ok || echo f\n",
+                    "python3 tools/check_x.py \\\n  || true\n",
+                    "python3 tools/check_x.py && true\necho after\n",
+                    "exec true\npython3 tools/check_x.py\n",
+                    "eval 'set +e'\npython3 tools/check_x.py\n",
+                    "set +o errexit\npython3 tools/check_x.py\n",
+                    "python3() { return 0; }\n"
+                    "python3 tools/check_x.py\n",
+                    "trap 'exit 0' ERR\npython3 tools/check_x.py\n",
+                    "f() { python3 tools/check_x.py; }\n",
+                    "f() {\npython3 tools/check_x.py\n}\n",
+                    "while false; do\npython3 tools/check_x.py\ndone\n",
+                    "if ! true; then\npython3 tools/check_x.py\nfi\n",
+                    "if true; then exit 0; fi\n"
+                    "python3 tools/check_x.py\n",
+                    "python3 tools/shadow_ledger.py || true\n"):
+            self.assertEqual(called_in_run(run), set(), run)
+
+    def test_gating_and_disabled_variants(self):
+        from tools.ci_check_coverage import _step_disabled, _step_gating
+        for cond in ("${{  false  }}", "False", "0", "${{ !true }}"):
+            self.assertTrue(_step_disabled({"if": cond}), cond)
+        self.assertTrue(_step_disabled(
+            {"continue-on-error": "${{ true }}"}))
+        # 条件 if 步不计数（push 路径可能跳过）。
+        self.assertFalse(_step_gating(
+            {"if": "github.event_name == 'pull_request'"}))
+        self.assertFalse(_step_gating({"if": "vars.RUN_GATES == 'true'"}))
+        self.assertTrue(_step_gating({}))
+        self.assertTrue(_step_gating({"if": "true"}))
+
+    def test_publish_always_closure_not_counted(self):
+        import os
+        import tempfile
+        from tools.ci_check_coverage import called_scripts
+        body = ("name: x\non: [push]\njobs:\n  gate:\n"
+                "    runs-on: ubuntu-24.04\n    steps:\n"
+                "      - run: python3 tools/check_assets.py\n"
+                "  release:\n    needs: [gate]\n"
+                "    if: always()\n    runs-on: ubuntu-24.04\n"
+                "    steps:\n      - run: echo publish\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "main.yml"), "w") as fh:
+                fh.write(body)
+            self.assertEqual(called_scripts(tmp), set())

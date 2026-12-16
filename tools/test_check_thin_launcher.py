@@ -24,7 +24,8 @@ class TestMemfdWhitelistGate(unittest.TestCase):
                          "signing_policy.json", "publish_pack.py",
                          "measure_lowmem.sh"):
                 shutil.copy(ROOT / "tools" / name, root / "tools" / name)
-            for name in ("console_page.go", "console_text.go"):
+            for name in ("console_page.go", "console_text.go",
+                         "net_verify.go"):
                 shutil.copy(ROOT / name, root / name)
             if mutate_fn is not None:
                 mutate_fn(root)
@@ -110,3 +111,80 @@ class TestHunt7ThinGate(unittest.TestCase):
         self.assertEqual(
             banned,
             set(COMMON_SELF_REPORT) | set(CONSOLE_ONLY_WORDS))
+
+
+class Hunt8AnchorTest(unittest.TestCase):
+    def test_consistent_repo_swap_fails(self):
+        # 四处一致串仓（publish/measure/thin 换别仓）：
+        # net_verify 形态锚不变，必须红。
+        def swap(root):
+            for rel in ("tools/publish_pack.py",
+                        "tools/measure_lowmem.sh",
+                        "launcher/python/thin/app.py",
+                        "launcher/node/thin/index.js"):
+                path = root / rel
+                text = path.read_text(encoding="utf-8")
+                text = text.replace("edge-kit-heying", "edge-kit")
+                text = text.replace("edge-kit-xl", "edge-kit")
+                if "atryhk/edge-kit" in text:
+                    # 小影本仓即 edge-kit：串到 xl 模拟一致串仓。
+                    import re as _re
+                    anchor = (root / "net_verify.go").read_text()
+                    if "driftline-release-128mb" in anchor:
+                        text = text.replace(
+                            "atryhk/edge-kit", "atryhk/edge-kit-xl")
+                        text = text.replace(
+                            "driftline-release-128mb",
+                            "driftline-release-big")
+                path.write_text(text, encoding="utf-8")
+        proc = TestMemfdWhitelistGate().run_gate(
+            mutate=False, mutate_fn=swap)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  publish_pack repo matches anchor",
+                      proc.stdout)
+
+    def test_classic_b64_swap_fails(self):
+        import base64
+        def swap(root):
+            for rel, tmpl in (
+                    ("launcher/python/classic/app.py", None),
+                    ("launcher/node/classic/index.js", None)):
+                path = root / rel
+                text = path.read_text(encoding="utf-8")
+                # 明文形态（合影）直接换仓；b64 形态换第二段。
+                if "edge-kit-heying" in text:
+                    text = text.replace("edge-kit-heying",
+                                        "edge-kit")
+                else:
+                    other = base64.b64encode(
+                        b"ryhk/edge-kit-xl/main/pykit/assets/lib/"
+                    ).decode()
+                    small = base64.b64encode(
+                        b"ryhk/edge-kit/main/pykit/assets/lib/"
+                    ).decode()
+                    text = text.replace(
+                        "cnloay9lZGdlLWtpdC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
+                        other)
+                    text = text.replace(
+                        "cnloay9lZGdlLWtpdC14bC9tYWluL3B5a2l0L2Fzc2V0cy9saWIv",
+                        small)
+                path.write_text(text, encoding="utf-8")
+        proc = TestMemfdWhitelistGate().run_gate(
+            mutate=False, mutate_fn=swap)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("classic pack url decoded exact repo",
+                      proc.stdout)
+        self.assertIn("FAIL", proc.stdout)
+
+    def test_case_variant_word_fails(self):
+        def inject(root):
+            thin = root / "launcher/python/thin/app.py"
+            thin.write_text(
+                thin.read_text(encoding="utf-8")
+                + "\n# Decoy DECOY Cover Only\n",
+                encoding="utf-8")
+        proc = TestMemfdWhitelistGate().run_gate(
+            mutate=False, mutate_fn=inject)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  python thin has no decoy",
+                      proc.stdout)

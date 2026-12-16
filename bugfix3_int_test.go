@@ -170,9 +170,11 @@ func TestBugfix3IntSourceMarkers(t *testing.T) {
 		return string(raw)
 	}
 	overlay := read("tools/make_overlay.py")
-	if !strings.Contains(overlay, `"UDP_MASK", "HY2_OBFS"`) ||
+	// fix7 C: canonical UDP_MASK only; publish mirrors the
+	// effective gate (alias folded) into it.
+	if !strings.Contains(overlay, `os.Getenv("UDP_MASK")`) ||
 		!strings.Contains(overlay, "publishUDPGameGateEnv") {
-		t.Fatal("overlay gate does not read HY2_OBFS/settings口径")
+		t.Fatal("overlay gate does not read canonical UDP_MASK/settings口径")
 	}
 	reachAdmin := read("reach_admin.go")
 	if strings.Count(reachAdmin, "adminSaveMu.Lock()") < 2 {

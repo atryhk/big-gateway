@@ -101,7 +101,27 @@ func presenceOriginOK(req *requestHead) bool {
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		rest = rest[:i]
 	}
-	return strings.EqualFold(rest, host)
+	// Default ports are the same authority spelled two
+	// ways: Origin https://example.com:443 with Host
+	// example.com (or the reverse, behind a tunnel/proxy
+	// that rewrites Host) used to 400 legitimate presence.
+	scheme := ""
+	if i := strings.Index(origin, "://"); i >= 0 {
+		scheme = strings.ToLower(origin[:i])
+	}
+	stripDefault := func(authority string) string {
+		if scheme == "https" &&
+			strings.HasSuffix(authority, ":443") {
+			return authority[:len(authority)-4]
+		}
+		if scheme == "http" &&
+			strings.HasSuffix(authority, ":80") {
+			return authority[:len(authority)-3]
+		}
+		return authority
+	}
+	return strings.EqualFold(stripDefault(rest),
+		stripDefault(host))
 }
 
 // presenceReserve is the keyless form (each socket its own
@@ -143,6 +163,16 @@ func presenceSocketBudget(connLimit int) int {
 	reserve := connLimit / 4
 	if reserve < 16 {
 		reserve = 16
+	}
+	if reserve > connLimit/2 && connLimit >= 16 {
+		// Small tiers were non-monotonic: limit 23 gave
+		// budget 11 (reserve 12 via the tiny-tier floor
+		// below) while 24 gave 8 (reserve 16) -- one more
+		// connection slot, three fewer presence seats.
+		// Capping the reserve at half the ceiling keeps
+		// budget monotonic and still leaves at least half
+		// for relay/HTTP at every tier.
+		reserve = connLimit / 2
 	}
 	budget := connLimit - reserve
 	if budget < 8 {
@@ -219,7 +249,12 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 				return false
 			}
 		} else if st.presenceIPKeys[ipKey][key] == 0 &&
+			st.presenceKeys[key] == 0 &&
 			len(st.presenceIPKeys[ipKey]) >= presenceMaxDistinctPerIP {
+			// A tab of a key already present from another
+			// address (IP rotation / dual-stack) adds no
+			// pilot; it used to be refused by the new
+			// address's distinct cap anyway.
 			return false
 		}
 	}
@@ -233,31 +268,71 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 		return false
 	}
 	already := key != "" && st.presenceKeys[key] > 0
+	ownSession := false
+	if !already && key != "" {
+		// Own lobby session already occupies a pilot slot;
+		// the socket adds none, so the admission count
+		// below must not refuse it. The distinct-presence
+		// room cap still applies: exempting it let a table
+		// of forged sessions each open a socket past the
+		// room cap (bugfix5 pin).
+		if seen, ok := st.sessions[key]; ok &&
+			time.Since(seen) <= driftlineSessionTTL {
+			ownSession = true
+		}
+	}
 	if !already {
-		// A new distinct presence pilot -- including the
-		// "already" shape where a (possibly forged) lobby
-		// session exists but no socket does -- is bounded by
-		// the room itself. That branch used to skip every
-		// capacity check, so a table of forged sessions each
-		// opened a socket past the room cap. Tabs of a key
-		// already present stay exempt: they add no pilot.
+		// A new distinct presence pilot is bounded by the
+		// room itself. Tabs of a key already present stay
+		// exempt: they add no pilot.
 		if len(st.presenceKeys)+st.presenceAnon >=
 			driftlineCapacity {
 			return false
 		}
 	}
-	if !already && key != "" {
-		// Own lobby session already occupies a pilot slot; the
-		// socket adds none, so a full room must not refuse it
-		// (the distinct-pilot cap above still applies).
-		if seen, ok := st.sessions[key]; ok &&
-			time.Since(seen) <= driftlineSessionTTL {
-			already = true
-		}
-	}
-	if !already && st.countForAdmissionLocked(time.Now()) >=
-		driftlineCapacity-relayReserveSlots {
+	if !already && !ownSession &&
+		st.countForAdmissionLocked(time.Now()) >=
+			driftlineCapacity-relayReserveSlots {
 		return false
+	}
+	if !already && !ownSession && ipKey != "" {
+		// Distinct-creation rate per address, the same
+		// 8/min the homepage charges (homeSessionDistinct
+		// PerIP): the concurrent distinct cap alone was
+		// walked around sequentially -- join, leave,
+		// rejoin under a fresh cookie, each round leaving
+		// a 45 s session, until one address held the whole
+		// non-reserve room and legitimate newcomers were
+		// refused. A browser that loaded the page first
+		// holds a live session and is exempt above, so
+		// this never double-charges the normal join; only
+		// socket-first distinct pilots pay, exactly the
+		// forged-cookie shape. NAT取舍同主页: past 8 new
+		// socket-first pilots a minute behind one address,
+		// presence waits for the window; page/status serve.
+		now := time.Now()
+		if st.presenceHits == nil {
+			st.presenceHits = map[string][]time.Time{}
+		}
+		hits := st.presenceHits[ipKey][:0]
+		for _, at := range st.presenceHits[ipKey] {
+			if now.Sub(at) < time.Minute {
+				hits = append(hits, at)
+			}
+		}
+		if len(hits) >= presenceMaxDistinctPerIP {
+			st.presenceHits[ipKey] = hits
+			return false
+		}
+		st.presenceHits[ipKey] = append(hits, now)
+		if len(st.presenceHits) > 1024 {
+			for k, v := range st.presenceHits {
+				if len(v) == 0 ||
+					now.Sub(v[len(v)-1]) >= time.Minute {
+					delete(st.presenceHits, k)
+				}
+			}
+		}
 	}
 	st.joinedSockets++
 	if key == "" {
@@ -345,6 +420,24 @@ func wsAcceptKey(key string) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
+// firstValidWSToken returns the first subprotocol token
+// that is a plain token: only the first used to be looked
+// at, so an invalid first entry suppressed a valid second
+// and subprotocol-requiring clients failed the handshake.
+func firstValidWSToken(header string) string {
+	for _, tok := range strings.Split(header, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok != "" && strings.IndexFunc(tok, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' ||
+				strings.ContainsRune("!#$%&'*+-.^_`|~", r))
+		}) < 0 {
+			return tok
+		}
+	}
+	return ""
+}
+
 // servePresenceWS completes the upgrade and holds the socket silent:
 // join/telemetry frames are read and discarded, ping is answered with
 // pong, close is echoed once. Malformed handshakes get the game's own
@@ -416,8 +509,8 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	// Echo the first requested subprotocol when it is a plain
 	// token: a client that asked for one fails the handshake in
 	// the browser if the server selects none.
-	if proto := strings.TrimSpace(
-		strings.Split(req.headers["sec-websocket-protocol"], ",")[0]); proto != "" &&
+	if proto := firstValidWSToken(
+		req.headers["sec-websocket-protocol"]); proto != "" &&
 		strings.IndexFunc(proto, func(r rune) bool {
 			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
 				r >= '0' && r <= '9' ||
@@ -489,7 +582,15 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 				// letting the session expire under a live
 				// socket and the count fall back to max().
 				if skey != "" {
-					st.touchSession(skey, true)
+					// Refresh-only: a creating touch
+					// revived an address session the
+					// cookie handover had retired,
+					// counting one browser as two
+					// pilots for the socket's life.
+					// The 30 s ping lands inside the
+					// 45 s TTL, so a live session
+					// never lapses under its socket.
+					st.touchSession(skey, false)
 				}
 				writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
@@ -511,11 +612,9 @@ func (s *runtimeState) servePresenceWS(conn net.Conn, br *bufio.Reader, bw *bufi
 	var frameLimit wsFrameLimiter
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(presenceWSIdle))
-		opcode, payload, fin, err := readWSFrameFin(br)
+		opcode, payload, fin, err :=
+			readWSFrameFinLimited(br, &frameLimit)
 		if err != nil {
-			return
-		}
-		if !frameLimit.allow(time.Now()) {
 			return
 		}
 		// Fragmentation state machine: a continuation without a
@@ -568,6 +667,17 @@ func readWSFrame(br *bufio.Reader) (int, []byte, error) {
 // or oversized control frames, 1-byte close payloads and
 // reserved close codes are all rejected.
 func readWSFrameFin(br *bufio.Reader) (int, []byte, bool, error) {
+	return readWSFrameFinLimited(br, nil)
+}
+
+// readWSFrameFinLimited charges the frame limiter after the
+// header (length known, frame shape validated) but before
+// the payload is allocated, read and unmasked: charging
+// after the whole 64 KiB frame was processed let a burst
+// spend the full allocation+unmask cost per frame before
+// the socket was ended.
+func readWSFrameFinLimited(br *bufio.Reader,
+	limit *wsFrameLimiter) (int, []byte, bool, error) {
 	var head [2]byte
 	if _, err := io.ReadFull(br, head[:]); err != nil {
 		return 0, nil, false, err
@@ -611,6 +721,9 @@ func readWSFrameFin(br *bufio.Reader) (int, []byte, bool, error) {
 	if !masked || rsv != 0 || length < 0 || length > 64<<10 ||
 		(opcode >= 8 && (!fin || length > 125)) ||
 		(opcode == 8 && length == 1) {
+		return 0, nil, false, io.ErrUnexpectedEOF
+	}
+	if limit != nil && !limit.allow(time.Now()) {
 		return 0, nil, false, io.ErrUnexpectedEOF
 	}
 	var mask [4]byte

@@ -48,6 +48,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -91,6 +92,15 @@ const (
 	// many-source flood from filling the table and locking
 	// legitimate new sources out for the window.
 	udpGameRateGlobal = 500
+	// udpGameProcessGlobal bounds DLG1-shaped packets that
+	// enter handler processing at all (gate check included),
+	// per window. The reply limiter alone left the gate-off
+	// path unbounded: every diverted packet paid two getEnv
+	// lookups inside the QUIC read loop and never reached the
+	// limiter. Twice the reply cap leaves room for the
+	// gate/limiter/classify sequence of legitimate packets
+	// while a flood is dropped by one atomic increment.
+	udpGameProcessGlobal = 1000
 )
 
 // udpGameEnabled reports whether the responder may answer at all:
@@ -228,6 +238,27 @@ type udpGameRateLimiter struct {
 	window time.Time
 	counts map[string]int
 	total  int
+	// procWindow/procCount are the lock-free processing
+	// budget (see udpGameProcessGlobal): window start as
+	// UnixNano, count of DLG1-shaped packets admitted to
+	// processing in it.
+	procWindow atomic.Int64
+	procCount  atomic.Int64
+}
+
+// processAllow is the cheap front gate: one atomic increment
+// per DLG1-shaped packet, no lock, no address parsing, no
+// settings lookup. Past the budget the packet is dropped
+// before any of that work happens, gate on or off.
+func (r *udpGameRateLimiter) processAllow(now time.Time) bool {
+	win := now.UnixNano()
+	start := r.procWindow.Load()
+	if win-start >= int64(udpGameRateWindow) {
+		if r.procWindow.CompareAndSwap(start, win) {
+			r.procCount.Store(0)
+		}
+	}
+	return r.procCount.Add(1) <= udpGameProcessGlobal
 }
 
 func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
@@ -267,14 +298,25 @@ func (s *runtimeState) handleUDPGamePacket(pkt []byte, addr net.Addr) []byte {
 // handleUDPGamePacketGate: standalone=true is the HY2-off listener,
 // where obfuscation has no object and must not silence the game.
 func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standalone bool) []byte {
-	// Cheap shape first, then the rate limiter, then the
-	// expensive classification: this runs inside the QUIC
-	// read loop, and classifying before limiting let a
-	// bad-CRC DLG1 flood burn a core at line rate while the
-	// limiter counted nothing. The limiter now bounds
+	// Cheap shape first, then the lock-free processing
+	// budget, then the reply limiter, then the gate check,
+	// then classification: this runs inside the QUIC read
+	// loop, and every stage before the budgets used to be
+	// paid per packet at line rate -- classifying before
+	// limiting let a bad-CRC flood burn a core while the
+	// limiter counted nothing, and checking the gate (two
+	// getEnv lookups) before the limiter left the gate-off
+	// path entirely unbounded. Both budgets now bound
 	// diverted-packet *processing*, not only replies.
 	if len(pkt) < udpGameMinRequest || len(pkt) > udpGameMaxRequest ||
 		string(pkt[0:4]) != udpGameMagic || pkt[4] != udpGameVersion {
+		return nil
+	}
+	now := time.Now()
+	if !udpGameLimiter.processAllow(now) {
+		return nil
+	}
+	if addr != nil && !udpGameLimiter.allow(addr, now) {
 		return nil
 	}
 	if standalone {
@@ -282,10 +324,6 @@ func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standa
 			return nil
 		}
 	} else if !s.udpGameEnabled() {
-		return nil
-	}
-	now := time.Now()
-	if addr != nil && !udpGameLimiter.allow(addr, now) {
 		return nil
 	}
 	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)

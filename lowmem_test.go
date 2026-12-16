@@ -322,7 +322,7 @@ func TestPerIPConnLimit(t *testing.T) {
 		global int // 0 = 无信号量
 		want   int
 	}{
-		{0, 32}, {48, 24}, {24, 12}, {16, 8}, {12, 8}, {256, 32}, {64, 32},
+		{0, 32}, {48, 24}, {24, 12}, {16, 8}, {12, 6}, {256, 32}, {64, 32}, // fix7 C small-tier half
 	}
 	for _, c := range cases {
 		s := &runtimeState{}

@@ -195,6 +195,21 @@ type runtimeState struct {
 	// read a newer claim's cleared/overwritten error.
 	booting bool
 	boot    *bootWait
+	// connectorLoopMu serialises connectorLoop entry+life
+	// across generations (hunt8 team19 P2-1): the loop's
+	// entry claims loopGen and clears the stopped latch,
+	// so a previous generation's goroutine scheduled late
+	// -- after rt1+rt0 -- used to become "current", exit
+	// on its closed stopCh, and latch stopped over the
+	// new generation forever. runConnectorLoop holds
+	// this for the loop's whole life and re-checks its
+	// generation before entering, so a stale wrapper
+	// never enters at all.
+	connectorLoopMu sync.Mutex
+	// reachLatchGen is the generation that last set or
+	// cleared the reach stopped latch, guarded by the
+	// reach mutex (see latchReachStopped/clearReachStopped).
+	reachLatchGen uint64
 	// homeSessHits bounds distinct homepage session
 	// creations per client address (see admitHomeSession).
 	homeSessMu   sync.Mutex
@@ -212,19 +227,27 @@ type runtimeState struct {
 	// global bucket, so one address holding silent overflow
 	// connections could fill it and lock the tunnel's
 	// loopback rescue out while connSem sat mostly empty.
-	overflowLive       map[string]int
-	connLive           map[string]*ipLiveConn
-	connLiveMu         sync.Mutex
-	connLiveGC         time.Time
-	tgWatcherRunning   bool
-	tgWatcherStop      <-chan struct{}
-	tgStepMu           sync.Mutex
-	tgSent             bool
-	tgSentSig          string
-	tgForceNotify      bool
-	tgForceAt          time.Time
-	tgPartSig          string
-	tgPartDone         int
+	overflowLive     map[string]int
+	connLive         map[string]*ipLiveConn
+	connLiveMu       sync.Mutex
+	connLiveGC       time.Time
+	tgWatcherRunning bool
+	tgWatcherStop    <-chan struct{}
+	tgStepMu         sync.Mutex
+	tgSent           bool
+	tgSentSig        string
+	tgForceNotify    bool
+	tgForceAt        time.Time
+	tgPartSig        string
+	tgPartDone       int
+	// tgLastSentAt/tgRecentSigs/tgRestartHoldUntil live on
+	// the runtime, not the watcher: an rt1->rt0 watcher
+	// rebuild in the same process used to lose the repeat
+	// window and re-send a card delivered minutes earlier.
+	// Guarded by tgStepMu (only tgNotifyStep touches them).
+	tgLastSentAt       time.Time
+	tgRecentSigs       map[string]time.Time
+	tgRestartHoldUntil time.Time
 	tgWake             chan struct{}
 	honeypotMu         sync.Mutex
 	portAllocated      bool
@@ -1070,7 +1093,10 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 				switch k {
 				case "ADMIN_PASSWORD_HASH", "RELAY_CONSOLE",
 					"NOTIFY_CONSOLE", "ACCESS_TOKEN_ROTATED",
-					"ACCESS_TOKEN_BURNED", "ACCESS_TOKEN_PANEL_FP":
+					"ACCESS_TOKEN_BURNED", "ACCESS_TOKEN_PANEL_FP",
+					"NOTIFY_LAST_SIG", "NOTIFY_LAST_AT",
+					"NOTIFY_LAST_TEMP", "NOTIFY_PART_SIG",
+					"NOTIFY_PART_DONE":
 					continue
 				}
 				// Console-owned families: once the marker is in
@@ -1544,15 +1570,24 @@ func (s *runtimeState) initConfig() error {
 //     still serves nodes while no identity bricks them.
 //
 // Stock migration, declared: a disk value equal to a legacy
-// derivation for the current address/host is rotated once
-// to the minted value and persisted. The server never
-// bricks -- it boots and publishes a fresh subscription --
-// but already-imported clients carry the old UUID (HY2
-// password included) and must re-import once, the same
-// one-time cost the obfs-password re-derivation charged. A
-// legacy value derived from an address the deployment no
-// longer has cannot be recognised and is kept; setting an
-// env UUID forces rotation there.
+// derivation for any address/host still visible to this
+// deployment (current primary, shadowed alloc candidates,
+// spelling variants, the constant host seed -- see
+// legacySeedCandidates) is rotated once to the minted value
+// and persisted, case-insensitively: clients parse UUIDs
+// case-insensitively, so an upper-case copy of the legacy
+// value is the same predictable HY2 password (hunt8
+// team05/team20). The server never bricks -- it boots and
+// publishes a fresh subscription -- but already-imported
+// clients carry the old UUID (HY2 password included) and
+// must re-import once, the same one-time cost the
+// obfs-password re-derivation charged. A legacy value
+// derived from an address the deployment no longer has at
+// all cannot be recognised and is kept. An explicit env
+// value is still the operator's decision and is kept, but
+// reviving a legacy value that way is warned loudly on
+// every boot instead of silently undoing the rotation; the
+// disk copy it writes rotates once the env value is removed.
 func (s *runtimeState) resolveStableUUID() string {
 	idPath := s.statePath("machine.id")
 
@@ -1569,6 +1604,17 @@ func (s *runtimeState) resolveStableUUID() string {
 			if !isValidUUIDv4(v) {
 				debugf("ignoring %s: not a v4 UUID, falling back", k)
 				continue
+			}
+			if s.isLegacyPredictableUUID(v) {
+				// Operator value kept (declared tradeoff),
+				// never silently: this exact value is
+				// recomputable from the public address, and
+				// pasting the pre-rotation UUID back to
+				// avoid re-importing clients is the natural
+				// way the rotation gets undone (hunt8
+				// team20 P2-3). The value itself is not
+				// logged.
+				operatorWarnf("configured node identity in %s is derivable from the public address; anyone who knows the address can recompute it -- remove %s (or set a random UUID) and re-import the subscription on clients", k, k)
 			}
 			if err := writeSealedState(idPath, []byte(v+"\n")); err != nil {
 				operatorWarnf("identity file could not be written (%v); the configured identity is in use for this run but will not be remembered", err)
@@ -1647,16 +1693,110 @@ func (s *runtimeState) legacyIdentitySeed() string {
 
 // isLegacyPredictableUUID reports whether txt is a value the
 // old unsalted derivation would have produced for this
-// deployment (address spelling case aside for hostnames).
+// deployment. Comparison is case-insensitive (an upper-case
+// copy pasted from a client export is the same identity to
+// every client), and the seed set is every candidate the
+// old code could have used that is still visible -- not
+// just today's primary address (hunt8 team05 P2-3 /
+// team20 P2-3).
 func (s *runtimeState) isLegacyPredictableUUID(txt string) bool {
-	seed := s.legacyIdentitySeed()
-	if txt == uuidFromSeed(seed) {
-		return true
-	}
-	if lowered := strings.ToLower(seed); lowered != seed {
-		return txt == uuidFromSeed(lowered)
+	lowered := strings.ToLower(strings.TrimSpace(txt))
+	for _, seed := range s.legacySeedCandidates() {
+		if lowered == uuidFromSeed(seed) {
+			return true
+		}
 	}
 	return false
+}
+
+// legacySeedCandidates enumerates every seed the pre-fix
+// derivation could have minted from inputs still visible:
+// the current seed, every alloc-candidate env spelling
+// (shadowed candidates included -- the minting address may
+// still be in env behind a higher-priority one), NODE_HOST,
+// local interface addresses, address spelling variants
+// (case, trailing dot, IPv6 compressed/expanded), and the
+// host-seed family including the constant
+// host|app-runtime-stable-seed stock value (same on every
+// deployment that ever minted without machine-id/hostname).
+func (s *runtimeState) legacySeedCandidates() []string {
+	seen := map[string]bool{}
+	var out []string
+	var add func(seed string)
+	add = func(seed string) {
+		if seed == "" || seen[seed] {
+			return
+		}
+		seen[seed] = true
+		out = append(out, seed)
+		if lowered := strings.ToLower(seed); lowered != seed {
+			add(lowered)
+		}
+	}
+	add(s.legacyIdentitySeed())
+	add("host|app-runtime-stable-seed")
+
+	addAddress := func(raw string) {
+		v := cleanAllocCandidate(raw)
+		if v == "" {
+			return
+		}
+		variants := []string{v, strings.TrimSuffix(v, "."),
+			strings.TrimSuffix(v, ".") + "."}
+		if ip := net.ParseIP(strings.TrimSuffix(v, ".")); ip != nil {
+			variants = append(variants, ip.String())
+			if ip.To4() == nil {
+				// Expanded IPv6 spelling.
+				parts := make([]string, 8)
+				b := ip.To16()
+				for i := 0; i < 8; i++ {
+					parts[i] = fmt.Sprintf("%04x",
+						uint16(b[2*i])<<8|uint16(b[2*i+1]))
+				}
+				variants = append(variants, strings.Join(parts, ":"))
+			}
+		}
+		for _, variant := range variants {
+			add("ip|" + variant)
+		}
+	}
+	for _, k := range allocCandidateKeys {
+		addAddress(s.getEnv(k, ""))
+	}
+	addAddress(s.getEnv("NODE_HOST", ""))
+	if ip := s.primaryIP(); ip != "" {
+		addAddress(ip)
+	}
+	for _, addr := range localAddrs() {
+		addAddress(addr)
+	}
+
+	// Host-seed family: machine-id and/or hostname in every
+	// combination the old join could produce.
+	machineID := ""
+	for _, p := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if b, err := os.ReadFile(p); err == nil {
+			if t := strings.TrimSpace(string(b)); t != "" {
+				machineID = t
+				break
+			}
+		}
+	}
+	host, _ := os.Hostname()
+	for _, parts := range [][]string{
+		{machineID}, {host}, {machineID, host},
+	} {
+		var kept []string
+		for _, part := range parts {
+			if part != "" {
+				kept = append(kept, part)
+			}
+		}
+		if len(kept) > 0 {
+			add("host|" + strings.Join(kept, "|"))
+		}
+	}
+	return out
 }
 
 // mintNodeUUID creates a secret node identity: HMAC of the
@@ -1890,7 +2030,7 @@ func (s *runtimeState) validManualSubPath(p string) bool {
 		"favicon.ico", "robots.txt":
 		return false
 	}
-	for _, wsPath := range reachWSPaths(s) {
+	for _, wsPath := range adminReservedWSPaths(s) {
 		wsFirst := strings.Split(strings.TrimLeft(wsPath, "/"), "/")[0]
 		if first == wsFirst {
 			return false
@@ -1904,9 +2044,10 @@ func (s *runtimeState) validManualSubPath(p string) bool {
 	// Webhook receiver path too (console validation already
 	// checked it; env-direct API_PATH skipped it and could
 	// shadow the receiver route).
-	if hook := reachHookPath(s); hook != "" &&
-		adminPathCollides("/"+p, hook) {
-		return false
+	for _, hook := range adminReservedHookPaths(s) {
+		if adminPathCollides("/"+p, hook) {
+			return false
+		}
 	}
 	return true
 }
@@ -2217,16 +2358,6 @@ func (s *runtimeState) stopChan() <-chan struct{} {
 	return s.stopCh
 }
 
-// abortStart rolls back the bookkeeping done at the top of service_start, so a
-// failed start reports an error and can be retried instead of leaving the
-// process marked "running" with nothing listening.
-func (s *runtimeState) abortStart() {
-	s.mu.RLock()
-	gen := s.runGen
-	s.mu.RUnlock()
-	s.abortStartGen(gen)
-}
-
 // abortStartGen is abortStart scoped to one boot generation
 // (hunt7 team19 P2-1): a stale boot that fails after rt1 and
 // a fresh rt0 claim must not tear down the new generation's
@@ -2250,8 +2381,15 @@ func (s *runtimeState) abortStartGen(gen uint64) bool {
 	s.boxInst = nil
 	ln := s.tcpLn
 	s.tcpLn = nil
+	latchGen := s.runGen
 	s.mu.Unlock()
 
+	// Latch the reach stopped state synchronously, scoped
+	// to the post-abort generation: pending rebuilds and
+	// applyForm must refuse from now, not whenever the
+	// connectorLoop goroutine happens to exit (hunt8
+	// team19 P2-1).
+	s.latchReachStopped(latchGen)
 	if ch != nil {
 		close(ch)
 	}
@@ -2262,6 +2400,73 @@ func (s *runtimeState) abortStartGen(gen uint64) bool {
 		_ = inst.Close()
 	}
 	return true
+}
+
+// latchReachStopped sets the reach stopped latch for
+// generation gen (the runGen after rt1/abort bumped it),
+// unless a newer generation already set or cleared it --
+// a delayed rt1 must not latch over the rt0 that followed
+// it. Bumping loopGen invalidates the old connectorLoop's
+// exit defer, so it cannot re-latch or stop the new
+// generation's heartbeat; the heartbeat is stopped here
+// instead, synchronously with the stop.
+func (s *runtimeState) latchReachStopped(gen uint64) {
+	r := s.reach()
+	r.mu.Lock()
+	if s.reachLatchGen > gen {
+		r.mu.Unlock()
+		return
+	}
+	s.reachLatchGen = gen
+	r.stopped = true
+	r.loopGen++
+	r.mu.Unlock()
+	s.stopUDPHeartbeat()
+}
+
+// clearReachStopped is latchReachStopped's counterpart at
+// the rt0 tail, before applyForm: the boot apply must not
+// be swallowed by the previous generation's latch while
+// the new connectorLoop goroutine is still unscheduled
+// (hunt8 team19 P2-1). Generation-scoped the same way: a
+// stale tail clearing after rt1 latched is refused.
+func (s *runtimeState) clearReachStopped(gen uint64) {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.reachLatchGen > gen {
+		return
+	}
+	s.reachLatchGen = gen
+	r.stopped = false
+	r.loopGen++
+}
+
+// invalidateReachFormCache drops the cached form at boot:
+// currentForm returns the previous generation's cached
+// form when formInit is set, so a profile/env-changing
+// rt1->rt0 built its engine on the old node set until the
+// minute reconcile (hunt8 team19 P2-1). Called after the
+// profile load, before the engine build re-derives it.
+func (s *runtimeState) invalidateReachFormCache() {
+	r := s.reach()
+	r.mu.Lock()
+	r.formInit = false
+	r.mu.Unlock()
+}
+
+// runConnectorLoop is connectorLoop's generation gate
+// (see connectorLoopMu): a wrapper whose generation is
+// no longer current -- delayed past rt1, or past rt1+rt0
+// -- returns without entering, so its entry claim and
+// exit latch can never land on a newer generation.
+func (s *runtimeState) runConnectorLoop(gen uint64, stopCh <-chan struct{}) {
+	s.connectorLoopMu.Lock()
+	defer s.connectorLoopMu.Unlock()
+	if _, ok := s.genCurrent(gen); !ok {
+		return
+	}
+	s.connectorLoop(stopCh)
 }
 
 // claimBoot is rt0's claim gate. Exactly one caller wins the
@@ -2278,23 +2483,43 @@ func (s *runtimeState) abortStartGen(gen uint64) bool {
 type bootWait struct {
 	done chan struct{}
 	err  string
+	// gen is the claim generation that owns this boot;
+	// finishBoot only publishes for its owner.
+	gen uint64
 }
 
 func (s *runtimeState) claimBoot() (gen uint64, wait *bootWait, alreadyRunning bool) {
+	gen, wait, alreadyRunning, _ = s.claimBootRetry()
+	return gen, wait, alreadyRunning
+}
+
+// claimBootRetry is claimBoot plus retryAfterStop: true
+// when the caller arrived while a boot was in flight but
+// rt1 had already stopped it (running cleared, booting
+// latch not yet released by the old boot's finishBoot).
+// That caller asked to start after the stop, so rt0 waits
+// out the old boot and claims again instead of inheriting
+// its "runtime stopped during boot" failure and needing a
+// manual retry (hunt8 team19 P2-4). A caller that arrived
+// before the rt1 gets retryAfterStop=false: the stop was
+// the later intent and must win. The new claim still
+// waits for the old boot body to finish -- two rt0Boot
+// bodies overlapping would race tuneRuntime/profile load.
+func (s *runtimeState) claimBootRetry() (gen uint64, wait *bootWait, alreadyRunning, retryAfterStop bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.booting {
-		return s.runGen, s.boot, false
+		return s.runGen, s.boot, false, !s.running
 	}
 	if s.running {
-		return s.runGen, nil, true
+		return s.runGen, nil, true, false
 	}
 	s.running = true
 	s.booting = true
 	s.runGen++
 	s.stopCh = make(chan struct{})
-	s.boot = &bootWait{done: make(chan struct{})}
-	return s.runGen, nil, false
+	s.boot = &bootWait{done: make(chan struct{}), gen: s.runGen}
+	return s.runGen, nil, false, false
 }
 
 // finishBoot publishes a boot's result to any rt0 waiting on
@@ -2304,14 +2529,16 @@ func (s *runtimeState) claimBoot() (gen uint64, wait *bootWait, alreadyRunning b
 func (s *runtimeState) finishBoot(gen uint64, errStr string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.booting || s.boot == nil {
+	if !s.booting || s.boot == nil || s.boot.gen != gen {
+		// Not the latch owner: a stale or foreign finish
+		// must not clear a newer boot's latch or publish
+		// over its waiters. The gen parameter used to be
+		// explicitly ignored here despite the comment
+		// above claiming generation scope (hunt8 team19
+		// P2-4). rt1/abort bump runGen but not boot.gen,
+		// so the owning boot still finishes normally.
 		return
 	}
-	// The boot that owns the latch is the one whose claim
-	// created s.boot; rt1 bumps runGen without clearing
-	// booting, so ownership is "booting still set", and a
-	// newer claim cannot exist until this latch clears.
-	_ = gen
 	s.boot.err = errStr
 	s.booting = false
 	close(s.boot.done)
@@ -2916,8 +3143,50 @@ func (s *runtimeState) tgNotifyEnabled() bool {
 // cycle in the same process gets a fresh watcher instead of a
 // consumed sync.Once.
 func (s *runtimeState) startTelegramNotify() {
-	stop := s.stopChan()
 	s.mu.Lock()
+	stop := s.stopCh
+	running := s.running
+	s.mu.Unlock()
+	if stop == nil || !running {
+		// No live generation: launching here used to
+		// record tgWatcherStop=nil and spawn a watcher
+		// whose stop channel could never fire -- an
+		// immortal watcher stepping (and sending)
+		// behind a stopped runtime, joined by a second
+		// one next boot (hunt8 team19 P2-3).
+		return
+	}
+	s.startTelegramNotifyStop(stop)
+}
+
+// startTelegramNotifyGen is the rt0-tail form: launch
+// only if gen is still the live generation and stopCh is
+// still its channel, checked under the same lock that
+// records the watcher -- the tail's earlier genCurrent
+// check does not cover an rt1 landing during applyForm.
+func (s *runtimeState) startTelegramNotifyGen(gen uint64, stopCh <-chan struct{}) {
+	if stopCh == nil {
+		return
+	}
+	s.mu.Lock()
+	current := s.running && s.runGen == gen && s.stopCh == stopCh
+	s.mu.Unlock()
+	if !current {
+		return
+	}
+	s.startTelegramNotifyStop(stopCh)
+}
+
+func (s *runtimeState) startTelegramNotifyStop(stop <-chan struct{}) {
+	s.mu.Lock()
+	// Re-check under the recording lock: an rt1 between
+	// the caller's check and here nils stopCh, and
+	// recording a watcher for a dead channel is the
+	// immortal-watcher shape above.
+	if !s.running || s.stopCh != stop {
+		s.mu.Unlock()
+		return
+	}
 	if s.tgWake == nil {
 		s.tgWake = make(chan struct{}, 1)
 	}
@@ -2996,7 +3265,11 @@ func subHasWSNode(sub string) bool {
 // first card being the last word forever.
 type tgNotifyFacts struct {
 	enabled, ready bool
-	sub, sig       string
+	// tempHost: the card carries a temporary quick-tunnel
+	// hostname, which changes on every restart -- the
+	// restart debounce keys on this, not signature equality.
+	tempHost bool
+	sub, sig string
 }
 
 func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
@@ -3016,8 +3289,18 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 	// (any channel protocol; panel-only and WS-off forms publish
 	// no WS entry by design).
 	ready := disabled || hardLinkFailure(s.linkFailure())
+	warming := !disabled && s.linkFailure() == "warming"
+	if warming {
+		// Warming = hostname not confirmed registered yet.
+		// A temporary name in the environ may be classic
+		// residue from the previous run; sending the card
+		// now advertises a possibly-dead tunnel entrance
+		// and the real name then waits out the rate cap.
+		// Wait for the verdict to clear (or warm grace).
+		ready = false
+	}
 	sub := s.refreshSubscription()
-	if !ready && up && host != "" {
+	if !ready && !warming && up && host != "" {
 		f := s.currentForm()
 		ready = !f.runWS || f.role == rolePanelOnly ||
 			f.role == rolePanelHook || subHasWSNode(sub)
@@ -3039,7 +3322,8 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 		}, "\x00")))
 		sig = hex.EncodeToString(sum[:])
 	}
-	return tgNotifyFacts{enabled: true, ready: ready, sub: sub, sig: sig}
+	return tgNotifyFacts{enabled: true, ready: ready,
+		tempHost: isTempRelayHost(host), sub: sub, sig: sig}
 }
 
 // tgWatcherState is the watcher's local bookkeeping across polls.
@@ -3062,15 +3346,9 @@ type tgWatcherState struct {
 	readySig          string
 	warnedEmpty       bool
 	warnedHalf        bool
-	// lastSentAt + recentSigs bound change-card rate: a
-	// flapping signature (tunnel down/up, candidate address
-	// oscillation) used to send a full secret card every
-	// ~40s. Novel cards are at most one per
-	// tgChangeMinInterval; a signature already sent inside
-	// tgRepeatSigWindow is adopted silently instead of
-	// re-sent (the operator already holds that card).
-	lastSentAt time.Time
-	recentSigs map[string]time.Time
+	// The change-card rate clock and repeat window live on
+	// runtimeState (tgLastSentAt/tgRecentSigs) so a watcher
+	// rebuild cannot lose them.
 }
 
 // tgChangeMinInterval is the minimum spacing between
@@ -3087,34 +3365,46 @@ const tgRepeatSigWindow = 30 * time.Minute
 const tgRestartDebounce = 10 * time.Minute
 
 // tgPersistedLastSend reads the sealed-settings record of
-// the last delivered card (NOTIFY_LAST_SIG/NOTIFY_LAST_AT,
-// written on every successful send). Settings-layer only:
-// an environ/profile value must not forge the record.
-func (s *runtimeState) tgPersistedLastSend() (string, time.Time) {
+// the last delivered card (NOTIFY_LAST_SIG/NOTIFY_LAST_AT/
+// NOTIFY_LAST_TEMP, written on every successful send).
+// Settings-layer only: a value that is exactly an environ
+// snapshot / profile / live-environ copy is not the record
+// and must not forge it (profile loading also refuses the
+// names outright).
+func (s *runtimeState) tgPersistedLastSend() (string, time.Time, bool) {
 	s.mu.RLock()
 	sig := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_SIG"])
 	atRaw := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_AT"])
+	temp := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_TEMP"]) == "1"
 	s.mu.RUnlock()
 	sec, err := strconv.ParseInt(atRaw, 10, 64)
 	if sig == "" || err != nil || sec <= 0 {
-		return "", time.Time{}
+		return "", time.Time{}, false
 	}
-	return sig, time.Unix(sec, 0)
+	if s.sourceCopyValue("NOTIFY_LAST_SIG", sig) {
+		return "", time.Time{}, false
+	}
+	return sig, time.Unix(sec, 0), temp
 }
 
 // tgRecordLastSend persists the delivered-card record for
 // the restart debounce. Best-effort: a failed write keeps
 // the in-memory rate limits and is not silent in debug.
-func (s *runtimeState) tgRecordLastSend(sig string, now time.Time) {
+func (s *runtimeState) tgRecordLastSend(sig string, now time.Time, tempHost bool) {
 	s.mu.RLock()
 	baseDir := s.baseDir
 	s.mu.RUnlock()
 	if baseDir == "" {
 		return
 	}
+	temp := ""
+	if tempHost {
+		temp = "1"
+	}
 	if err := s.persistAdminSettings(map[string]string{
-		"NOTIFY_LAST_SIG": sig,
-		"NOTIFY_LAST_AT":  strconv.FormatInt(now.Unix(), 10),
+		"NOTIFY_LAST_SIG":  sig,
+		"NOTIFY_LAST_AT":   strconv.FormatInt(now.Unix(), 10),
+		"NOTIFY_LAST_TEMP": temp,
 	}); err != nil {
 		debugf("telegram last-send record not persisted: %v", err)
 	}
@@ -3184,15 +3474,20 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	w.warnedEmpty = false
 	w.waitingEmptySince = time.Time{}
 	if !force {
-		if w.lastSentAt.IsZero() {
+		if s.tgLastSentAt.IsZero() {
 			// First step of this process: seed the rate
 			// clock from the persisted last send, and
 			// adopt (do not re-send) the same card when
 			// it went out inside the restart debounce --
 			// a crash loop otherwise sends one full card
-			// per boot.
-			if psig, pat := s.tgPersistedLastSend(); !pat.IsZero() && !pat.After(now) {
-				w.lastSentAt = pat
+			// per boot. A future stamp (clock stepped
+			// back across the restart) clamps to now
+			// instead of voiding the debounce.
+			if psig, pat, ptemp := s.tgPersistedLastSend(); !pat.IsZero() {
+				if pat.After(now) {
+					pat = now
+				}
+				s.tgLastSentAt = pat
 				if sentSig == "" && psig == facts.sig &&
 					now.Sub(pat) < tgRestartDebounce {
 					sentSig = facts.sig
@@ -3200,16 +3495,31 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 					s.tgSent = true
 					s.tgSentSig = facts.sig
 					s.mu.Unlock()
-					if w.recentSigs == nil {
-						w.recentSigs = map[string]time.Time{}
+					if s.tgRecentSigs == nil {
+						s.tgRecentSigs = map[string]time.Time{}
 					}
-					w.recentSigs[facts.sig] = pat
+					s.tgRecentSigs[facts.sig] = pat
+				} else if sentSig == "" && (ptemp || facts.tempHost) &&
+					now.Sub(pat) < tgRestartDebounce {
+					// Temporary hostname: every restart
+					// renames it, so signature equality
+					// never hits and the debounce was
+					// dead code in the default form --
+					// one full card per boot. Hold the
+					// first post-restart card until the
+					// debounce window closes; the latest
+					// signature then sends once. Force
+					// (console save) bypasses. Tradeoff,
+					// declared: a legitimate restart's
+					// new-name card can wait up to
+					// tgRestartDebounce.
+					s.tgRestartHoldUntil = pat.Add(tgRestartDebounce)
 				}
 			}
 		}
 		if sentSig != "" && facts.sig != sentSig {
-			if at, ok := w.recentSigs[facts.sig]; ok &&
-				!at.After(now) && now.Sub(at) < tgRepeatSigWindow {
+			if at, ok := s.tgRecentSigs[facts.sig]; ok &&
+				now.Sub(at) < tgRepeatSigWindow {
 				// Flap back to a card already delivered
 				// inside the window (tunnel down/up,
 				// candidate oscillation): adopt it
@@ -3260,14 +3570,22 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			return 10 * time.Second
 		}
 	}
-	if !force && !w.lastSentAt.IsZero() {
+	if !force && now.Before(s.tgRestartHoldUntil) {
+		return s.tgRestartHoldUntil.Sub(now)
+	}
+	if !force && !s.tgLastSentAt.IsZero() {
 		// Change-card rate cap (also across a restart via
 		// the persisted clock): coalesce flapping into at
 		// most one novel card per interval; the latest
 		// signature sends when the window opens. Force
 		// (console save) and the first card are exempt.
-		if elapsed := now.Sub(w.lastSentAt); elapsed >= 0 &&
-			elapsed < tgChangeMinInterval {
+		// A negative elapsed is a clock step backwards:
+		// treat as zero, never as window-expired.
+		elapsed := now.Sub(s.tgLastSentAt)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if elapsed < tgChangeMinInterval {
 			return tgChangeMinInterval - elapsed
 		}
 	}
@@ -3319,23 +3637,24 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	w.waitingEmptySince = time.Time{}
 	w.waitingReadySince = time.Time{}
 	w.readySig = ""
-	w.lastSentAt = now
-	if w.recentSigs == nil {
-		w.recentSigs = map[string]time.Time{}
+	s.tgLastSentAt = now
+	s.tgRestartHoldUntil = time.Time{}
+	if s.tgRecentSigs == nil {
+		s.tgRecentSigs = map[string]time.Time{}
 	}
-	for sig, at := range w.recentSigs {
+	for sig, at := range s.tgRecentSigs {
 		if now.Sub(at) >= tgRepeatSigWindow {
-			delete(w.recentSigs, sig)
+			delete(s.tgRecentSigs, sig)
 		}
 	}
-	w.recentSigs[facts.sig] = now
+	s.tgRecentSigs[facts.sig] = now
 	s.mu.Lock()
 	s.tgSent = true
 	s.tgSentSig = facts.sig
 	s.tgForceNotify = false
 	s.tgForceAt = time.Time{}
 	s.mu.Unlock()
-	s.tgRecordLastSend(facts.sig, now)
+	s.tgRecordLastSend(facts.sig, now, facts.tempHost)
 	logf("INFO", "notify sent")
 	return 30 * time.Second
 }
@@ -3349,6 +3668,35 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 func (s *runtimeState) notifyTelegramWhenReady(stop <-chan struct{}) {
 	w := &tgWatcherState{}
 	for {
+		// A watcher launched before rt1 but first
+		// scheduled after it (or after rt1+rt0) must not
+		// run even one step behind the stopped runtime:
+		// check the stop channel before stepping, not
+		// only in the sleep after it (hunt8 team19
+		// P2-3). A nil stop is the same dead shape.
+		if stop == nil {
+			return
+		}
+		select {
+		case <-stop:
+			s.mu.Lock()
+			superseded := s.tgWatcherStop != stop
+			if !superseded {
+				s.tgWatcherRunning = false
+				s.tgWatcherStop = nil
+			}
+			s.mu.Unlock()
+			if superseded {
+				// This watcher may have consumed the
+				// wake meant for its successor;
+				// hand it back instead of letting
+				// the new watcher sleep out its
+				// delay (up to the 30m cadence).
+				s.wakeTelegramNotify()
+			}
+			return
+		default:
+		}
 		delay := s.tgNotifyStep(w, time.Now(), s.sendTelegramNotification)
 		// Sleep in slices: a long delay (permanent 30m,
 		// retry_after, backoff) must not park a console
@@ -3373,11 +3721,15 @@ func (s *runtimeState) notifyTelegramWhenReady(stop <-chan struct{}) {
 			select {
 			case <-stop:
 				s.mu.Lock()
-				if s.tgWatcherStop == stop {
+				superseded := s.tgWatcherStop != stop
+				if !superseded {
 					s.tgWatcherRunning = false
 					s.tgWatcherStop = nil
 				}
 				s.mu.Unlock()
+				if superseded {
+					s.wakeTelegramNotify()
+				}
 				return
 			case <-wake:
 				remaining = 0
@@ -3556,13 +3908,33 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	if s.tgPartSig == sig && s.tgPartDone > 0 && s.tgPartDone < len(parts) {
 		start = s.tgPartDone
 	}
+	sealedSig := strings.TrimSpace(s.envOverrides["NOTIFY_PART_SIG"])
+	sealedDone := strings.TrimSpace(s.envOverrides["NOTIFY_PART_DONE"])
+	baseDir := s.baseDir
 	s.mu.Unlock()
+	if start == 0 && sealedSig == sig && baseDir != "" &&
+		!s.sourceCopyValue("NOTIFY_PART_SIG", sealedSig) {
+		// Resume across a restart: the sealed record of a
+		// partially-delivered card (part 1 landed, part 2
+		// failed, process died) -- without it part 1
+		// re-sends after every such restart.
+		if done, err := strconv.Atoi(sealedDone); err == nil &&
+			done > 0 && done < len(parts) {
+			start = done
+		}
+	}
 	for i := start; i < len(parts); i++ {
 		if err := s.sendTelegramText(parts[i]); err != nil {
 			s.mu.Lock()
 			s.tgPartSig = sig
 			s.tgPartDone = i
 			s.mu.Unlock()
+			if baseDir != "" && i > 0 {
+				_ = s.persistAdminSettings(map[string]string{
+					"NOTIFY_PART_SIG":  sig,
+					"NOTIFY_PART_DONE": strconv.Itoa(i),
+				})
+			}
 			return err
 		}
 	}
@@ -3570,6 +3942,12 @@ func (s *runtimeState) sendTelegramNotification(subscription string) error {
 	s.tgPartSig = ""
 	s.tgPartDone = 0
 	s.mu.Unlock()
+	if baseDir != "" && sealedSig != "" {
+		_ = s.persistAdminSettings(map[string]string{
+			"NOTIFY_PART_SIG":  "",
+			"NOTIFY_PART_DONE": "",
+		})
+	}
 	return nil
 }
 
@@ -3799,11 +4177,28 @@ func (s *runtimeState) sendTelegramText(body string) error {
 			te := &tgSendError{msg: fmt.Sprintf("telegram HTTP %d", code)}
 			if verdict.Parameters.RetryAfter > 0 {
 				te.retryAfter = time.Duration(verdict.Parameters.RetryAfter) * time.Second
-			} else if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+			} else if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
 				// 503/429 from a self-hosted NOTIFY_API
 				// proxy carries the delay in the header,
-				// not Telegram's JSON parameters.
-				te.retryAfter = time.Duration(secs) * time.Second
+				// not Telegram's JSON parameters -- in
+				// delta-seconds or HTTP-date form.
+				if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+					te.retryAfter = time.Duration(secs) * time.Second
+				} else if when, err := http.ParseTime(ra); err == nil {
+					if d := time.Until(when); d > 0 {
+						te.retryAfter = d
+					}
+				}
+			}
+			if verdict.OK != nil && !*verdict.OK &&
+				verdict.ErrorCode == 0 && te.retryAfter == 0 &&
+				resp.StatusCode < 500 {
+				// ok:false with no error_code is a verdict,
+				// not a transient: blind internal retries
+				// plus watcher backoff looped forever on a
+				// card that can never land.
+				te.permanent = true
+				return te
 			}
 			if code == 429 {
 				if te.retryAfter == 0 {
@@ -3824,7 +4219,13 @@ func (s *runtimeState) sendTelegramText(body string) error {
 			// conflict / too-early): judging them permanent
 			// dropped honeypot alerts on one proxy hiccup.
 			// They fall through to the internal retries,
-			// then the watcher/pending backoff.
+			// then the watcher/pending backoff -- unless
+			// the proxy named a Retry-After longer than
+			// the internal spacing, which the internal
+			// retries must not trample.
+			if te.retryAfter > time.Duration(attempt+1)*2*time.Second {
+				return te
+			}
 			lastErr = te
 		} else {
 			lastErr = err
@@ -4971,12 +5372,26 @@ func rt0(profile *C.char) *C.char {
 	// for a runtime that has not listened yet and may still
 	// fail -- the Node boot-timeout retry shape, where the
 	// false success closed the game fallback for good.
-	gen, wait, alreadyRunning := app.claimBoot()
-	if alreadyRunning {
-		return nil
-	}
-	if wait != nil {
+	var gen uint64
+	for {
+		var wait *bootWait
+		var alreadyRunning, retryAfterStop bool
+		gen, wait, alreadyRunning, retryAfterStop = app.claimBootRetry()
+		if alreadyRunning {
+			return nil
+		}
+		if wait == nil {
+			break
+		}
 		<-wait.done
+		if retryAfterStop {
+			// Asked to start after an rt1 that landed
+			// mid-boot: claim again now the old boot
+			// has released the latch, instead of
+			// inheriting its stopped failure (hunt8
+			// team19 P2-4).
+			continue
+		}
 		if errStr := app.bootWaitResult(wait); errStr != "" {
 			return C.CString(errStr)
 		}
@@ -5036,7 +5451,10 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 	// takes the read lock itself, and calling it while the write lock is
 	// held would deadlock. Nothing between the unlock and here reads
 	// baseDir, so the order is unchanged.
-	app.baseDir = app.resolveBaseDir()
+	baseDir := app.resolveBaseDir()
+	app.mu.Lock()
+	app.baseDir = baseDir
+	app.mu.Unlock()
 
 	var pStr string
 	if profile != nil {
@@ -5062,6 +5480,10 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 		app.abortStartGen(gen)
 		return C.CString(err.Error())
 	}
+	// Re-derive the reach form for this generation: the
+	// cached form is the previous boot's (hunt8 team19
+	// P2-1), and the engine build below reads it.
+	app.invalidateReachFormCache()
 
 	// Link state.
 	//
@@ -5103,7 +5525,7 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 
 	// Recorded after the engine is up, not before.
 	//
-	// abortStart() clears the link state on a failed start, and it used to run
+	// abortStartGen clears the link state on a failed start, and it used to run
 	// after this block was already written -- so a start that failed once and
 	// succeeded on retry came up with link_up false and advertised no relay
 	// entry, even though the address was right there in the environment.
@@ -5186,8 +5608,20 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 		app.abortStartGen(gen)
 		return C.CString("runtime stopped during boot")
 	}
-	go app.connectorLoop(stopCh)
+	// Clear the stopped latch synchronously for this
+	// generation before applyForm, and launch the loop
+	// through its generation gate: neither may depend on
+	// the loop goroutine's scheduling (hunt8 team19 P2-1).
+	app.clearReachStopped(gen)
+	go app.runConnectorLoop(gen, stopCh)
 	app.applyForm(false)
+	// Tail re-check (hunt8 team19 P2-3): applyForm can
+	// rebuild for seconds; an rt1 landing in it must stop
+	// the rest of the launch segment, not just change the
+	// return value after everything already launched.
+	if _, genOK := app.genCurrent(gen); !genOK {
+		return C.CString("runtime stopped during boot")
+	}
 	if app.subFilePath != "" {
 		go app.subscriptionFileReaper(stopCh)
 	}
@@ -5199,7 +5633,10 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 	// it the loop was never started and tg_sent stayed false forever, with
 	// tg_ready already true -- the credentials were fine, nothing was asking
 	// them to send.
-	app.startTelegramNotify()
+	app.startTelegramNotifyGen(gen, stopCh)
+	if _, genOK := app.genCurrent(gen); !genOK {
+		return C.CString("runtime stopped during boot")
+	}
 	go app.netPluginManager(stopCh)
 	go func() {
 		// Address first: the subscription cannot be built without it. An
@@ -5272,6 +5709,9 @@ func rt0Boot(gen uint64, profile *C.char) *C.char {
 	// then its bounded access/score lines and a status count every five
 	// minutes. Nothing else is printed outside debug logging, and no
 	// line can name an unknown route or a credential (site_accesslog.go).
+	if _, genOK := app.genCurrent(gen); !genOK {
+		return C.CString("runtime stopped during boot")
+	}
 	app.logStartup()
 	go app.runCoverLog(stopCh)
 	// Boot allocates in bursts (config build, certificates, engine init)
@@ -5331,8 +5771,15 @@ func rt1() C.int {
 	app.tcpLn = nil
 	bx := app.boxInst
 	app.boxInst = nil
+	latchGen := app.runGen
 	app.mu.Unlock()
 
+	// Latch reach stopped synchronously (hunt8 team19
+	// P2-1/P2-2): applyForm entry after this point refuses
+	// at once instead of whenever connectorLoop exits.
+	// Generation-scoped, so a delayed rt1 cannot latch
+	// over a following rt0.
+	app.latchReachStopped(latchGen)
 	if ln != nil {
 		_ = ln.Close()
 	}
@@ -6995,7 +7442,15 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		req.method != "GET" && req.method != "HEAD" {
 		toks := queryValues(req.query, "token")
 		if h := req.headers["x-sub-token"]; h != "" {
+			// Duplicate headers arrive comma-joined; check
+			// each spelling (whole string kept too: a real
+			// token may contain a comma).
 			toks = append(toks, h)
+			for _, part := range strings.Split(h, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					toks = append(toks, part)
+				}
+			}
 		}
 		for _, tok := range toks {
 			if s.checkHoneypot(tok) {
@@ -7039,7 +7494,15 @@ func (s *runtimeState) respond(bw *bufio.Writer, req *requestHead, body coverBod
 		// instead of being served like any other request.
 		toks := queryValues(req.query, "token")
 		if h := req.headers["x-sub-token"]; h != "" {
+			// Duplicate headers arrive comma-joined; check
+			// each spelling (whole string kept too: a real
+			// token may contain a comma).
 			toks = append(toks, h)
+			for _, part := range strings.Split(h, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					toks = append(toks, part)
+				}
+			}
 		}
 		if !s.subTokensAccepted(toks, s.clientRateKey(req)) {
 			s.writeError(bw, req, 404, keep)
@@ -8842,6 +9305,26 @@ func (s *runtimeState) admitConn(conn net.Conn) (admitted, over bool, key, remot
 			_ = conn.Close()
 			return false, false, key, remote
 		}
+		// Loopback reserve: non-loopback holders may take
+		// at most pool-reserve slots, so a quarter of the
+		// pool always remains for the tunnel's loopback
+		// rescue. The per-key cap alone raised the attack
+		// from 1 address to 4 (4 x pool/4 = the whole
+		// pool, silently closing the next loopback
+		// connection before serveOverCapacity could run).
+		reserve := cap(pool) / 4
+		if reserve < 2 {
+			reserve = 2
+		}
+		held := 0
+		for _, n := range s.overflowLive {
+			held += n
+		}
+		if held >= cap(pool)-reserve {
+			s.connLiveMu.Unlock()
+			_ = conn.Close()
+			return false, false, key, remote
+		}
 		s.overflowLive[key]++
 		s.connLiveMu.Unlock()
 		select {
@@ -8903,8 +9386,15 @@ func (s *runtimeState) perIPConnLimit() int {
 		return maxConnPerIP
 	}
 	n := cap(s.connSem) / 2
-	if n < 8 {
+	if cap(s.connSem) >= 16 && n < 8 {
 		n = 8
+	}
+	if n < 1 {
+		// Tiny ceilings (CONN_LIMIT down to 1): the old
+		// floor of 8 exceeded the whole semaphore, so one
+		// address could take every slot. Half the ceiling
+		// (at least one) keeps the fairness shape.
+		n = 1
 	}
 	if n > maxConnPerIP {
 		n = maxConnPerIP

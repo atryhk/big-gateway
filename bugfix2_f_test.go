@@ -375,6 +375,7 @@ func TestBugfix2FStartTelegramNotifyRestartable(t *testing.T) {
 	stop := make(chan struct{})
 	s.mu.Lock()
 	s.stopCh = stop
+	s.running = true // fix7 F watcher gate
 	s.mu.Unlock()
 	s.startTelegramNotify()
 	waitRunning(true)
@@ -385,6 +386,7 @@ func TestBugfix2FStartTelegramNotifyRestartable(t *testing.T) {
 	stop2 := make(chan struct{})
 	s.mu.Lock()
 	s.stopCh = stop2
+	s.running = true
 	s.mu.Unlock()
 	s.startTelegramNotify()
 	waitRunning(true)

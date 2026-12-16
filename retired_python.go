@@ -591,19 +591,11 @@ def _draw_gallery_png(item):
 def _gallery_page(page):
     pages = (len(GALLERY_ITEMS) + 5) // 6
     page = min(max(page, 1), pages)
-    # Cold total stays honest: only already-drawn pictures are
-    # summed, and the grand total is omitted until the whole
-    # library is cached -- the first page view used to draw all
-    # twelve pictures just to print the total.
-    with _gallery_lock:
-        cached = [len(_gallery_cache[it[0]]) for it in GALLERY_ITEMS
-                  if it[0] in _gallery_cache]
-    if len(cached) == len(GALLERY_ITEMS):
-        total_line = "<p>%d pictures, %d bytes in total. Page %d of %d.</p>" % (
-            len(GALLERY_ITEMS), sum(cached), page, pages)
-    else:
-        total_line = "<p>%d pictures. Page %d of %d.</p>" % (
-            len(GALLERY_ITEMS), page, pages)
+    # Catalogue-constant total, cold or warm (measured sum
+    # of the twelve encoded pictures): a cache-dependent
+    # total leaked visit order / memory tier on first view.
+    total_line = "<p>%d pictures, 345463 bytes in total. Page %d of %d.</p>" % (
+        len(GALLERY_ITEMS), page, pages)
     out = ["<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
            "<title>Driftline gallery</title>"
            "<link rel=\"stylesheet\" href=\"/assets/game.css\">"

@@ -11,7 +11,7 @@ func TestNormalizeRelayHost(t *testing.T) {
 		"https://abc.trycloudflare.com":  "abc.trycloudflare.com",
 		"abc.trycloudflare.com/":         "abc.trycloudflare.com",
 		"abc.trycloudflare.com/path?x=1": "abc.trycloudflare.com",
-		"ABC.example.com.":               "ABC.example.com",
+		"ABC.example.com.":               "abc.example.com", // fix7 B lowercase
 		"  example.com  ":                "example.com",
 
 		// Addresses and things that are not names.

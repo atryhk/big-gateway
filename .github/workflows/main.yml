@@ -47,6 +47,8 @@ on:
       - 'tools/check_workflow_secrets.py'
       - 'tools/check_source_credentials.py'
       - 'tools/check_tracked_files.py'
+      - 'tools/check_console_plain.py'
+      - 'tools/tracked_manifest.txt'
       - 'tools/check_dependency_pins.py'
       - 'tools/check_probe_face.py'
       - 'tools/shadow_ledger.py'
@@ -227,12 +229,14 @@ jobs:
           # 跨 workflow 红灯拦发布（hunt7 第14队）：launcher
           # 独有门在 main gate 同跑，launcher 红 main 不照发。
           python3 tools/check_dependency_pins.py
-          python3 tools/check_probe_face.py && python3 tools/shadow_ledger.py --golden
+          python3 tools/check_probe_face.py
+          python3 tools/shadow_ledger.py --golden
+          python3 tools/check_console_plain.py
           python3 tools/check_tracked_files.py
           python3 tools/check_workflow_paths.py
           python3 tools/check_workflow_secrets.py
           python3 tools/check_source_credentials.py
-          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files
+          python3 -m unittest tools.test_check_workflow_secrets tools.test_validate_dispatch_inputs tools.test_publish_pack tools.test_check_binary_hygiene tools.test_check_source_credentials tools.test_check_dependency_pins tools.test_ci_check_coverage tools.test_release_freshness tools.test_check_thin_launcher tools.test_check_tracked_files tools.test_check_console_plain
           python3 tools/ci_check_coverage.py
 
   crypto:
@@ -1563,7 +1567,7 @@ jobs:
     # cancel-in-progress stays false here on purpose: a queued release waits
     # for the running one instead of cancelling it mid-upload.
     concurrency:
-      # 与 launcher.yml 的 release 同组互斥：两边同抢 latest
+      # 与 launcher.yml 的 release 分组并行：两边同抢 latest
       # 时串行，绝不交错上传。
       group: latest-release-main
       cancel-in-progress: false

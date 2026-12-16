@@ -15,7 +15,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -23,34 +22,35 @@ import (
 
 var releaseKeys []string
 
-// flexInt64 is an envelope integer that also accepts the
-// integral-float spelling (1.0 / 5.0): the py/node launchers
-// accept that shape (1.0 == 1, Number.isSafeInteger(5.0)), so
-// the Go segment refusing it split the segments on a manifest
-// the launcher had already verified. Non-integral values and
-// magnitudes a float64 cannot represent exactly still refuse.
-type flexInt64 int64
+// envelopeInt64 is a manifest envelope integer in the one
+// spelling every segment accepts: a plain decimal integer
+// inside the JS safe-integer range. The py launcher refuses
+// integral floats (type(counter) is not int: 5.0/1e3 out),
+// the node launcher refuses magnitudes past 2^53-1
+// (Number.isSafeInteger), and bool version is out in node/Go
+// (py's True==1 is the outlier). fix6's flexInt64 accepted
+// 1.0/5.0/1e3 in Go on the mistaken premise both launchers
+// did (hunt8 team15 P3-4), splitting the segments on a
+// manifest the py launcher had already rejected. The signer
+// only ever produces plain integers, so strictness costs
+// nothing and unifies the口径.
+type envelopeInt64 int64
 
-func (f *flexInt64) UnmarshalJSON(raw []byte) error {
+func (f *envelopeInt64) UnmarshalJSON(raw []byte) error {
 	s := strings.TrimSpace(string(raw))
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		*f = flexInt64(n)
-		return nil
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n > 9007199254740991 || n < -9007199254740991 {
+		return fmt.Errorf("not a plain safe envelope integer: %s", s)
 	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v != math.Trunc(v) ||
-		v > 9007199254740991 || v < -9007199254740991 {
-		return fmt.Errorf("not an integral envelope number: %s", s)
-	}
-	*f = flexInt64(int64(v))
+	*f = envelopeInt64(n)
 	return nil
 }
 
 type netManifestEnvelope struct {
-	Version         flexInt64 `json:"version"`
-	KeyID           string    `json:"key_id"`
-	RollbackCounter flexInt64 `json:"rollback_counter"`
-	ExpiresAt       flexInt64 `json:"expires_at"`
+	Version         envelopeInt64 `json:"version"`
+	KeyID           string        `json:"key_id"`
+	RollbackCounter envelopeInt64 `json:"rollback_counter"`
+	ExpiresAt       envelopeInt64 `json:"expires_at"`
 }
 
 type netManifestSignature struct {

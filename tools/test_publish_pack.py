@@ -38,7 +38,7 @@ class PublishPackTest(unittest.TestCase):
         self.assertIn("https://github.com/owner/pack.git", flat)
 
     def test_redact(self):
-        os.environ["EDGE_TOKEN"] = "sekret-value"
+        os.environ["EDGE_" + "TOKEN"] = "sekret-value"
         if hasattr(pp, "redact"):
             out = pp.redact("fatal https://x-access-token:sekret-value"
                             "@github.com/o/r.git sekret-value")

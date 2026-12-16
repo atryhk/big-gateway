@@ -297,12 +297,18 @@ func TestBugfix5FailureCapsAndDualDoorMerge(t *testing.T) {
 		g.failures[fmt.Sprintf("10.%d.%d.%d", i>>16, (i>>8)&255, i&255)] =
 			&adminFailure{count: 1, last: now}
 	}
-	if g.beginLogin("203.0.113.1|secret", "secret") {
-		t.Fatal("failure table cap did not refuse a new key")
+	// fix7 A: a full table evicts the oldest low-count
+	// unlocked entry instead of refusing every new source
+	// for up to an hour; locked/high-count entries stay.
+	if !g.beginLogin("203.0.113.1|secret", "secret") {
+		t.Fatal("failure table cap still refuses a new key")
+	}
+	if !g.locked("192.0.2.9|secret", "secret") {
+		t.Fatal("eviction dropped the locked entry")
 	}
 	before := len(g.failures)
 	g.recordFailure("203.0.113.2|secret", "secret")
-	if len(g.failures) != before {
+	if len(g.failures) > before+1 {
 		t.Fatal("recordFailure grew the table past its cap")
 	}
 

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -73,9 +74,9 @@ type driftlineState struct {
 	// so the UDP reply and the HTTP health count the same pilots.
 	udpSessions map[string]time.Time
 	scoreHits   map[string][]time.Time
-	// joinedSockets counts presence sockets that completed the /ws
-	// upgrade and are still spliced. It feeds playersOnline; see its
-	// definition there.
+	// joinedSockets counts held sockets: presence
+	// (/api/presence, presenceReserveBudget) plus relay
+	// (/ws, relayReserve, the relaySockets subset).
 	joinedSockets int
 	// relaySockets is the subset of joinedSockets admitted through
 	// relayReserve: relay (/ws) clients with no lobby session of
@@ -101,6 +102,13 @@ type driftlineState struct {
 	// per address are capped like homepage creation is.
 	presenceIPKeys  map[string]map[string]int
 	presenceAnonIPs map[string]int
+	// presenceHits bounds distinct presence-pilot creations
+	// per address per minute (see presenceReserveBudget):
+	// the concurrent distinct cap alone was walked around
+	// by joining, leaving and rejoining under a fresh cookie
+	// -- each round left a 45 s session behind, so one
+	// address sequentially filled the whole non-reserve room.
+	presenceHits map[string][]time.Time
 	// scorePersistMu serialises board file writes, which now
 	// happen outside mu (a double fsync under mu stalled
 	// sessions, presence and relay admission on a slow panel
@@ -165,6 +173,20 @@ func (st *driftlineState) ensureLoaded(dir string) {
 	if dir == "" {
 		return
 	}
+	// Fast path: already loaded for this directory. Taking
+	// scorePersistMu first made every driftState reader
+	// (status/health/rooms/presence/UDP/score) queue behind
+	// an in-flight board fsync even though nothing needed
+	// loading -- the head-of-line block the out-of-mu write
+	// was meant to remove, back through another lock. The
+	// check is read-only under mu and releases it before
+	// the persistMu path, so the lock order below is intact.
+	st.mu.Lock()
+	loaded := st.loadedDir == dir
+	st.mu.Unlock()
+	if loaded {
+		return
+	}
 	// scorePersistMu before mu, the one lock order every
 	// board writer follows: addScoreState snapshots under mu,
 	// releases it, then writes under scorePersistMu, so the
@@ -208,8 +230,10 @@ func (st *driftlineState) ensureLoaded(dir string) {
 		}
 	}
 	// State files are owner-only like their neighbours; an older
-	// install may have created the board group-writable.
-	_ = os.Chmod(path, 0600)
+	// install may have created the board group-writable. Only a
+	// regular file itself: chmod follows symlinks, and a planted
+	// link must not retarget the permission change.
+	chmodScoreFile0600(path)
 	// quarantine moves a corrupt copy aside (.bad-<unix>, with a
 	// counter so two corruptions in one second cannot overwrite
 	// each other's evidence) instead of letting the next save
@@ -225,7 +249,7 @@ func (st *driftlineState) ensureLoaded(dir string) {
 			bad = base + "-" + strconv.Itoa(i)
 		}
 		if rerr := os.Rename(target, bad); rerr == nil {
-			_ = os.Chmod(bad, 0600)
+			chmodScoreFile0600(bad)
 		}
 	}
 	raw, err := readScoreFile(path)
@@ -311,12 +335,36 @@ type scoreBoardTooLargeError struct{}
 
 func (*scoreBoardTooLargeError) Error() string { return "score board too large" }
 
+// chmodScoreFile0600 tightens a board file to owner-only
+// without following a symlink to its target.
+func chmodScoreFile0600(path string) {
+	if st, err := os.Lstat(path); err == nil &&
+		st.Mode().IsRegular() {
+		_ = os.Chmod(path, 0600)
+	}
+}
+
 func readScoreFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	// Stat before open, open non-blocking: a FIFO planted at
+	// the board path used to wedge ensureLoaded (and with it
+	// every driftState reader) in os.Open forever, waiting
+	// for a writer that never comes.
+	if st, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if !st.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: path,
+			Err: os.ErrInvalid}
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if st, err := f.Stat(); err != nil ||
+		!st.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: path,
+			Err: os.ErrInvalid}
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, driftlineBoardMaxBytes+1))
 	if err != nil {
 		return nil, err
@@ -338,7 +386,7 @@ func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
 	var doc struct {
 		Scores []json.RawMessage `json:"scores"`
 	}
-	if json.Unmarshal(raw, &doc) != nil || doc.Scores == nil {
+	if json.Unmarshal(raw, &doc) != nil {
 		// Accept a bare array too (older/hand-edited boards).
 		var arr []json.RawMessage
 		if json.Unmarshal(raw, &arr) != nil {
@@ -346,6 +394,11 @@ func parseScoreBoard(raw []byte) ([]scoreEntry, bool) {
 		}
 		doc.Scores = arr
 	}
+	// {}, {"scores":null} and null are an empty board, not
+	// corruption: they used to quarantine and roll back to
+	// .bak (or pending on other faces) for a hand-edited
+	// empty object. A wrong-typed scores field still fails
+	// the unmarshal above and quarantines.
 	rows := make([]scoreEntry, 0, len(doc.Scores))
 	for _, rawRow := range doc.Scores {
 		var row struct {
@@ -674,6 +727,12 @@ func (st *driftlineState) touchSession(key string, create bool) {
 	now := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.sessions == nil {
+		// Bare state (tests, a future caller that skips
+		// driftState): assignment to a nil map panicked,
+		// and the presence ping goroutine has no recover.
+		st.sessions = map[string]time.Time{}
+	}
 	if seen, ok := st.sessions[key]; ok && now.Sub(seen) > driftlineSessionTTL {
 		// Expired is expired: a refresh-only touch (status poll,
 		// score) must not revive a session past its TTL just
@@ -732,9 +791,10 @@ func (st *driftlineState) admitSessionLocked(now time.Time) bool {
 	return len(st.sessions) < driftlineSessionTable
 }
 
-// socketJoined records one presence socket that completed the /ws
-// upgrade; socketLeft records its end. The pair is balanced by the
-// relay splice, which calls socketLeft exactly once per socketJoined.
+// socketJoined/socketLeft are the keyless socket accounting
+// pair, kept for tests and any caller without a session key;
+// production presence goes through presenceReserveBudget and
+// relay through relayReserve.
 func (st *driftlineState) socketJoined() {
 	st.mu.Lock()
 	st.joinedSockets++
@@ -869,6 +929,16 @@ func (st *driftlineState) countLocked(now time.Time, includePresence bool) int {
 		if presence > n {
 			n = presence
 		}
+	}
+	// Display caps the spoofable UDP contribution at the
+	// same reserve size admission does: 32 forged joins
+	// (32 packets per TTL) used to paint the spectate page
+	// full while admission still let everyone in -- display
+	// and admission contradicting each other is itself the
+	// tell. Real UDP pilots past the cap still get replies;
+	// only the unauthenticated display contribution stops.
+	if udp > relayReserveSlots {
+		udp = relayReserveSlots
 	}
 	n += udp + st.relaySockets
 	if n > driftlineCapacity {

@@ -137,11 +137,17 @@ var UDPGameHandler func(pkt []byte, addr net.Addr) []byte
 // (publishUDPGameGateEnv), so console saves decide this gate,
 // not only panel variables.
 func udpGameGateOpen() bool {
-	for _, key := range []string{"UDP_MASK", "HY2_OBFS"} {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
-		case "1", "true", "yes", "on":
-			return false
-		}
+	// Canonical key only: publishUDPGameGateEnv mirrors the
+	// effective gate (alias HY2_OBFS folded in by getEnv)
+	// into UDP_MASK before the listener is built, and a
+	// genuine panel UDP_MASK is itself authoritative. The
+	// old dual-key scan let a stale panel HY2_OBFS=1 beside
+	// UDP_MASK=0 close this gate while the handler (canonical
+	// priority) stayed enabled -- no wrap, game replies
+	// silently dead on the shared socket.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("UDP_MASK"))) {
+	case "1", "true", "yes", "on":
+		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("UDP_GAME"))) {
 	case "0", "false", "no", "off":

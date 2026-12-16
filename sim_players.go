@@ -307,9 +307,19 @@ func (st *driftlineState) simAdvanceLocked(seed int64, cfg simConfig, now time.T
 		sim.lastTick = now.Add(-2 * time.Hour)
 		elapsed = 2 * time.Hour
 	}
+	// Adaptive step: a fixed 2 s step ran 3600 iterations
+	// under st.mu after a 2 h idle gap, stalling the first
+	// status poll (and every admission behind mu). Long
+	// catch-ups step coarser -- departures/arrivals are
+	// minute-scale events -- bounding the loop near 180
+	// steps while live reads keep the 2 s grain.
+	stepSize := 2 * time.Second
+	if elapsed > 6*time.Minute {
+		stepSize = elapsed / 180
+	}
 	var departed []simBot
 	for sim.lastTick.Before(now) {
-		step := 2 * time.Second
+		step := stepSize
 		if rem := now.Sub(sim.lastTick); rem < step {
 			step = rem
 		}
@@ -346,7 +356,17 @@ func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans
 					earliest = i
 				}
 			}
-			departed = append(departed, sim.bots[earliest])
+			// Yield departs NOW, not at its scheduled
+			// leave: carrying the future leave into
+			// simMaybeScore judged the night gate, the
+			// score day and the 20-minute spacing by a
+			// moment that had not happened (a 05:50 yield
+			// with a 07:20 leave scored through the night
+			// gate; lastScoreAt landed in the future and
+			// silenced real departures for up to ~2 h).
+			b := sim.bots[earliest]
+			b.leave = now
+			departed = append(departed, b)
 			sim.bots = append(sim.bots[:earliest], sim.bots[earliest+1:]...)
 			excess--
 		}
@@ -527,6 +547,9 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	if now.Sub(b.leave) > 2*time.Hour {
 		return
 	}
+	if b.leave.After(now) {
+		b.leave = now // defensive: no future departures
+	}
 	// Night gate and daily budget key on the departure, not
 	// the catch-up read that happened to notice it: a bot that
 	// left at 03:00 does not score because someone polled at
@@ -572,7 +595,23 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 		score = 2000
 	}
 	// Stamp the departure, not the catch-up batch time.
-	st.addScoreAt(s.runtimeDir, b.name, score, b.leave.Unix())
+	// Budget is spent only on a score that lands: a
+	// trimmed-off entry (full board) used to burn the
+	// daily cap and the spacing slot anyway.
+	_, saved, _ := st.addScoreState(s.runtimeDir, b.name,
+		score, b.leave.Unix())
+	if !saved {
+		st.mu.Lock()
+		if st.sim != nil && st.sim.scoreDay == day &&
+			st.sim.scoresToday > 0 {
+			st.sim.scoresToday--
+		}
+		if st.sim != nil &&
+			st.sim.lastScoreAt.Equal(b.leave) {
+			st.sim.lastScoreAt = time.Time{}
+		}
+		st.mu.Unlock()
+	}
 }
 
 // simBotPos evaluates a bot's lazy trajectory: waypoint patrol
