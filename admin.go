@@ -951,8 +951,12 @@ func (s *runtimeState) configuredRelayValue(key string) string {
 // publishRelayEnv mirrors console-owned relay values into the live
 // environ the connector module reads at cf_start, clearing stale
 // alias spellings so an old ARGO_* value cannot shadow the new one.
+// CDN_PROTOCOL rides along: the connector reads its transport
+// from the environ only, so a console-saved protocol that never
+// published (and never replayed at boot, lowmem.go) left the
+// connector on http2 while the console showed quic/auto.
 func publishRelayEnv(values map[string]string) {
-	for _, key := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE"} {
+	for _, key := range []string{"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE", "CDN_PROTOCOL"} {
 		v, ok := values[key]
 		if !ok {
 			continue
@@ -971,6 +975,9 @@ func publishRelayEnv(values map[string]string) {
 	}
 	if _, ok := values["PUBLIC_HOST"]; ok {
 		_ = envUnset("ARGO_DOMAIN")
+	}
+	if _, ok := values["CDN_PROTOCOL"]; ok {
+		_ = envUnset("ARGO_PROTOCOL")
 	}
 }
 
@@ -2461,9 +2468,26 @@ func adminPage(title, body string) []byte {
 		"<div class=\"card\">" + body + "</div></div></body></html>")
 }
 
+// adminWrite is every console answer's exit. The socket write
+// deadline is set before routing (30s), but a whole-form save
+// applies synchronously first -- persist, connector signal,
+// engine rebuild -- and a slow rebuild outlived that deadline,
+// so the saved receipt died on flush and the tunnel front
+// answered its own 502: the operator saw failure for a save
+// that had landed. Extend the deadline at write time (the
+// media stream rule), and on a real write failure say so:
+// return close (keep-alive on a truncated frame desyncs the
+// next response) and record it where the operator looks,
+// instead of discarding the error and reporting keep.
 func (s *runtimeState) adminWrite(bw *bufio.Writer, req *requestHead, status int, body []byte, extras []headerPair, keep bool) bool {
+	if req != nil && req.extendWrite != nil {
+		req.extendWrite()
+	}
 	extras = append(extras, headerPair{"Cache-Control", "no-store"})
-	_ = writeResponse(bw, req, status, htmlContent, body, extras, keep)
+	if err := writeResponse(bw, req, status, htmlContent, body, extras, keep); err != nil {
+		operatorWarnf("console response write failed (%v); connection closed, refresh to confirm the save result", err)
+		return false
+	}
 	return keep
 }
 
@@ -2601,8 +2625,17 @@ func (s *runtimeState) respondAdmin(bw *bufio.Writer, req *requestHead, body cov
 			// login form below. No no-store header here, so the
 			// answer matches writeError's 404 byte for byte in
 			// shape (status, headers, page furniture).
-			_ = writeResponse(bw, req, 404, htmlContent,
-				secretDoorNotFound(base), nil, keep)
+			if req.extendWrite != nil {
+				req.extendWrite()
+			}
+			// No failure record here: this is the
+			// unauthenticated probe surface, and logging
+			// write failures would let probes fill the
+			// operator log. Close on error like adminWrite.
+			if err := writeResponse(bw, req, 404, htmlContent,
+				secretDoorNotFound(base), nil, keep); err != nil {
+				return false
+			}
 			return keep
 		}
 		if req.method != "GET" && req.method != "HEAD" {
@@ -2803,8 +2836,8 @@ func adminFields(scope string) []adminField {
 		// game settings only, so probing it reveals a game backend
 		// and nothing about how entries are published.
 		return []adminField{
-			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=临时域名隧道节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。", false},
-			{"TUNNEL_MODE", "隧道模式", "select", []string{"", "quick", "fixed", "off"}, "fixed=固定域名（需凭据+域名成对）；quick=临时域名；off=关隧道；留空跟随隧道开关。存量设置里的旧模式可在此清除。重启后生效。", true},
+			{"TUNNEL_ENABLE", "隧道接入", "toggle", nil, "隧道开关，开=临时域名隧道节点（填凭据+固定域名则固定）；保存即下载/拆除，约几秒生效。隧道模式为 off 时隧道实际关闭、开关显示关，把开关拨到开并保存会自动清除 off。", false},
+			{"TUNNEL_MODE", "隧道模式", "select", []string{"", "quick", "fixed", "off"}, "fixed=固定域名（需凭据+域名成对）；quick=临时域名；off=关隧道（压过隧道开关，开关显示关）；留空跟随隧道开关。存量设置里的旧模式可在此清除；把隧道开关拨到开并保存也会自动清除 off。重启后生效。", true},
 			{"OFFLINE_MODE", "离线模式", "select", []string{"", "1", "0"}, "1=硬关闭隧道（任何开关压不过）；0=明确不离线；留空不设。存量设置里的旧离线标记可在此清除。重启后生效。", true},
 			{"TUNNEL_SECRET", "隧道令牌", "secret", nil, "固定隧道令牌（推荐长期用：域名不变、不用每次重导订阅）。三步：①Cloudflare Zero Trust 建 Tunnel 复制 token 填这里；②下面填绑定的固定域名；③保存即自动切换重连。清空并保存回到临时隧道。", false},
 			{"PUBLIC_HOST", "隧道固定域名", "text", nil, "固定隧道域名，与上面令牌成对（在 Cloudflare 给隧道绑的那个域名）。填好保存即切换；清空并保存回到临时域名（每次重启会变）。", false},
@@ -3018,12 +3051,25 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 		// The stored/derived switch, ignoring OFFLINE: OFFLINE
 		// suppresses the tunnel, it must not hide the switch.
 		// An explicit TUNNEL_ENABLE decides; unset, a fixed
-		// credential pair derives ON (tunnelRequested's rule)
-		// unless TUNNEL_MODE=off explicitly closes it. Showing
-		// 0 for the pair-derived form made it latent under
-		// OFFLINE (invisible, unclearable, resurrecting when
-		// offline lifted); showing 1 for mode=off+pair lied
-		// the other way. The form note covers the hard-off.
+		// credential pair derives ON (tunnelRequested's rule).
+		// Showing 0 for the pair-derived form made it latent
+		// under OFFLINE (invisible, unclearable, resurrecting
+		// when offline lifted). The form note covers the
+		// hard-off.
+		// TUNNEL_MODE=off is the exception that outranks even
+		// an explicit TUNNEL_ENABLE=1: tunnelIntent reads it
+		// as explicit-off, so displaying the stored 1 lied
+		// (switch on, tunnel off) and an unchanged whole-form
+		// save then compared equal on both fields, so the
+		// toggle-on escape hatch in adminSave (which needs a
+		// real switch change to write the mode tombstone)
+		// could never fire. Displaying the actual 0 makes
+		// toggling on a real change again; the mode field
+		// right below still shows the off that causes it,
+		// and the form note spells out the way back on.
+		if reachTunnelModeOff(s) {
+			return "0"
+		}
 		if v := strings.TrimSpace(s.getEnv("TUNNEL_ENABLE", "")); v != "" {
 			if envTruthy(v) {
 				return "1"
@@ -3031,8 +3077,6 @@ func (s *runtimeState) adminFieldCurrent(f adminField) string {
 			return "0"
 		}
 		switch strings.ToLower(strings.TrimSpace(s.getEnv("TUNNEL_MODE", ""))) {
-		case "off", "none", "disabled":
-			return "0"
 		case "quick", "fixed", "on":
 			if tunnelModeDerivesRequest {
 				return "1"
@@ -3382,6 +3426,8 @@ func (s *runtimeState) adminSettingsFormMsg(scope, base, csrf, msg string) strin
 			} else {
 				b.WriteString("<p class=\"note\">隧道已显式关闭，此开关压不过它；先开隧道接入（或改隧道模式）再调它。</p>")
 			}
+		} else if secret && f.key == "TUNNEL_ENABLE" && reachTunnelModeOff(s) {
+			b.WriteString("<p class=\"note\">隧道模式为 off，隧道实际关闭，开关按实际状态显示为关（即使已保存的开关值是开）；把开关拨到开并保存会自动清除 off 并启动隧道。离线硬关闭时还须先解除离线。</p>")
 		} else if secret && f.key == "TUNNEL_ENABLE" && s.tunnelIntent().offline {
 			b.WriteString("<p class=\"note\">隧道被 OFFLINE/DISABLE_ARGO 硬关闭，此开关现在压不过它；上方显示的是已保存的开关值，离线解除后将按它生效，可在此先改好。</p>")
 		} else if secret && (f.key == "TUNNEL_SECRET" || f.key == "PUBLIC_HOST") &&
@@ -4063,6 +4109,27 @@ func (s *runtimeState) adminSaveEpochPlan(scope string, form url.Values, epoch *
 			}
 		}
 	}
+	// Clearing TUNNEL_MODE=off in the form while the switch
+	// submits the 0 it displayed under mode=off: honour that
+	// submitted off. The display suppression (adminFieldCurrent)
+	// made the switch compare unchanged, so without this pin
+	// clearing the mode alone silently revived a stored
+	// TUNNEL_ENABLE=1 (or a pair/NODE_WS-derived request) the
+	// form had just shown as off. Choosing quick/fixed instead
+	// is itself an on-decision and keeps the existing rules;
+	// a constructed save with no switch field at all also
+	// keeps them (mode clear resumes the stored switch).
+	if scope == "secret" && reachTunnelModeOff(s) {
+		if mode, ok := updates["TUNNEL_MODE"]; ok && mode == "" {
+			if raw, present := form["TUNNEL_ENABLE"]; present &&
+				len(raw) > 0 && strings.TrimSpace(raw[0]) == "0" {
+				if _, toggled := updates["TUNNEL_ENABLE"]; !toggled {
+					updates["TUNNEL_ENABLE"] = "0"
+					relayOn = false
+				}
+			}
+		}
+	}
 	// Relay ownership is taken only by a real relay change: an
 	// unrelated save while the tunnel is on must not write
 	// RELAY_CONSOLE or mirror the credential/hostname into
@@ -4363,6 +4430,16 @@ func (s *runtimeState) adminSaveEpochPlan(scope string, form url.Values, epoch *
 		} else {
 			publishRelayEnv(updates)
 		}
+	} else if _, ok := updates["CDN_PROTOCOL"]; ok {
+		// A transport-only save is not a relay decision (no
+		// ownership marker), but the connector reads
+		// CDN_PROTOCOL from the environ at cf_start: publish
+		// it now so the next connector restart uses it,
+		// instead of waiting for a process restart replay.
+		// publishRelayEnv only mirrors its listed keys, and
+		// relaySaved=false means updates carries no relay
+		// change to mirror alongside.
+		publishRelayEnv(updates)
 	}
 	reachChanged := false
 	for _, key := range reachKeys {

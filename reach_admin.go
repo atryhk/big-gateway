@@ -46,6 +46,13 @@ func (s *runtimeState) nodeBlockedReason(proto string) string {
 			return "隧道已显式关闭（TUNNEL_ENABLE=0 或 TUNNEL_MODE=off），先开隧道接入/改隧道模式再启动"
 		case in.offlineForm:
 			return "当前配置无隧道组件，启动不了"
+		case s.fixedTunnelHalfPairReason() != "":
+			// Fixed mode refuses an incomplete pair instead
+			// of degrading to quick: 启动 would write "on"
+			// into a start that always refuses. Disable it
+			// and name the missing half + the way out.
+			return linkConfigDeadGuidance(s.fixedTunnelHalfPairReason()) +
+				"；补齐前启动不了"
 		}
 	}
 	return ""
@@ -111,21 +118,45 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	// runWS branch, and a hard-closed tunnel never gets
 	// "开隧道接入" advice it cannot follow -- the blocked
 	// reason below is the whole guidance there.
-	wsLive := f.runWS && tunnelUp && argoDomain != "" && inboundLive && liveWS &&
-		!hardLinkFailure(linkFail)
+	// Same live gate as the publishable set / entrances
+	// (tunnelLiveNow): bare tunnelUp&&domain wore 运行中 over
+	// warming-fixed and half-pair refusals whose entrance
+	// only 502s.
+	wsLive := f.runWS && inboundLive && liveWS && s.tunnelLiveNow()
 	wsBlocked := s.nodeBlockedReason("ws")
+	halfPair := s.fixedTunnelHalfPairReason()
 	wsState := "已停用"
 	switch {
+	case f.runWS && halfPair != "":
+		wsState = "未公布：" + linkConfigDeadGuidance(halfPair)
+	case f.runWS && linkConfigDeadReason(linkFail):
+		// Verdict is config-dead but the pair is complete
+		// now: stale refusal, not a missing half to fill.
+		wsState = "未公布：连接器未启动（" + linkFail +
+			"），配置已补齐，等重新连通或重启本节点"
+	case f.runWS && linkFail == "off" && f.wantConnector:
+		// Just enabled: off is the stale verdict the heal
+		// is already re-asserting against, not a closed
+		// connector the operator must reopen.
+		wsState = "未公布：已启用，等连接器重新连通（旧状态 off 尚未刷新）"
 	case f.runWS && hardLinkFailure(linkFail):
 		if hardConnectorFailure(linkFail) {
 			wsState = "未公布：连接器硬失败（" + linkFail + "）"
 		} else {
 			wsState = "未公布：连接器未通（" + linkFail + "）"
 		}
+	case f.runWS && linkSuppressesRelay(linkFail, argoDomain):
+		// Warming over a fixed hostname: not registered
+		// yet, entrance unpublished -- say so instead of
+		// blaming the engine service below.
+		wsState = "未公布：连接器未通（" + linkFail +
+			"），等固定域名注册确认"
 	case wsLive && pubWS:
 		wsState = "运行中 · " + reachPublishWord(s)
 	case wsLive:
 		wsState = "运行中 · 未公布"
+	case halfPair != "" && in.nodeWS != "off":
+		wsState = "未公布：" + linkConfigDeadGuidance(halfPair)
 	case f.role == rolePanelOnly || f.role == rolePanelHook:
 		wsState = "已停用（面板专用隧道）"
 	case in.nodeWS == "off":
@@ -148,7 +179,11 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	wsBadge, wsBadgeOn := nodeBadge(f.runWS, wsLive, pubWS)
 	wsDetail := html.EscapeString(wsState) + ` · 角色 ` + html.EscapeString(f.role.labelCN()) +
 		` · 重启 = 连接器重启，临时域名可能变化。`
-	if wsBlocked != "" && !f.runWS {
+	if wsBlocked != "" {
+		// Also while runWS: a fixed half-pair keeps the
+		// form wanting the node, and the missing-half
+		// guidance is the whole fix -- hiding it until
+		// the node stops left only a dead card.
 		wsDetail += ` ` + html.EscapeString(wsBlocked) + `。`
 	}
 	nb.WriteString(s.reachNodeRow(base, csrf, "ws", tunnelCardTitle, reachWSLabel(s),
@@ -193,26 +228,55 @@ func (s *runtimeState) reachConsoleParts(base, csrf string) (string, string, str
 	if f.role != roleOff {
 		state := "连接器启动中"
 		switch {
-		case tunnelUp && argoDomain != "":
+		case s.tunnelLiveNow():
+			// Only a live connector earns an entrance
+			// address: bare tunnelUp&&domain printed the
+			// fixed name under hard failure / warming /
+			// half-pair, and following it only 502'd.
 			state = tunnelDoorPrefix + argoDomain + s.adminSecretPath()
+		case halfPair != "":
+			state = linkConfigDeadGuidance(halfPair) +
+				"，面板隧道入口不可用"
+		case linkConfigDeadReason(linkFail):
+			state = "连接器未启动（" + linkFail +
+				"），配置已补齐，等重新连通，面板隧道入口暂不可用"
 		case linkFail == "refused":
 			state = "连接器被拒绝（refused），长退避自动重试中，面板隧道入口暂不可用"
 		case hardConnectorFailure(linkFail):
 			state = "连接器硬失败（" + linkFail + "），不会自动重试，面板隧道入口不可用"
+		case linkFail == "off" && f.wantConnector:
+			// Enabled but verdict still off: the heal is
+			// re-asserting on; "已关闭" lagged the switch
+			// and read as if enabling did nothing.
+			state = "连接器已启用，正在重新连通（旧状态 off 尚未刷新），面板隧道入口暂不可用"
 		case linkFail == "off":
-			state = "连接器已关闭"
+			state = linkConfigDeadGuidance("off") +
+				"，面板隧道入口不可用"
+		case linkSuppressesRelay(linkFail, argoDomain):
+			state = "连接器未通（" + linkFail +
+				"），等固定域名注册确认，面板隧道入口暂不可用"
 		case linkFail != "" && linkFail != "warming":
-			state = "连接器未通（" + linkFail + "），退避重试中"
+			state = "连接器未通（" + linkFail + "），退避重试中，面板隧道入口暂不可用"
 		case argoDomain == "":
 			state = "连接器启动中，等域名注册"
+		default:
+			state = "连接器启动中，等连通确认，面板隧道入口暂不可用"
 		}
 		fmt.Fprintf(&b, `<p class="muted">面板入口（%s）：%s</p>`,
 			html.EscapeString(f.role.labelCN()), html.EscapeString(state))
-		if strings.HasSuffix(argoDomain, quickTunnelSuffix) {
+		if s.tunnelLiveNow() &&
+			strings.HasSuffix(argoDomain, quickTunnelSuffix) {
 			b.WriteString(`<p class="muted">临时隧道域名重启会变；固定隧道可稳定入口。</p>`)
 		}
 	} else {
 		b.WriteString(`<p class="muted">面板入口：直连（隧道未开启；没有直连入口的部署请开隧道接入，面板随隧道进来）。</p>`)
+		if halfPair != "" {
+			// Role off hides the entrance line above; the
+			// missing half still has to be named, or
+			// enabling the tunnel looks like the fix.
+			fmt.Fprintf(&b, `<p class="warn">%s。</p>`,
+				html.EscapeString(linkConfigDeadGuidance(halfPair)))
+		}
 	}
 	if in.intent.offline {
 		b.WriteString(`<p class="warn">隧道硬显式关闭（OFFLINE/DISABLE_ARGO），面板隧道入口不启用，任何开关都压不过；订阅只公布真正在跑的节点。</p>`)
@@ -504,11 +568,10 @@ func (s *runtimeState) driveConnectorRestartNow(requireWSOn bool) {
 			return
 		}
 		// It connected on its own during the delay; do not
-		// bounce a working connector.
-		s.mu.RLock()
-		up, domain := s.tunnelUp, s.argoDomain
-		s.mu.RUnlock()
-		if up && domain != "" && !hardLinkFailure(s.linkFailure()) {
+		// bounce a working connector. Judged by the live
+		// gate: warming-fixed / half-pair over a stale up
+		// flag is not connected and still needs the restart.
+		if s.tunnelLiveNow() {
 			return
 		}
 	}
@@ -529,6 +592,50 @@ func (s *runtimeState) scheduleConnectorRestart(requireWSOn bool) {
 		time.Sleep(consoleSignalDelay)
 		s.driveConnectorRestartNow(requireWSOn)
 	}()
+}
+
+// reachApplyResponseFirst applies one already-persisted
+// /reach action inside a deferred connector window and
+// answers by the pending signal the apply actually recorded
+// -- the same classification /save uses. Pre-classifying by
+// action shape missed the heal-restart a manual apply signals
+// for a dead verdict (warming/stopped/hard failure): an
+// unrelated tcp/udp/auto/off switch or confirm-egress then
+// 303'd back to the entrance and the restart landing right
+// behind it 502'd the follow. Inside the window every signal
+// (connector stop, heal-restart, wedged on recorded as
+// restart, an inherited pending action) is captured first:
+// disruptive answers the 200 intermediate page and signals
+// after the flush + delay; a fresh on / no signal keeps the
+// ordinary 303 and executes right after the flush. Caller
+// holds adminSaveMu; the delayed executor revalidates
+// against current settings, so a save landing in the delay
+// wins exactly as on the /save path.
+func (s *runtimeState) reachApplyResponseFirst(bw *bufio.Writer,
+	req *requestHead, keep bool, base, saved string,
+	apply func()) bool {
+	gen := s.beginDeferredConnectorDrive()
+	apply()
+	s.refreshSubscription()
+	if s.pendingDeferredConnectorDisrupt() {
+		body := saved + "，连接器将在约 1 秒后停止，面板的隧道入口随之关闭。"
+		if s.pendingDeferredConnectorDrive() == "restart" {
+			body = saved + "，连接器将在约 1 秒后重启重新连通，临时域名可能变化。"
+		}
+		resp := s.adminWrite(bw, req, 200,
+			consoleIntermediatePage(base, "已保存", body), nil, keep)
+		go func() {
+			time.Sleep(consoleSignalDelay)
+			s.executeDeferredConnectorDrive(gen)
+			s.refreshSubscription()
+		}()
+		return resp
+	}
+	resp := s.adminWrite(bw, req, 303,
+		adminPage("已应用", "<p>正在返回…</p>"),
+		[]headerPair{{"Location", base + "?saved=1"}}, keep)
+	s.executeDeferredConnectorDrive(gen)
+	return resp
 }
 
 // respondReachAction handles POST <secret>/reach. Caller has
@@ -586,64 +693,37 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		}
 		afterIn := s.currentFormInput()
 		after := deriveForm(afterIn)
-		// Classify before answering. An action that stops
-		// the connector (the tunnel was wanted only for this
-		// node) or restarts it must not signal before the
-		// response is flushed, and must not 303 back to the
-		// entrance it is about to move.
-		connectorStops := before.wantConnector && !after.wantConnector
 		// Applying "on" to a WS node that should already be
 		// running but is not connected used to be a fake
 		// button: driveConnector early-returns for a
 		// launcher-owned tunnel (or an already-started one)
-		// and writes no signal at all. Drive one real
-		// connector restart instead. A fresh start the
-		// connector drive genuinely performs (not requested,
-		// node was off) stays an ordinary action.
-		wsRestart := false
-		if proto == "ws" && v == "on" && after.runWS &&
-			(before.runWS || afterIn.intent.requested) {
-			s.mu.RLock()
-			up, domain := s.tunnelUp, s.argoDomain
-			s.mu.RUnlock()
-			wsRestart = !up || domain == "" ||
-				hardLinkFailure(s.linkFailure())
-		}
+		// and writes no signal at all. Record one real
+		// connector restart instead (inside the deferred
+		// window below, so it classifies disruptive). A
+		// fresh start the connector drive genuinely
+		// performs (not requested, node was off) stays an
+		// ordinary action. Connected is the live gate:
+		// warming-fixed / half-pair over a stale up flag
+		// still earns the restart.
+		wsRestart := proto == "ws" && v == "on" && after.runWS &&
+			(before.runWS || afterIn.intent.requested) &&
+			!s.tunnelLiveNow()
 		consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
-		if connectorStops || wsRestart {
-			body := "节点开关已保存，连接器将在约 1 秒后停止，面板的隧道入口随之关闭。"
-			if wsRestart {
-				body = "节点开关已保存，连接器将在约 1 秒后重启重新连通，临时域名可能变化。"
-			}
-			resp := s.adminWrite(bw, req, 200,
-				consoleIntermediatePage(base, "已保存", body), nil, keep)
-			adminSaveMu.Unlock()
-			go func() {
-				time.Sleep(consoleSignalDelay)
-				// Re-serialise for the apply itself; it
-				// re-derives from current settings, so a
-				// save that landed during the delay wins
-				// and the restart re-validates against it.
-				adminSaveMu.Lock()
-				defer adminSaveMu.Unlock()
+		// Unified deferred window: connector stop, the
+		// manual-apply heal-restart for a dead verdict
+		// (any proto/value -- tcp/udp/auto/off included),
+		// wedged on and inherited pending signals all
+		// classify by the recorded pending action, not by
+		// this press's shape.
+		resp := s.reachApplyResponseFirst(bw, req, keep, base,
+			"节点开关已保存", func() {
 				s.applyForm(true)
-				if wsRestart {
-					s.driveConnectorRestartNow(true)
+				if wsRestart &&
+					deriveForm(s.currentFormInput()).runWS &&
+					!s.tunnelLiveNow() {
+					s.recordDeferredConnectorDrive("restart")
 				}
-				s.refreshSubscription()
-			}()
-			return resp
-		}
-		// Ordinary switch: the 303 is written and flushed
-		// first, only then do the signal/rebuild run, so
-		// neither can cut the response off. The apply still
-		// completes synchronously under adminSaveMu before
-		// this handler returns.
-		resp := s.adminWrite(bw, req, 303,
-			adminPage("已应用", "<p>正在返回…</p>"),
-			[]headerPair{{"Location", base + "?saved=1"}}, keep)
-		s.applyForm(true)
-		s.refreshSubscription()
+			})
 		adminSaveMu.Unlock()
 		return resp
 	case "restart":
@@ -768,13 +848,11 @@ func (s *runtimeState) respondReachAction(bw *bufio.Writer, req *requestHead,
 		s.serverIP = ""
 		s.mu.Unlock()
 		consoleLogPush("[ok] 控制台动作 " + action + " " + proto + " " + value)
-		// Response flushed before the apply, as with the
-		// ordinary node switches above.
-		resp := s.adminWrite(bw, req, 303,
-			adminPage("已应用", "<p>正在返回…</p>"),
-			[]headerPair{{"Location", base + "?saved=1"}}, keep)
-		s.applyForm(true)
-		go s.refreshSubscription()
+		// Same deferred window as node switches: the manual
+		// apply's heal-restart for a dead verdict must not
+		// land right behind a 303 to the dying entrance.
+		resp := s.reachApplyResponseFirst(bw, req, keep, base,
+			"手动入口已保存", func() { s.applyForm(true) })
 		adminSaveMu.Unlock()
 		return resp
 	default:

@@ -451,9 +451,17 @@ func backoffFor(attempt int) time.Duration {
 	return reachConnectorBackoff[attempt]
 }
 
+// hardConnectorFailure is the watchdog-terminal subset of
+// hardLinkFailure: retrying the same start cannot heal it.
+// The config-refusal words (nodomain/notoken/nopair, I4)
+// belong here for the same reason arch/libc do -- the
+// connector refused on configuration, so the watchdog must
+// not bounce it on the ladder; only a config change plus a
+// manual press (manualConnectorRestartReason) restarts it.
 func hardConnectorFailure(reason string) bool {
 	switch reason {
-	case "arch", "libc", "noexec", "cpu", "refused", "manifest":
+	case "arch", "libc", "noexec", "cpu", "refused", "manifest",
+		"nodomain", "notoken", "nopair":
 		return true
 	}
 	return false
@@ -553,7 +561,14 @@ type reachState struct {
 	// connector cancels it outright.
 	driveDeferred      bool
 	drivePendingAction string // "", "off", "on", "restart"
-	drivePendingGen    uint64
+	// drivePendingDisrupt is captured at record time: an
+	// "off" only disrupts when a connector may be carrying
+	// the panel then; the double-insurance off an explicit
+	// -off apply writes over an already-dead tunnel must not
+	// turn an ordinary direct switch into an intermediate
+	// page. Restart (incl. wedged on) always disrupts.
+	drivePendingDisrupt bool
+	drivePendingGen     uint64
 
 	// test seams
 	nowFn              func() time.Time
@@ -692,6 +707,62 @@ func (s *runtimeState) relayPairSet() bool {
 	// suffix spelling, so judge the normalised value.
 	return s.configuredRelayValue("TUNNEL_SECRET") != "" ||
 		relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false) != ""
+}
+
+// linkConfigDeadReason reports the configuration verdicts the
+// connector refuses to start on: fixed mode with an incomplete
+// credential pair (nodomain/notoken/nopair). Since I4 they are
+// in hardLinkFailure's publish list and hardConnectorFailure's
+// watchdog-terminal list too; this helper remains the card/
+// entrance spelling that names the missing half (guidance
+// below) ahead of the generic hard-failure wording.
+func linkConfigDeadReason(reason string) bool {
+	switch reason {
+	case "nodomain", "notoken", "nopair":
+		return true
+	}
+	return false
+}
+
+// linkConfigDeadGuidance is the plain-words diagnosis + fix for
+// a config-dead verdict (and off), so the console names the
+// missing half instead of a bare reason word or "启动中".
+func linkConfigDeadGuidance(reason string) string {
+	switch reason {
+	case "nodomain":
+		return "固定隧道缺固定域名（nodomain）：已填凭据但没填固定域名，补齐固定域名成对，或把隧道模式改成临时域名"
+	case "notoken":
+		return "固定隧道缺凭据（notoken）：已填固定域名但没填凭据，补齐隧道凭据成对，或把隧道模式改成临时域名"
+	case "nopair":
+		return "固定隧道缺凭据和固定域名（nopair）：两者补齐成对，或把隧道模式改成临时域名"
+	case "off":
+		return "连接器已关闭（off）"
+	}
+	return ""
+}
+
+// fixedTunnelHalfPairReason judges the configured pair the way
+// the connector start does (fixed mode requires token+host
+// together, never degrades to quick): "" = complete or not
+// fixed mode, else the nodomain/notoken/nopair word for the
+// missing half. Judged on configured values only -- a running
+// connector's temporary hostname is not a pair half.
+func (s *runtimeState) fixedTunnelHalfPairReason() string {
+	if !strings.EqualFold(strings.TrimSpace(s.getEnv("TUNNEL_MODE", "")), "fixed") {
+		return ""
+	}
+	token := strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET")) != ""
+	host := relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false) != ""
+	switch {
+	case token && host:
+		return ""
+	case token:
+		return "nodomain"
+	case host:
+		return "notoken"
+	default:
+		return "nopair"
+	}
 }
 
 // relayPairCleared is the thin manager's resurrection gate: the
@@ -960,12 +1031,54 @@ func (s *runtimeState) beginDeferredConnectorDrive() uint64 {
 	return r.drivePendingGen
 }
 
+// connectorOnWouldRestart reports whether an "on" signal
+// would restart a connector that may still be carrying the
+// panel (the wedged shape: process running, verdict
+// non-empty, hostname still configured -- the thin manager
+// converts that duplicate on into a restart, classic alike).
+// Such an on is disruptive exactly like a restart: classifying
+// it as a harmless start answered a 303 back to the entrance
+// the restart then cut (502). A fresh start is not disruptive:
+// no verdict (healthy/no-op or never started), or off with the
+// link already down (the heal-off / toggle-on start).
+func (s *runtimeState) connectorOnWouldRestart() bool {
+	return s.linkFailure() != "" && s.connectorMayCarryPanel()
+}
+
+// connectorMayCarryPanel reports whether a connector may be
+// carrying this panel right now: a configured/published name
+// plus a live flag, or a non-off verdict over that name (the
+// wedged/starting shape). Domain residue with verdict off
+// and the link down carries nothing.
+func (s *runtimeState) connectorMayCarryPanel() bool {
+	reason := s.linkFailure()
+	s.mu.RLock()
+	up, domain := s.tunnelUp, s.argoDomain
+	s.mu.RUnlock()
+	if domain == "" {
+		return false
+	}
+	return up || (reason != "" && reason != "off")
+}
+
 // recordDeferredConnectorDrive merges one relay.want action
 // into the pending slot. Restart dominates (it also starts
 // a stopped connector); otherwise the latest specific
-// action wins. Returns false when no deferral window is
-// open and the caller must drive synchronously.
+// action wins. A wedged "on" is recorded as the restart it
+// will actually perform, so every caller's disruptive
+// classification (off/restart -- /save and /reach alike)
+// covers it with no second rule to drift. Returns false
+// when no deferral window is open and the caller must drive
+// synchronously.
 func (s *runtimeState) recordDeferredConnectorDrive(action string) bool {
+	disrupt := action == "restart"
+	if action == "on" && s.connectorOnWouldRestart() {
+		action = "restart"
+		disrupt = true
+	}
+	if action == "off" && s.connectorMayCarryPanel() {
+		disrupt = true
+	}
 	r := s.reach()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -974,6 +1087,9 @@ func (s *runtimeState) recordDeferredConnectorDrive(action string) bool {
 	}
 	if action == "restart" || r.drivePendingAction != "restart" {
 		r.drivePendingAction = action
+	}
+	if disrupt {
+		r.drivePendingDisrupt = true
 	}
 	return true
 }
@@ -987,6 +1103,23 @@ func (s *runtimeState) pendingDeferredConnectorDrive() string {
 	return r.drivePendingAction
 }
 
+// pendingDeferredConnectorDisrupt is the one disruptive
+// classification for a deferred window, judged by the pending
+// signal itself (never by re-deriving what the press "should"
+// do): a restart, a wedged on (recorded as restart), or an
+// off over a connector that may carry the panel stops or
+// bounces the entrance the response travels, so the answer
+// must be the 200 intermediate page. An inherited pending
+// action from an earlier save classifies the same way, which
+// is what keeps a heal-restart recorded by an unrelated node
+// switch from hiding behind a 303.
+func (s *runtimeState) pendingDeferredConnectorDisrupt() bool {
+	r := s.reach()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.drivePendingAction != "" && r.drivePendingDisrupt
+}
+
 // cancelDeferredConnectorDrive drops any pending action and
 // closes the window: a synchronous save that is about to
 // drive the connector itself has taken over the final
@@ -997,6 +1130,7 @@ func (s *runtimeState) cancelDeferredConnectorDrive() {
 	r.drivePendingGen++
 	r.driveDeferred = false
 	r.drivePendingAction = ""
+	r.drivePendingDisrupt = false
 	r.mu.Unlock()
 }
 
@@ -1017,6 +1151,7 @@ func (s *runtimeState) executeDeferredConnectorDrive(gen uint64) {
 	action := r.drivePendingAction
 	r.driveDeferred = false
 	r.drivePendingAction = ""
+	r.drivePendingDisrupt = false
 	r.mu.Unlock()
 	if action == "" {
 		return
@@ -1037,7 +1172,10 @@ func (s *runtimeState) executeDeferredConnectorDrive(gen uint64) {
 // verdict earns a connector restart on a manual save/apply:
 // warming that never connected, stopped/download/refused,
 // and every hard failure (arch/libc/noexec/cpu/manifest/
-// load/start). The watchdog retries some of these on a long
+// load/start, plus the config-refusal words nodomain/
+// notoken/nopair -- after the operator fixes the pair the
+// stale refusal word is exactly what the press must clear).
+// The watchdog retries some of these on a long
 // ladder and terminal hard failures never; an operator
 // pressing 应用/保存 is the rescue either way, and used to
 // signal nothing at all for every reason except off.
@@ -1155,13 +1293,12 @@ func (s *runtimeState) driveConnector(f reachForm, in reachFormInput, pairCleare
 		if !manualConnectorRestartReason(reason) {
 			return false
 		}
-		if reason == "warming" {
-			s.mu.RLock()
-			up := s.tunnelUp
-			s.mu.RUnlock()
-			if up {
-				return false
-			}
+		if reason == "warming" && s.tunnelLiveNow() {
+			// Warming over a live (temporary-host) link is
+			// registered; warming over a fixed hostname
+			// with a stale up flag is not, and the manual
+			// press is its rescue.
+			return false
 		}
 		r.mu.Lock()
 		now := r.now()
@@ -1680,13 +1817,18 @@ func (s *runtimeState) reachPublishable() (tcp, udp, ws bool) {
 	built, liveTCP, liveUDP, liveWS, errCode := s.engineActual()
 	s.mu.RLock()
 	certOK := s.certPin != ""
-	domain, tunnelUp, disabled, inboundLive := s.argoDomain, s.tunnelUp, s.disableArgo, s.argoInboundLive
+	inboundLive := s.argoInboundLive
 	s.mu.RUnlock()
 	tcp = f.pubTCP && engineLiveOK(built, errCode, liveTCP)
 	udp = f.pubUDP && certOK && engineLiveOK(built, errCode, liveUDP)
-	ws = f.pubWS && domain != "" && tunnelUp && !disabled && inboundLive &&
+	// One live gate for publishable, status/output cards and
+	// entrances: tunnelLiveNow (suppressing verdicts and
+	// config-dead refusals included), never bare
+	// tunnelUp&&domain, which advertised a dead entrance
+	// under hard failure / warming-fixed / half-pair.
+	ws = f.pubWS && inboundLive &&
 		engineLiveOK(built, errCode, liveWS) &&
-		!linkSuppressesRelay(s.linkFailure(), domain)
+		s.tunnelLiveNow()
 	return tcp, udp, ws
 }
 
@@ -1738,7 +1880,8 @@ func (s *runtimeState) connectorWatchdog() {
 	r.mu.Unlock()
 	switch reason {
 	case "", "warming", "off", "refused", "stopped", "download",
-		"load", "start", "cpu", "arch", "libc", "noexec", "manifest":
+		"load", "start", "cpu", "arch", "libc", "noexec", "manifest",
+		"nodomain", "notoken", "nopair":
 	default:
 		// Unknown verdict (panel LINK_FAIL typo, or a newer
 		// launcher's reason word against this core): no
@@ -2254,17 +2397,21 @@ type telegramEntrySet struct {
 	tunnelEntry, tunnelPanel, tunnelSub string
 }
 
-// tunnelLiveNow is the connector fact TG/panel entrances gate on:
+// tunnelLiveNow is the connector fact TG/panel entrances, the
+// status/output cards and the publishable set all gate on:
 // confirmed up, not disabled, no suppressing link verdict (hard
 // failure, or warming over a fixed hostname; warming over a
-// temporary hostname is already registered). A residual domain
-// with a dead connector is not an entrance.
+// temporary hostname is already registered) and no config-dead
+// refusal (fixed half-pair). A residual domain with a dead
+// connector is not an entrance, however stale tunnelUp is.
 func (s *runtimeState) tunnelLiveNow() bool {
 	s.mu.RLock()
 	up, disabled, domain := s.tunnelUp, s.disableArgo, s.argoDomain
 	s.mu.RUnlock()
+	reason := s.linkFailure()
 	return up && !disabled && domain != "" &&
-		!linkSuppressesRelay(s.linkFailure(), domain)
+		!linkSuppressesRelay(reason, domain) &&
+		!linkConfigDeadReason(reason)
 }
 
 // telegramEntries builds both entrances for the operator card,

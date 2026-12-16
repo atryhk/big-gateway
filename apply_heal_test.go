@@ -187,7 +187,20 @@ func TestApplyHealNoIntentNoMisfire(t *testing.T) {
 			setup(s)
 			t.Setenv("LINK_FAIL", "stopped")
 			form := url.Values{}
-			if v := s.getEnv("TUNNEL_ENABLE", ""); v != "" {
+			if name == "mode-off" {
+				// H2: under TUNNEL_MODE=off the switch
+				// displays its actual state (0), so an
+				// unchanged whole-form save submits
+				// 0 + mode=off. Submitting the stored
+				// TUNNEL_ENABLE=1 is no longer "unchanged"
+				// -- it is the documented toggle-on escape
+				// hatch that clears mode=off (see
+				// TestH2ModeOffToggleOnEscape), not a
+				// heal misfire. Judge no-intent on the
+				// form the operator actually sees.
+				form["TUNNEL_ENABLE"] = []string{"0"}
+				form["TUNNEL_MODE"] = []string{"off"}
+			} else if v := s.getEnv("TUNNEL_ENABLE", ""); v != "" {
 				form["TUNNEL_ENABLE"] = []string{v} // unchanged
 			}
 			if _, err := s.adminSave("secret", form); err != nil {

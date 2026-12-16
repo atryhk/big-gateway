@@ -669,7 +669,15 @@ def low_mem_active():
     return 0 < limit <= LOW_MEM_CEILING
 
 
-_TRUTHY = {"1", "true", "yes", "on"}
+# 与核心 envTruthy 同集（含 "enabled"）：核心认
+# TUNNEL_ENABLE=enabled 为开、启动器不认时，面板显示开着、
+# 连接器却根本不拉，两边对"要不要隧道"打架。判读统一走
+# _truthy（strip+lower，核心口径），别再内联小一号的集合。
+_TRUTHY = {"1", "true", "yes", "on", "enabled"}
+
+
+def _truthy(value):
+    return (value or "").strip().lower() in _TRUTHY
 
 
 def _tunnel_hard_off():
@@ -677,10 +685,10 @@ def _tunnel_hard_off():
     环境与密封配置都查，任何档位都压不过。初始决策与
     relay.want watcher 共用同一谓词。"""
     for name in ("OFFLINE_MODE", "DISABLE_ARGO"):
-        if env(name).lower() in _TRUTHY:
+        if _truthy(env(name)):
             return True
     built = settings()
-    return any(built.get(name, "").lower() in _TRUTHY
+    return any(_truthy(built.get(name, ""))
                for name in ("OFFLINE_MODE", "DISABLE_ARGO"))
 
 
@@ -698,7 +706,7 @@ def _tunnel_forced_by_env():
         return False
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
-        return flag in {"1", "true", "yes", "on"}
+        return _truthy(flag)
     return any(env(name) for name in ("TUNNEL_SECRET", "ARGO_AUTH",
                "TUNNEL_TOKEN", "PUBLIC_HOST", "ARGO_DOMAIN"))
 
@@ -752,17 +760,17 @@ def tunnel_requested():
         return False
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
-        return flag in {"1", "true", "yes", "on"}
+        return _truthy(flag)
     for name in ("TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN",
                  "PUBLIC_HOST", "ARGO_DOMAIN"):
         if env(name):
             return True
     built = settings()
-    if built.get("OFFLINE_MODE", "").lower() in {"1", "true", "yes", "on"}:
+    if _truthy(built.get("OFFLINE_MODE", "")):
         return False
     flag = built.get("TUNNEL_ENABLE", "").lower()
     if flag:
-        return flag in {"1", "true", "yes", "on"}
+        return _truthy(flag)
     # 存量别名凭据对（无控制台标记）与核心同口径认。
     return any(built.get(name) for name in
                ("TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN"))
@@ -777,7 +785,7 @@ def _no_egress_hard():
     """
     if _tunnel_hard_off():
         return True
-    return env(_m("PYKIT_NO_EGRESS")).lower() in {"1", "true", "yes", "on"}
+    return _truthy(env(_m("PYKIT_NO_EGRESS")))
 
 
 def no_egress():
@@ -2788,6 +2796,41 @@ def state_of(lib):
     except Exception:
         return ""
 
+
+def lasterr_of(lib):
+    """cf_lasterr 原文（旧模块无此符号时空串）。
+
+    只供 _refusal_word 白名单判读：原文可能是自由文本
+    错误，绝不原样进 LINK_FAIL/面板。"""
+    try:
+        fn = lib.cf_lasterr
+        fn.restype = ctypes.c_void_p
+        return _take_cstr(fn()).strip()
+    except Exception:
+        return ""
+
+
+# 连接器配置拒绝专用词（隧道模块 resolveTunnelStart 闩进
+# cf_state/cf_lasterr）：有令牌没域名/有域名没令牌/fixed
+# 两样都缺/显式 off。配置不改重试多少次都还是拒绝，必须
+# 原词进 LINK_FAIL 让面板说清缺哪一半，不能压成 generic
+# "start" 被自重试与 watchdog 反复重启注定被拒的连接器。
+_REFUSAL_WORDS = {"nodomain", "notoken", "nopair", "off"}
+
+
+def _refusal_word(lib):
+    """cf_start 失败后读模块闩住的拒绝词，无则空串。
+
+    cf_state 与 cf_lasterr 都读（模块两处同闩）：任一命中
+    白名单即专用词；自由文本/stopped/idle 一律不认，调用
+    方回退 "start"。须在清理 cf_stop 之前读，免得垂死
+    连接器的退出错误先把 cf_lasterr 覆盖掉。"""
+    for word in (state_of(lib), lasterr_of(lib)):
+        if word.strip().lower() in _REFUSAL_WORDS:
+            return word.strip().lower()
+    return ""
+
+
 class _nullcontext:
     def __enter__(self):
         return None
@@ -3067,6 +3110,9 @@ def main():
     def _schedule_retry(gen, failure):
         # classic 单例超时/cf_start 失败自重试(team06 P2-3):
         # 20/40/80s 共 3 次,与 desired 代次联动,新意图胜出。
+        # 配置拒绝词（nodomain/notoken/nopair/off）不在表内：
+        # 配置不改重试必再拒，专用词留在 LINK_FAIL 等操作员
+        # 修好凭据对/模式后手动 on/restart。
         if failure not in ("start", "download", "load"):
             return
         with relay_lock:
@@ -3171,21 +3217,28 @@ def main():
                 connector.cf_stop.restype = ctypes.c_int
                 if connector.cf_start(
                         ("http://127.0.0.1:%d" % port()).encode()) != 0:
-                    # cf_start 失败也要 cf_stop：半启动的连接器
-                    # 可能已经占了 stdio/监听，不收尾下次 on 会撞。
+                    # 先读拒绝词再 cf_stop 收尾：配置拒绝
+                    # （nodomain/notoken/nopair/off）原词进
+                    # LINK_FAIL，不压成 generic "start"；
+                    # 半启动的连接器可能已经占了 stdio/监听，
+                    # 不收尾下次 on 会撞。
+                    failure = _refusal_word(connector) or "start"
                     try:
                         connector.cf_stop()
                     except Exception:
                         pass
-                    connector, failure = None, "start"
+                    connector = None
                 else:
                     _clear_pack(fetch_name)
                     host = host_of(connector, LINK_WAIT,
                                    alive=lambda: not _superseded(gen))
                     if not host:
-                        failure = ("stopped"
-                                   if state_of(connector) == "stopped"
-                                   else "warming")
+                        # 拒绝词优先于 warming：模块已闩明
+                        # 配置拒绝时不能假装还在注册中。
+                        failure = (_refusal_word(connector)
+                                   or ("stopped"
+                                       if state_of(connector) == "stopped"
+                                       else "warming"))
             except Exception:
                 if connector is not None:
                     try:

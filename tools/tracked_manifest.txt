@@ -1,6 +1,6 @@
 # 入仓清单：快照必须带齐的全部文件。
 # 刷新: python3 tools/check_tracked_files.py --update
-# count: 442
+# count: 444
 .gitattributes
 .github/workflows/docs.yml
 .github/workflows/launcher.yml
@@ -66,6 +66,7 @@ bugfix8_c_test.go
 bugfix8_d_test.go
 bugfix8_f_test.go
 bugfix8_g_test.go
+bugfix9_h2_test.go
 build.sh
 build_defaults.go
 connector_heal_test.go
@@ -147,6 +148,7 @@ presence_ws_test.go
 ratelimit_loopback_test.go
 reach.go
 reach_admin.go
+reach_h3_pin_test.go
 reach_hooks.go
 reach_test.go
 registry.go

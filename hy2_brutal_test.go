@@ -221,11 +221,34 @@ func dialHy2Through(t *testing.T, s *runtimeState, recvBPS, sendBPS uint64) (bru
 			"(replies are dropped); the live HY2 dial cannot run here, " +
 			"it runs in CI where loopback UDP works")
 	}
+	// Isolate on a unique free UDP port, the same guard the
+	// merge_test.go engine tests carry: simBoot pins hy2Port to
+	// the fixed sim port 10385, which a residual listener in
+	// this process (an earlier test's heartbeat watcher
+	// re-binding on its 2s tick, an unclosed engine) or a
+	// parallel test process may legitimately hold. With 10385
+	// held, both HY2 ladder binds fail, the engine starts
+	// degraded without HY2 and returns nil, and the dial below
+	// then waits out its whole context deadline against a
+	// socket that is not HY2 -- the aarch64 CI failure this
+	// guards against (both dial tests, DialConn context
+	// deadline exceeded). The assertions are unchanged, just
+	// aimed at a port only this engine could own.
+	s.hy2Port = freeUDPPort(t)
 	if err := s.startEmbeddedEngine(); err != nil {
 		if strings.Contains(err.Error(), "with_utls") {
 			t.Skip("engine needs -tags with_utls (the production build tags)")
 		}
 		t.Fatalf("startEmbeddedEngine: %v", err)
+	}
+	// Fail fast and say why if the degradation ladder dropped
+	// HY2 anyway (bind refused on the isolated port too):
+	// dialing a port with no HY2 behind it only surfaces as a
+	// 20s DialConn deadline, which reads like a protocol hang.
+	if !s.hy2LiveForHeartbeat() {
+		t.Fatalf("engine started without a live HY2 inbound on UDP %d "+
+			"(degradation ladder dropped it; the dial would only "+
+			"time out)", s.hy2Port)
 	}
 	t.Cleanup(func() {
 		s.mu.RLock()

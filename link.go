@@ -285,12 +285,19 @@ func (s *runtimeState) linkFailure() string {
 // off/arch/libc/noexec 必须在列：
 // 密封配置里带着固定域名时，启动器跳过隧道只写 LINK_FAIL=off，核心若不认，
 // 就会公布一个连接器根本不存在的 vmess 节点。
+// nodomain/notoken/nopair 同理（I4）：固定模式凭据对不全时连接器
+// 配置拒绝、根本没起，notoken 形态配置里恰好带着固定域名，
+// 不在表内就会把死节点公布出去。它们同时进 hardConnectorFailure
+// 与 watchdog 已知词表：watchdog 不重试注定被拒的启动（配置不改
+// 重试必再拒），手动保存/应用的 heal-restart 仍可信号（操作员
+// 修好凭据对后 LINK_FAIL 还是旧词，手动 press 是救活路）。
 // 固定隧道的部署无论如何都会在配置里带着域名，所以少了这个判断，核心就会公布一个
 // 连接器根本不存在的隧道节点：看起来健康，实际一个字节也带不动。
 func hardLinkFailure(reason string) bool {
 	switch reason {
 	case "refused", "download", "load", "start", "cpu", "stopped", "off",
-		"arch", "libc", "noexec", "manifest":
+		"arch", "libc", "noexec", "manifest",
+		"nodomain", "notoken", "nopair":
 		return true
 	}
 	return false

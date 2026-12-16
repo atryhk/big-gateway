@@ -22,6 +22,10 @@ func TestHardLinkFailureCoversTerminalReasons(t *testing.T) {
 		"arch",     // 架构不对，模块根本映射不了
 		"libc",     // libc 版本不够
 		"noexec",   // 挂载 noexec，dlopen 不了
+		"manifest", // 清单不为本资产背书
+		"nodomain", // 固定模式有令牌没域名，连接器配置拒绝
+		"notoken",  // 固定模式有域名没令牌，配置里恰带固定域名
+		"nopair",   // 固定模式两样都缺
 	} {
 		if !hardLinkFailure(reason) {
 			t.Errorf("%q 应该压掉隧道节点", reason)
@@ -60,6 +64,25 @@ func TestLinkFailureRoundTripsThroughHardFailure(t *testing.T) {
 		s.envOverrides = map[string]string{"LINK_FAIL": raw}
 		if !hardLinkFailure(s.linkFailure()) {
 			t.Errorf("LINK_FAIL=%q 归一化后应该压掉隧道节点", raw)
+		}
+	}
+}
+
+// 配置拒绝词同时是 watchdog 终局词（I4）：配置不改重试必再拒，
+// watchdog 不许在梯子上反复重启；手动 press 的救活路在
+// manualConnectorRestartReason，不在这里。
+func TestHardConnectorFailureCoversConfigRefusals(t *testing.T) {
+	for _, reason := range []string{"nodomain", "notoken", "nopair"} {
+		if !hardConnectorFailure(reason) {
+			t.Errorf("%q 应该是 watchdog 终局词", reason)
+		}
+		if !linkSuppressesRelay(reason, "fixed.example.test") {
+			t.Errorf("%q 应该压掉固定域名节点公布", reason)
+		}
+	}
+	for _, reason := range []string{"warming", "stopped", "download", "off", ""} {
+		if hardConnectorFailure(reason) {
+			t.Errorf("%q 不该是 watchdog 终局词", reason)
 		}
 	}
 }

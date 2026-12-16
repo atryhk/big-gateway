@@ -531,18 +531,26 @@ function port() {
     return 3000;
 }
 
-const TRUTHY = ['1', 'true', 'yes', 'on'];
+// 与核心 envTruthy 同集（含 'enabled'）：核心认
+// TUNNEL_ENABLE=enabled 为开、启动器不认时，面板显示开着、
+// 连接器却根本不拉。判读统一走 truthy（trim+lower，核心
+// 口径），别再内联小一号的集合。
+const TRUTHY = ['1', 'true', 'yes', 'on', 'enabled'];
+
+function truthy(value) {
+    return TRUTHY.includes(String(value || '').trim().toLowerCase());
+}
 
 // 硬显式关：OFFLINE_MODE / DISABLE_ARGO 任一拼写为真即关，环境与
 // 密封配置都查，任何档位都压不过。初始决策与 relay.want watcher
 // 共用同一谓词。
 function tunnelHardOff() {
     for (const name of ['OFFLINE_MODE', 'DISABLE_ARGO']) {
-        if (TRUTHY.includes((env(name) || '').toLowerCase())) return true;
+        if (truthy(env(name))) return true;
     }
     const built = settings();
     return ['OFFLINE_MODE', 'DISABLE_ARGO'].some(
-        (name) => TRUTHY.includes((built[name] || '').toLowerCase()));
+        (name) => truthy(built[name]));
 }
 
 // TUNNEL_MODE=off（软显式关）：初始决策不起；watcher 是否执行
@@ -560,18 +568,18 @@ function tunnelRequested() {
         return false;
     }
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
-    if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
+    if (flag) return truthy(flag);
     for (const name of ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN',
             'PUBLIC_HOST', 'ARGO_DOMAIN']) {
         if (env(name)) return true;
     }
     // 构建自带的默认值，放在密封配置文件里。
     const built = settings();
-    if (['1', 'true', 'yes', 'on'].includes((built.OFFLINE_MODE || '').toLowerCase())) {
+    if (truthy(built.OFFLINE_MODE)) {
         return false;
     }
     const bflag = (built.TUNNEL_ENABLE || '').toLowerCase();
-    if (bflag) return ['1', 'true', 'yes', 'on'].includes(bflag);
+    if (bflag) return truthy(bflag);
     // 存量别名凭据对（无控制台标记）与核心同口径认。
     return ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN']
         .some((n) => !!built[n]);
@@ -684,7 +692,7 @@ function lowMemActive() {
 function tunnelForcedByEnv() {
     if (tunnelHardOff() || tunnelModeOff()) return false;
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
-    if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
+    if (flag) return truthy(flag);
     return ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN',
         'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
 }
@@ -736,7 +744,7 @@ function noteLowMemTunnelSkip() {
 function noEgressHard() {
     if (tunnelHardOff()) return true;
     const legacy = (env(_m('PYKIT_NO_EGRESS')) || '').toLowerCase();
-    return ['1', 'true', 'yes', 'on'].includes(legacy);
+    return truthy(legacy);
 }
 
 // 是否完全跳过连接器模块。
@@ -2311,6 +2319,37 @@ function stateOf(lib) {
     }
 }
 
+// cf_lasterr 原文（旧模块无此符号时空串）。只供
+// refusalWord 白名单判读：原文可能是自由文本错误，
+// 绝不原样进 LINK_FAIL/面板。
+function lasterrOf(lib) {
+    try {
+        return takeCStr(lib, 'cf_lasterr').trim();
+    } catch (e) {
+        return '';
+    }
+}
+
+// 连接器配置拒绝专用词（隧道模块 resolveTunnelStart 闩进
+// cf_state/cf_lasterr）：有令牌没域名/有域名没令牌/fixed
+// 两样都缺/显式 off。配置不改重试多少次都还是拒绝，必须
+// 原词进 LINK_FAIL 让面板说清缺哪一半，不能压成 generic
+// 'start' 被自重试与 watchdog 反复重启注定被拒的连接器。
+const REFUSAL_WORDS = ['nodomain', 'notoken', 'nopair', 'off'];
+
+// cf_start 失败后读模块闩住的拒绝词，无则空串。cf_state
+// 与 cf_lasterr 都读（模块两处同闩）：任一命中白名单即
+// 专用词；自由文本/stopped/idle 一律不认，调用方回退
+// 'start'。须在清理 cf_stop 之前读，免得垂死连接器的
+// 退出错误先把 cf_lasterr 覆盖掉。
+function refusalWord(lib) {
+    for (const word of [stateOf(lib), lasterrOf(lib)]) {
+        const w = word.trim().toLowerCase();
+        if (REFUSAL_WORDS.includes(w)) return w;
+    }
+    return '';
+}
+
 // 连接器域名与存活的长期守护，与 thin 核心 watchHost 同口径，
 // 与 Python 版 watch_host 同一逻辑。旧版只在首发域名没拿到时
 // 启动、拿到就退出、30 分钟到点也退出：重连换了临时域名没人
@@ -2530,6 +2569,9 @@ async function main() {
     const scheduleRetry = (gen, failure) => {
         // classic 单例超时/cf_start 失败自重试 20/40/80s×3,
         // 与 desired 代次联动,新意图胜出(team06 P2-3)。
+        // 配置拒绝词（nodomain/notoken/nopair/off）不在表内：
+        // 配置不改重试必再拒，专用词留在 LINK_FAIL 等操作员
+        // 修好凭据对/模式后手动 on/restart。
         if (!['start', 'download', 'load'].includes(failure)) return;
         if (state.down || gen !== state.gen || state.connector ||
             state.desired !== null || state.retry >= 3) return;
@@ -2614,17 +2656,22 @@ async function main() {
                 connector.func('int cf_stop()');
                 if (await ffiCall(cfStart,
                         'http://127.0.0.1:' + port()) !== 0) {
-                    // cf_start 失败也要 cf_stop 收尾半启动状态。
+                    // 先读拒绝词再 cf_stop 收尾半启动状态：
+                    // 配置拒绝（nodomain/notoken/nopair/off）
+                    // 原词进 LINK_FAIL，不压成 generic 'start'。
+                    failure = refusalWord(connector) || 'start';
                     await cfStop(connector);
                     connector = null;
-                    failure = 'start';
                 } else {
                     clearPack(fetchName);
                     host = await hostOf(connector, LINK_WAIT_MS,
                         () => !superseded(gen));
                     if (!host) {
-                        failure = stateOf(connector) === 'stopped'
-                            ? 'stopped' : 'warming';
+                        // 拒绝词优先于 warming：模块已闩明
+                        // 配置拒绝时不能假装还在注册中。
+                        failure = refusalWord(connector)
+                            || (stateOf(connector) === 'stopped'
+                                ? 'stopped' : 'warming');
                     }
                 }
             } catch (e) {
@@ -2858,7 +2905,8 @@ module.exports = {
     _internals: { withQuietStdio, createMemfd, coverName, libcHandle,
                   stageModule, mapStaged, releaseStaged,
                   debugEnabled, writeFatalRecord,
-                  watchHost, noEgressHard, port, download, adopt, diskName, parseSettings },
+                  watchHost, noEgressHard, port, download, adopt, diskName, parseSettings,
+                  refusalWord, truthy },
 };
 
 

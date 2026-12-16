@@ -15,6 +15,10 @@ package main
 //   - cf_host is polled and published as PUBLIC_HOST with LINK_FAIL
 //     cleared, exactly the contract the classic launcher maintains, so
 //     refreshSubscription adopts the host and publishes the node;
+//   - a cf_start configuration refusal is read back from
+//     cf_state/cf_lasterr and written to LINK_FAIL as its dedicated
+//     word (nodomain/notoken/nopair/off), never flattened into the
+//     generic "start", and earns no retry until the config changes;
 //   - turning it off calls cf_stop and writes LINK_FAIL=off.
 //
 // Classic deployments never set the plugin mode and are untouched
@@ -48,6 +52,63 @@ type netPlugin interface {
 	stop() int
 	host() string
 	state() string
+}
+
+// netPluginLastErr is the optional cf_lasterr half of the
+// connector ABI. The dlopen shim does not expose it yet, so
+// it is probed by type assertion instead of widening the
+// interface every fake/shim must satisfy: cf_state already
+// carries the same dedicated refusal word (the module
+// latches it in both), and cf_lasterr is read too when a
+// shim provides it, so the diagnosis survives either way.
+type netPluginLastErr interface {
+	lastErr() string
+}
+
+// connectorRefusalWord is the configuration-refusal
+// vocabulary the connector module latches into cf_state /
+// cf_lasterr when cf_start refuses on configuration
+// (resolveTunnelStart in the tunnel module): token without
+// domain, domain without token, fixed mode with neither,
+// or an explicit off mode. These are operator verdicts, not
+// transient failures -- retrying the same start can only
+// refuse again until the configuration changes, so they
+// must reach LINK_FAIL as their own word (the panel then
+// says which half is missing) instead of being flattened
+// into the generic "start" the slow-exit retry loop and
+// the watchdog ladder keep bouncing. Anything else the
+// module reports (free-text lastErr, stopped/idle/noanswer)
+// is not a refusal verdict and maps to "".
+func connectorRefusalWord(words ...string) string {
+	for _, w := range words {
+		switch strings.ToLower(strings.TrimSpace(w)) {
+		case "nodomain", "notoken", "nopair", "off":
+			return strings.ToLower(strings.TrimSpace(w))
+		}
+	}
+	return ""
+}
+
+// startFailureReason names a failed cf_start: the module's
+// latched refusal word when it refused on configuration,
+// else the generic "start" (slow previous exit, singleton
+// contention, stop latch -- shapes a bounded retry can
+// actually heal). Read immediately after the failed start,
+// before any cleanup stop: the refusal latch survives
+// cf_stop by design, but a dying connector's exit error
+// must not get the chance to overwrite cf_lasterr first.
+func startFailureReason(plugin netPlugin) string {
+	if plugin == nil {
+		return "start"
+	}
+	words := []string{plugin.state()}
+	if le, ok := plugin.(netPluginLastErr); ok {
+		words = append(words, le.lastErr())
+	}
+	if word := connectorRefusalWord(words...); word != "" {
+		return word
+	}
+	return "start"
 }
 
 type netManager struct {
@@ -1374,6 +1435,15 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	}
 	origin := "http://127.0.0.1:" + itoa(m.s.port)
 	startRC := plugin.start(origin)
+	// Name the failure before anything else can move the
+	// module state: a configuration refusal (nodomain/
+	// notoken/nopair/off) is latched in cf_state/cf_lasterr
+	// right now and must reach LINK_FAIL as itself, not as
+	// the generic "start" (see startFailureReason).
+	failReason := ""
+	if startRC != 0 {
+		failReason = startFailureReason(plugin)
+	}
 	m.startMu.Unlock()
 
 	m.applyMu.Lock()
@@ -1408,7 +1478,7 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	}
 	if startRC != 0 {
 		m.applyMu.Unlock()
-		m.finishStartFailure(seq, "start")
+		m.finishStartFailure(seq, failReason)
 		return
 	}
 	m.running = true
@@ -1449,7 +1519,12 @@ func (m *netManager) finishSupersededStart(seq uint64) {
 // hard failure the watchdog will not retry, so without this
 // one slow exit killed the tunnel until the next manual
 // toggle. Retries re-check intentSeq, so an off in the
-// meantime cancels them.
+// meantime cancels them. A configuration refusal word
+// (nodomain/notoken/nopair/off, see connectorRefusalWord)
+// deliberately earns no retry here: the same start under
+// the same configuration refuses again, so the word stands
+// in LINK_FAIL for the panel until the operator fixes the
+// pair/mode and a fresh on/restart lands.
 var netStartRetryDelay = 20 * time.Second
 
 func (m *netManager) finishStartFailure(seq uint64, reason string) {

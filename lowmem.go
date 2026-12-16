@@ -47,7 +47,8 @@ package main
 // 它误读成操作员的选择并在下次保存时钉死。
 //
 // 同一次直读顺带把控制台的隧道决定回放到 environ（见
-// applyBootSettingsReplay）：TUNNEL_MODE 墓碑与 relay 三项。
+// applyBootSettingsReplay）：TUNNEL_MODE 墓碑、relay 三项与
+// CDN_PROTOCOL 传输方式。
 // 放在这里是因为这是 scrub/snapshot 之前唯一能改 environ 的
 // 时机；面板环境里的旧值若留到 snapshot，getEnv 的环境优先
 // 顺序会让它压过 settings，控制台的决定重启后“复活”成旧值。
@@ -410,6 +411,14 @@ func lowMemExplicit() (bool, bool) {
 //     连旧拼写别名一起清，免得 ARGO_* 把旧值带回来（与
 //     classic 启动器 apply_console_relay_settings 同口径，
 //     只是 classic 漏了 TUNNEL_MODE、thin 根本不回放）。
+//   - CDN_PROTOCOL 同入回放名单：连接器只从 environ 读传输
+//     方式，控制台存进 settings 的 quic/auto 不回放就永远
+//     按 http2 跑、控制台还显示已改。它不是墓碑键，空值
+//     不是决定、不压面板变量；无所有权标记时只补缺
+//     （environ 两种拼写都空才填，面板变量仍压过 settings，
+//     与 lookupEnv 优先级一致），有标记时控制台值说了算
+//     并清 ARGO_PROTOCOL 别名。只认 http2/quic/auto 并规范
+//     小写，与核心/连接器的校验口径一致，垃圾值不回放。
 //   - 无标记的存量 settings 凭据对补缺回放（G2 P1）：旧版
 //     把令牌+固定域名封进 settings 却没写 RELAY_CONSOLE，
 //     回放不进 environ，连接器按无凭据跑 quick，核心 adopt
@@ -452,8 +461,17 @@ func applyBootSettingsReplay(saved map[string]string) {
 	if saved["RELAY_CONSOLE"] == "1" {
 		for _, key := range []string{
 			"TUNNEL_ENABLE", "TUNNEL_SECRET", "PUBLIC_HOST", "TUNNEL_MODE",
+			"CDN_PROTOCOL",
 		} {
 			if v, ok := saved[key]; ok {
+				if key == "CDN_PROTOCOL" {
+					// Not a tombstone key: an empty
+					// settings entry is no decision
+					// and must not clear a panel
+					// transport; a non-empty one is
+					// handled (validated) below.
+					continue
+				}
 				setOrClear(key, v)
 			}
 		}
@@ -466,6 +484,19 @@ func applyBootSettingsReplay(saved map[string]string) {
 		}
 	} else if v, ok := saved["TUNNEL_MODE"]; ok {
 		setOrClear("TUNNEL_MODE", v)
+	}
+	// CDN_PROTOCOL replay (see the function comment). Before
+	// the explicit-off returns below: the transport must
+	// already be in the environ when the tunnel is later
+	// enabled hot, not only on boots where it starts on.
+	switch proto := strings.ToLower(strings.TrimSpace(saved["CDN_PROTOCOL"])); proto {
+	case "http2", "quic", "auto":
+		if saved["RELAY_CONSOLE"] == "1" ||
+			(bootEnvRaw("CDN_PROTOCOL") == "" &&
+				bootEnvRaw("ARGO_PROTOCOL") == "") {
+			setOrClear("CDN_PROTOCOL", proto)
+			_ = envUnset("ARGO_PROTOCOL")
+		}
 	}
 
 	mode := strings.ToLower(bootEnvRaw("TUNNEL_MODE"))

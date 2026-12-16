@@ -341,17 +341,22 @@ func (s *runtimeState) consoleCopyRow() string {
 	return b.String()
 }
 
-// 输出卡：隧道域名 + 最近日志 + 说明。
+// 输出卡：隧道域名 + 最近日志 + 说明。连通判定走
+// tunnelLiveNow（与状态卡/入口/可公布集同一把关，I4）：
+// 裸 tunnelUp&&domain 会在硬失败/warming-固定/凭据对不全
+// （nodomain/notoken/nopair）时把死域名写成已连通的
+// 临时/固定域名。
 func (s *runtimeState) consoleOutputCard() string {
 	s.mu.RLock()
-	domain, tunnelUp := s.argoDomain, s.tunnelUp
+	domain := s.argoDomain
 	s.mu.RUnlock()
+	live := s.tunnelLiveNow()
 	var b strings.Builder
 	b.WriteString(`<div class="card"><label>隧道域名</label><div class="note">`)
 	switch {
-	case tunnelUp && domain != "" && isTempRelayHost(domain):
+	case live && isTempRelayHost(domain):
 		b.WriteString(html.EscapeString(domain) + `（临时域名，重启会换）`)
-	case tunnelUp && domain != "":
+	case live:
 		b.WriteString(html.EscapeString(domain) + `（固定域名，重启不变）`)
 	case domain != "":
 		b.WriteString(html.EscapeString(domain) + `（隧道未连通，原因见上方状态）`)
