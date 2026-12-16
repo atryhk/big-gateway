@@ -556,6 +556,16 @@ func (s *runtimeState) ownedSettingsValue(key string) (string, bool) {
 		return "", false
 	}
 	if owned {
+		// An empty TUNNEL_ENABLE in console-owned settings is
+		// not a decision: the switch defaults on (build
+		// default), and a whole-form save that recorded the
+		// empty spelling must not blank that default and
+		// silently kill the tunnel (2026-12-16 regression:
+		// restart came up with only the two direct nodes).
+		// Explicit off is stored as "0" and still wins.
+		if key == "TUNNEL_ENABLE" && strings.TrimSpace(v) == "" {
+			return "", false
+		}
 		return strings.TrimSpace(v), true
 	}
 	if tombstoneSettingsKey(key) && strings.TrimSpace(v) == "" {

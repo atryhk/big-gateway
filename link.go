@@ -217,6 +217,13 @@ func (s *runtimeState) relayHost() string {
 // for cf_start to read as a fixed domain. A canonical temp
 // name is the live publish and is never touched here.
 func (s *runtimeState) republishConfiguredFixedHost() {
+	r := s.reach()
+	r.mu.Lock()
+	fellBack := r.fixedFallback
+	r.mu.Unlock()
+	if fellBack {
+		return // dead pair must not resurrect behind the quick fallback
+	}
 	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
 		if v := environValueOf(key); v != "" &&
 			tempRelayHostValue(v) && v != normalizeRelayHost(v) {

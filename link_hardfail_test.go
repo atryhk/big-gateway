@@ -73,8 +73,8 @@ func TestLinkFailureRoundTripsThroughHardFailure(t *testing.T) {
 // manualConnectorRestartReason，不在这里。
 func TestHardConnectorFailureCoversConfigRefusals(t *testing.T) {
 	for _, reason := range []string{"nodomain", "notoken", "nopair"} {
-		if !hardConnectorFailure(reason) {
-			t.Errorf("%q 应该是 watchdog 终局词", reason)
+		if hardConnectorFailure(reason) {
+			t.Errorf("%q 不该是 watchdog 终局词（简单逻辑：降级临时重试）", reason)
 		}
 		if !linkSuppressesRelay(reason, "fixed.example.test") {
 			t.Errorf("%q 应该压掉固定域名节点公布", reason)

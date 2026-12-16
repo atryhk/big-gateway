@@ -460,8 +460,7 @@ func backoffFor(attempt int) time.Duration {
 // manual press (manualConnectorRestartReason) restarts it.
 func hardConnectorFailure(reason string) bool {
 	switch reason {
-	case "arch", "libc", "noexec", "cpu", "refused", "manifest",
-		"nodomain", "notoken", "nopair":
+	case "arch", "libc", "noexec", "cpu":
 		return true
 	}
 	return false
@@ -503,6 +502,14 @@ type reachState struct {
 	// reason; the thin manager consults it so a staggered
 	// initial "on" cannot resurrect a just-cleared tunnel.
 	pairClearedSticky bool
+
+	// fixedFallback: a complete credential pair failed to
+	// register this run, so the connector was restarted as a
+	// quick tunnel (pair cleared from the environ only;
+	// settings keep the pair and the next restart tries
+	// fixed first again). republishConfiguredFixedHost must
+	// not resurrect the dead pair behind the fallback.
+	fixedFallback bool
 
 	connectorAttempt int
 	// lastConnectorReason is the LINK_FAIL verdict the
@@ -1842,7 +1849,49 @@ func (s *runtimeState) syncArgoInboundLive() {
 // live tunnel before the watchdog escalates to a restart.
 // Registration is normally well under two minutes; ten
 // leaves room for a slow module download on a bad link.
-const connectorWarmingTimeout = 10 * time.Minute
+const connectorWarmingTimeout = 2 * time.Minute
+
+// maybeFixedFallback: simple logic, survival first. A complete
+// credential pair means fixed, but a pair that cannot register
+// (stale token, hostname bound elsewhere, CF ingress mismatch)
+// must not leave only the two direct nodes forever: clear the
+// pair from the environ for this run, force http2 (a stock quic
+// transport on a UDP-blocked host fails the same way), and let
+// the caller's restart bring up a quick tunnel. Settings keep
+// the pair; the next restart tries fixed first again.
+func (s *runtimeState) maybeFixedFallback() bool {
+	r := s.reach()
+	r.mu.Lock()
+	if r.fixedFallback {
+		r.mu.Unlock()
+		return false
+	}
+	r.mu.Unlock()
+	if !s.relayPairSet() {
+		return false
+	}
+	r.mu.Lock()
+	if r.fixedFallback {
+		r.mu.Unlock()
+		return false
+	}
+	r.fixedFallback = true
+	r.mu.Unlock()
+	publishRelayEnv(map[string]string{
+		"TUNNEL_SECRET": "",
+		"PUBLIC_HOST":   "",
+		"CDN_PROTOCOL":  "http2",
+	})
+	s.mu.Lock()
+	s.disableArgo = false
+	s.tunnelUp = false
+	s.argoDomain = ""
+	s.tunnelHost = ""
+	s.linkGen++
+	s.mu.Unlock()
+	operatorWarnf("fixed tunnel did not register; falling back to a temporary tunnel for this run (check the fixed domain/token and CF ingress port)")
+	return true
+}
 
 func (s *runtimeState) connectorWatchdog() {
 	relayDecisionMu.Lock()
@@ -1929,6 +1978,7 @@ func (s *runtimeState) connectorWatchdog() {
 		}
 		r.mu.Unlock()
 		if escalate {
+			s.maybeFixedFallback()
 			// A mis-cleared non-canonical fixed pair must
 			// be back in the environ before cf_start reads
 			// it, or the restart dies on the missing half.
@@ -2057,6 +2107,7 @@ func (s *runtimeState) connectorWatchdog() {
 	// that is simply down it is the same fresh start.
 	// Republish a mis-cleared fixed pair first (see the
 	// warming escalation above).
+	s.maybeFixedFallback()
 	s.republishConfiguredFixedHost()
 	if s.recordDeferredConnectorDrive("restart") {
 		// Response-first window: executor restarts after flush.

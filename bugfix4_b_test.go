@@ -310,7 +310,7 @@ func TestBugfix4BManifestReasonSuppresses(t *testing.T) {
 	if !linkSuppressesRelay("manifest", "node.example.test") {
 		t.Fatal("manifest reason does not suppress dead relay node")
 	}
-	if !hardConnectorFailure("manifest") {
-		t.Fatal("manifest reason not hard for watchdog")
+	if hardConnectorFailure("manifest") {
+		t.Fatal("manifest reason must be watchdog-retryable")
 	}
 }
