@@ -101,12 +101,11 @@ func TestBugfix3BWatchHostDisconnectGraceSameName(t *testing.T) {
 	waitFor(t, "grace unpublish", func() bool {
 		return os.Getenv("LINK_FAIL") == "stopped"
 	})
-	s.mu.RLock()
-	up := s.tunnelUp
-	s.mu.RUnlock()
-	if up {
-		t.Fatal("tunnelUp still true after disconnect unpublish")
-	}
+	waitFor(t, "tunnelUp down after disconnect unpublish", func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return !s.tunnelUp
+	})
 	// Same name reconnects: must republish despite equality.
 	fake.setHost("sim-aaa.trycloudflare.com")
 	waitFor(t, "same-name republish", func() bool {

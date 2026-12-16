@@ -1700,13 +1700,16 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			if badHostPolls >= 3 && !unpublished {
 				m.applyMu.Lock()
 				if m.running && m.runID == runID {
-					m.setLinkFail("stopped")
-					m.wedged = true
-					unpublished = true
+					// Down flag before the stopped signal:
+					// an observer must never see stopped
+					// with tunnelUp still true (CI race).
 					m.s.mu.Lock()
 					m.s.tunnelUp = false
 					m.s.linkGen++
 					m.s.mu.Unlock()
+					m.setLinkFail("stopped")
+					m.wedged = true
+					unpublished = true
 				}
 				m.applyMu.Unlock()
 				if unpublished {
@@ -1725,13 +1728,16 @@ func (m *netManager) watchHost(runID int, wake <-chan struct{}) {
 			} else if time.Since(missingSince) >= watchDisconnectGrace {
 				m.applyMu.Lock()
 				if m.running && m.runID == runID {
-					m.setLinkFail("stopped")
-					m.wedged = true
-					unpublished = true
+					// Down flag before the stopped signal:
+					// an observer must never see stopped
+					// with tunnelUp still true (CI race).
 					m.s.mu.Lock()
 					m.s.tunnelUp = false
 					m.s.linkGen++
 					m.s.mu.Unlock()
+					m.setLinkFail("stopped")
+					m.wedged = true
+					unpublished = true
 				}
 				m.applyMu.Unlock()
 				if unpublished {
