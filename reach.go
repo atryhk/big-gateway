@@ -1882,6 +1882,17 @@ func (s *runtimeState) maybeFixedFallback() bool {
 		}
 		return false
 	}
+	// Only fall back when the pair actually reached the
+	// connector: a configured pair whose environ half was
+	// mis-cleared was never tried, and the caller's
+	// republish + restart must get one fixed attempt first
+	// (burning the latch here would strand it on quick).
+	if environValueOf("TUNNEL_SECRET") == "" && environValueOf("ARGO_AUTH") == "" && environValueOf("TUNNEL_TOKEN") == "" {
+		return false
+	}
+	if relayHostCandidate(environValueOf("PUBLIC_HOST"), false) == "" && relayHostCandidate(environValueOf("ARGO_DOMAIN"), false) == "" {
+		return false
+	}
 	r.mu.Lock()
 	if r.fixedFallback {
 		r.mu.Unlock()

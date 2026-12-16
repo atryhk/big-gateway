@@ -327,7 +327,8 @@ func reachTestState(t *testing.T) *runtimeState {
 		"ARGO_DOMAIN", "TUNNEL_TOKEN", "ARGO_AUTH", "DISABLE_ARGO",
 		"OFFLINE_MODE", "NODE_TCP", "NODE_UDP",
 		"NODE_WS", "NODE_HOST", "NODE_PORT", "TUNNEL_MODE",
-		"LINK_FAIL", "SERVER_IP", "SERVER_PORT"} {
+		"LINK_FAIL", "SERVER_IP", "SERVER_PORT",
+		"CDN_PROTOCOL", "ARGO_PROTOCOL"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DIRECT_ENABLE", "1")

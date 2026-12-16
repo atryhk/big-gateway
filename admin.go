@@ -971,6 +971,7 @@ func publishRelayEnv(values map[string]string) {
 			// of quick. Empty counts as absent for every core
 			// reader (lookupEnv), so the tombstone is safe.
 			_ = envSet(key, "")
+			noteEnvCleared(key, true)
 			noteSelfPublishedEnv(key, "")
 		} else {
 			_ = envSet(key, v)
@@ -981,13 +982,17 @@ func publishRelayEnv(values map[string]string) {
 	// tombstone for the snapshot-fallback reason above.
 	if _, ok := values["TUNNEL_SECRET"]; ok {
 		_ = envSet("ARGO_AUTH", "")
+		noteEnvCleared("ARGO_AUTH", true)
 		_ = envSet("TUNNEL_TOKEN", "")
+		noteEnvCleared("TUNNEL_TOKEN", true)
 	}
 	if _, ok := values["PUBLIC_HOST"]; ok {
 		_ = envSet("ARGO_DOMAIN", "")
+		noteEnvCleared("ARGO_DOMAIN", true)
 	}
 	if _, ok := values["CDN_PROTOCOL"]; ok {
 		_ = envSet("ARGO_PROTOCOL", "")
+		noteEnvCleared("ARGO_PROTOCOL", true)
 	}
 }
 
