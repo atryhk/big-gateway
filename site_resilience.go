@@ -94,6 +94,25 @@ func (r *rateLimiter) allowCap(addr string, burst int) bool {
 
 	b, ok := r.buckets[addr]
 	if !ok {
+		if len(r.buckets) >= 8192 {
+			// Hard cap: GC only drops buckets idle past
+			// 3 windows, so a distinct-key flood inside
+			// one window grew the map without bound.
+			// Bounded sweep, then new keys wait.
+			seen := 0
+			for k, old := range r.buckets {
+				seen++
+				if seen > 256 {
+					break
+				}
+				if now.Sub(old.last) > 3*rateWindow {
+					delete(r.buckets, k)
+				}
+			}
+			if len(r.buckets) >= 8192 {
+				return false
+			}
+		}
 		b = &bucket{tokens: float64(burst), last: now}
 		r.buckets[addr] = b
 	}
@@ -235,6 +254,11 @@ func (st *driftlineState) allowScore(key string) bool {
 	now := time.Now()
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.scoreHits == nil {
+		// Bare state (tests, a caller that skipped
+		// driftState): assignment to a nil map panicked.
+		st.scoreHits = map[string][]time.Time{}
+	}
 	if _, known := st.scoreHits[key]; !known && len(st.scoreHits) >= 4096 {
 		// Hard cap: pruning only expired entries let a flood of
 		// fresh keys inside one window grow the table without

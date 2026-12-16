@@ -475,6 +475,31 @@ func (s *runtimeState) mediaFetch(ctx context.Context, rawurl, method string,
 	return s.mediaFetchAllowed(ctx, rawurl, method, headers, publicImg, 0)
 }
 
+// mediaEncodedResp reports a non-identity
+// Content-Encoding: a body the playlist sniffers cannot
+// read as-is.
+func mediaEncodedResp(resp *http.Response) bool {
+	for _, v := range resp.Header.Values("Content-Encoding") {
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.ToLower(strings.TrimSpace(tok))
+			if tok != "" && tok != "identity" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mediaFetchGateRefuses is the fetch-level encoding gate:
+// a GET body that arrives compressed despite the identity
+// request is refused. HEAD carries no body to leak and
+// stays usable for classification; error statuses are
+// never relayed body-first anyway.
+func mediaFetchGateRefuses(resp *http.Response, method string) bool {
+	return method == "GET" && resp.StatusCode < 400 &&
+		mediaEncodedResp(resp)
+}
+
 // mediaFetchAllowed is mediaFetch with a port policy: when
 // allowedPort > 0 every hop (first and redirects) must use
 // 80/443 or allowedPort. HLS passes the item's port, because
@@ -519,7 +544,13 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 			ips = ips[:6] // bound sequential dial attempts per hop
 		}
 		tr := &http.Transport{
-			DisableKeepAlives:     true,
+			DisableKeepAlives: true,
+			// No transport-level gzip magic: the request
+			// below asks for identity explicitly, and a
+			// body the sniffers cannot read must be
+			// refused, not silently decompressed on some
+			// paths (no-Range) and raw on others.
+			DisableCompression:    true,
 			ResponseHeaderTimeout: 15 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			TLSClientConfig:       &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12},
@@ -548,6 +579,13 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 				req.Header.Set(k, v)
 			}
 		}
+		// Identity, always, overriding any caller value:
+		// media is incompressible and playlists are small,
+		// while a compressed body blinds every playlist
+		// sniffer -- a gzip playlist labelled video/mp4
+		// used to stream raw and become readable again
+		// through the forwarded Content-Encoding label.
+		req.Header.Set("Accept-Encoding", "identity")
 		client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}
@@ -645,6 +683,17 @@ func (s *runtimeState) mediaFetchAllowed(ctx context.Context, rawurl, method str
 			}
 			current = next.String()
 			continue
+		}
+		if mediaFetchGateRefuses(resp, method) {
+			// Upstream compressed despite identity: the
+			// sniffers read raw bytes, so this body
+			// cannot be verified. Fail closed (502 at
+			// every caller) rather than stream it raw
+			// with its encoding label. Declared取舍: a
+			// CDN that ignores identity and always
+			// gzips segments stops playing here.
+			_ = resp.Body.Close()
+			return nil, "", fmt.Errorf("encoded upstream body refused")
 		}
 		return resp, current, nil
 	}
@@ -779,10 +828,10 @@ func (s *runtimeState) mediaStreamUpstreamCtx(bw *bufio.Writer, req *requestHead
 		hdr.WriteString("Transfer-Encoding: chunked\r\n")
 	}
 	for _, h := range []string{"Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-Encoding"} {
-		// Content-Encoding included: an upstream answering
-		// a Range request with a gzip/br body used to have
-		// the label swallowed, handing the player
-		// unlabelled compressed bytes.
+		// Content-Encoding forwarded for honesty; the
+		// fetch gate has already refused any non-identity
+		// GET body, so in practice only an explicit
+		// "identity" label can arrive here.
 		if v := resp.Header.Get(h); v != "" && !strings.ContainsAny(v, "\r\n") {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", h, v)
 		}
@@ -1308,7 +1357,13 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		for k, v := range extra {
 			h[k] = v
 		}
-		resp, final, err := s.mediaFetch(ctx, item.URL, method, h, false)
+		// Per-probe deadline: HEAD and GET used to share
+		// one 20 s budget, so a slow HEAD ate the GET
+		// probe's time and raised misclassification odds.
+		probeCtx, probeCancel := context.WithTimeout(ctx,
+			12*time.Second)
+		defer probeCancel()
+		resp, final, err := s.mediaFetch(probeCtx, item.URL, method, h, false)
 		if err != nil {
 			return false
 		}
@@ -1316,8 +1371,9 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		// HLS even with a generic content type, then close.
 		// Line-start scan to the sniff cap: 512 bytes of
 		// padding before #EXTM3U misclassified the item as
-		// prog and streamed the playlist raw.
-		_, sniffed, _ := mediaReadSniffPrefix(resp.Body, nil)
+		// prog and streamed the playlist raw. The sniff
+		// watchdog gets the probe cancel, not nil.
+		_, sniffed, _ := mediaReadSniffPrefix(resp.Body, probeCancel)
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			return false
@@ -1348,13 +1404,13 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 	if !probe("HEAD", nil) {
 		probe("GET", map[string]string{
 			"Range": "bytes=0-65535"})
-	} else if item.Kind == "prog" {
-		// HEAD has no body to sniff and bytes=0-0 is one
-		// byte: a generic-typed playlist off a non-.m3u8
-		// path classified prog and only the stream-time
-		// sniff saved it. One ranged GET decides; a failed
-		// GET keeps the HEAD verdict (probe mutates only
-		// on success).
+	} else if item.Kind != "hls" {
+		// HEAD has no body to sniff: a playlist labelled
+		// prog/audio/image off a non-.m3u8 path classified
+		// by label alone and only the stream-time sniff
+		// saved it (desk showed the wrong kind). One
+		// ranged GET decides; a failed GET keeps the HEAD
+		// verdict (probe mutates only on success).
 		probe("GET", map[string]string{
 			"Range": "bytes=0-65535"})
 	}
@@ -1364,7 +1420,13 @@ func (s *runtimeState) mediaAdd(rawurl, referer string) (*mediaItem, error) {
 		item.Kind = mediaClassifyKind("", u.Path)
 	}
 	if item.Title == "" {
+		// Title from the final (post-redirect) URL the
+		// probe settled on, not the pasted original.
 		base := u.Path
+		if fu, ferr := url.Parse(item.URL); ferr == nil &&
+			fu.Path != "" {
+			base = fu.Path
+		}
 		if i := strings.LastIndex(base, "/"); i >= 0 {
 			base = base[i+1:]
 		}
@@ -1626,6 +1688,29 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		_ = writeResponse(bw, req, 502, plainContent, []byte("源站取回失败"), nil, keep)
 		return keep
 	}
+	if resp.StatusCode == 304 {
+		// Conditional revalidation: frame bodyless before
+		// the CT verdict (304 with text/html used to 502).
+		defer resp.Body.Close()
+		in, out, complete := s.mediaStreamUpstreamCtx(
+			bw, req, resp, 0, cancel)
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: id,
+			Kind: "prog", Entry: mediaEntryKind(s, req),
+			In: in, Out: out,
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 304})
+		return keep && req.keepAlive && complete
+	}
+	if resp.StatusCode == 300 {
+		_ = resp.Body.Close()
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: id,
+			Kind: "prog", Entry: mediaEntryKind(s, req),
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 502})
+		_ = writeResponse(bw, req, 502, plainContent,
+			[]byte("源站取回失败"), nil, keep)
+		return keep
+	}
 	// A prog item whose upstream now answers a playlist (probe
 	// failed at add time, or the origin changed) must not stream
 	// raw: every segment URL would leak to the player. Sniff by
@@ -1636,17 +1721,18 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		isPlaylist := mediaHLSIsPlaylist(ct, final, nil)
 		var prefix []byte
-		// Head probe only for a real ranged slice; an upstream
-		// ignoring Range answers 200 from byte 0 and that body
-		// is sniffed in place below (it used to stream raw).
-		// The slice shape is read off the response
+		// Head probe for a real ranged slice at any
+		// status; an upstream ignoring Range answers a
+		// plain 200 from byte 0 and that body is sniffed
+		// in place below (it used to stream raw). The
+		// slice shape is read off the response
 		// Content-Range, not the client's Range header: a
-		// misaligned 206 to a bytes=0- request skipped both
+		// misaligned slice to a bytes=0- request skipped both
 		// probe and sniff and streamed raw. A probe that
 		// cannot decide fails closed (502), never streams
 		// the unverified slice.
 		skipsHead := mediaRespSkipsHead(resp)
-		if !isPlaylist && skipsHead && resp.StatusCode == 206 {
+		if !isPlaylist && skipsHead {
 			var conclusive bool
 			isPlaylist, conclusive = s.mediaSniffPlaylist(
 				ctx, item, item.URL, 0)
@@ -1662,7 +1748,7 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 				return keep
 			}
 		}
-		if !isPlaylist && (resp.StatusCode != 206 || !skipsHead) {
+		if !isPlaylist && !skipsHead {
 			var sniffed bool
 			var sniffErr error
 			prefix, sniffed, sniffErr = mediaReadSniffPrefix(
@@ -1683,7 +1769,8 @@ func (s *runtimeState) mediaStream(bw *bufio.Writer, req *requestHead, keep bool
 			isPlaylist = sniffed
 		}
 		if isPlaylist {
-			if prefix == nil || resp.StatusCode == 206 {
+			if prefix == nil || resp.StatusCode == 206 ||
+				resp.Header.Get("Content-Range") != "" {
 				// A ranged slice (even from byte 0) is a
 				// fragment: refetch whole and rewrite,
 				// never serve a truncated playlist as 200.
@@ -1794,8 +1881,18 @@ func (s *runtimeState) mediaImg(bw *bufio.Writer, req *requestHead, keep bool) b
 		return keep
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 304 {
+		in, out, complete := s.mediaStreamUpstreamCtx(
+			bw, req, resp, 0, cancel)
+		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
+			Entry: mediaEntryKind(s, req), In: in, Out: out,
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 304})
+		return keep && req.keepAlive && complete
+	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.HasPrefix(ct, "image/") || resp.ContentLength > 8<<20 {
+	if resp.StatusCode == 300 ||
+		!strings.HasPrefix(ct, "image/") || resp.ContentLength > 8<<20 {
 		s.mediaRecord(mediaStat{At: start.Unix(), Kind: "img",
 			Entry: mediaEntryKind(s, req),
 			Ms:    time.Since(start).Milliseconds(), Status: resp.StatusCode})

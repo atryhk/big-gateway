@@ -134,15 +134,91 @@ func (s *runtimeState) subTokenAccepted(tok string) bool {
 // writes its own anchored 24h deadline, see capUntil there.)
 const maxGraceWindow = 30 * 24 * time.Hour
 
+// rejectedGraceUntil anchors an over-window deadline at first
+// sight. The plain sliding comparison revived it once time
+// advanced into the 30-day window (set +31d today, accepted for
+// 30 days starting tomorrow; set 2100, accepted in 2099): the
+// console refuses >30d at input, so an over-window value is
+// invalid grace permanently, not grace that starts later. The
+// boot/persist paths also tombstone it on disk (see
+// anchorOverWindowGraceUntil / filterSettingsLayer), so the
+// anchor survives restart; this registry covers the in-process
+// window before any persist. An explicit console/persist write
+// of an in-window value clears its entry.
+var rejectedGraceUntilMu sync.Mutex
+var rejectedGraceUntil = map[string]bool{}
+
+func graceUntilOverWindow(raw string, now time.Time) bool {
+	until, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	return err == nil && until > now.Add(maxGraceWindow).Unix()
+}
+
+func noteRejectedGraceUntil(raw string) {
+	rejectedGraceUntilMu.Lock()
+	rejectedGraceUntil[strings.TrimSpace(raw)] = true
+	rejectedGraceUntilMu.Unlock()
+}
+
+func clearRejectedGraceUntil(raw string) {
+	rejectedGraceUntilMu.Lock()
+	delete(rejectedGraceUntil, strings.TrimSpace(raw))
+	rejectedGraceUntilMu.Unlock()
+}
+
 func graceUntil(raw string, now time.Time) int64 {
 	until, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil || until <= 0 {
 		return 0
 	}
 	if until > now.Add(maxGraceWindow).Unix() {
+		noteRejectedGraceUntil(raw)
+		return 0
+	}
+	rejectedGraceUntilMu.Lock()
+	rejected := rejectedGraceUntil[strings.TrimSpace(raw)]
+	rejectedGraceUntilMu.Unlock()
+	if rejected {
 		return 0
 	}
 	return until
+}
+
+// anchorOverWindowGraceUntil tombstones over-window grace
+// deadlines at load: settings/profile/panel values never passed
+// the console's 30-day refusal, and leaving them in place let
+// the sliding window revive a burned token years later. The
+// empty tombstone outranks the panel value on every later boot.
+func (s *runtimeState) anchorOverWindowGraceUntil() {
+	now := time.Now()
+	updates := map[string]string{}
+	for _, slot := range []string{"ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2"} {
+		raw := s.getEnv(slot+"_UNTIL", "")
+		if graceUntilOverWindow(raw, now) {
+			noteRejectedGraceUntil(raw)
+			updates[slot+"_UNTIL"] = ""
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	s.mu.RLock()
+	baseDir := s.baseDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		// No settings home yet (unit-test shape): tombstone in
+		// memory only; the registry rejects it either way.
+		s.mu.Lock()
+		for k := range updates {
+			s.envOverrides[k] = ""
+		}
+		s.mu.Unlock()
+		return
+	}
+	if err := s.persistAdminSettingsMode(updates, true); err != nil {
+		consoleLogPush("[warn] 安全告警：超期宽限截止退役保存失败（内存中已退役）")
+	} else {
+		consoleLogPush("[warn] 安全告警：宽限截止超过30天上限，已退役该宽限")
+	}
 }
 
 func (s *runtimeState) subTokenAcceptedInner(tok string) bool {
@@ -209,22 +285,51 @@ func subTokenRateLimited(key string, now time.Time) bool {
 // honeypot check runs before the limit either way.
 const subTokenMaxFailures = 4096
 
+var subTokenLastSweep time.Time
+
 func subTokenRecordFailure(key string, now time.Time) {
 	if key == "" {
 		return
 	}
 	subTokenGuardMu.Lock()
 	defer subTokenGuardMu.Unlock()
-	if len(subTokenFailures) > 4096 {
-		for k, f := range subTokenFailures {
-			if now.Sub(f.since) >= subTokenFailWindow {
-				delete(subTokenFailures, k)
-			}
-		}
-	}
 	f := subTokenFailures[key]
 	if f == nil && len(subTokenFailures) >= subTokenMaxFailures {
-		return
+		// The sweep used to require len > cap while admission
+		// refused at len >= cap: dead code, and one fill of
+		// 4096 sources disabled the limit for every new source
+		// until restart. Sweep expired windows (rate-limited),
+		// then evict the oldest sampled entry so a new source
+		// is always recorded -- a rotating-source attacker
+		// already bypasses a per-client budget, while the
+		// operator's fresh address must not stay unrecorded.
+		if now.Sub(subTokenLastSweep) >= time.Second {
+			subTokenLastSweep = now
+			for k, e := range subTokenFailures {
+				if now.Sub(e.since) >= subTokenFailWindow {
+					delete(subTokenFailures, k)
+				}
+			}
+		}
+		if len(subTokenFailures) >= subTokenMaxFailures {
+			victim := ""
+			var victimF *subTokenFailure
+			examined := 0
+			for k, e := range subTokenFailures {
+				if examined >= 64 && victimF != nil {
+					break
+				}
+				examined++
+				if victimF == nil || e.count < victimF.count ||
+					(e.count == victimF.count && e.since.Before(victimF.since)) {
+					victim, victimF = k, e
+				}
+			}
+			if victim == "" {
+				return
+			}
+			delete(subTokenFailures, victim)
+		}
 	}
 	if f == nil || now.Sub(f.since) >= subTokenFailWindow {
 		f = &subTokenFailure{since: now}
@@ -244,7 +349,17 @@ func subTokenRecordSuccess(key string) {
 // among them trips the alarm and rejects; more than one distinct
 // token rejects outright instead of letting a request guess
 // several values at once.
-func (s *runtimeState) subTokensAccepted(toks []string, clientKey string) bool {
+// normalizePresentedTokens folds the spellings one request
+// arrives in back to the tokens actually presented. The core
+// passes a duplicated header as the comma-joined value plus its
+// split spellings: judging all of them as distinct rejected a
+// duplicated valid header, and split a genuine comma-bearing
+// token into fake distinct guesses. A joined spelling whose
+// parts are exactly the other presented spellings is one token
+// (collapsed when every part is the same); anything else stays
+// distinct and is rejected as a multi-guess below. The decoy
+// check still sees every part either way.
+func normalizePresentedTokens(toks []string) []string {
 	seen := map[string]bool{}
 	var distinct []string
 	for _, tok := range toks {
@@ -255,6 +370,42 @@ func (s *runtimeState) subTokensAccepted(toks []string, clientKey string) bool {
 		seen[tok] = true
 		distinct = append(distinct, tok)
 	}
+	for _, tok := range distinct {
+		if !strings.Contains(tok, ",") {
+			continue
+		}
+		parts := []string{}
+		partSet := map[string]bool{}
+		for _, part := range strings.Split(tok, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" && !partSet[part] {
+				partSet[part] = true
+				parts = append(parts, part)
+			}
+		}
+		others := 0
+		folded := true
+		for _, other := range distinct {
+			if other == tok {
+				continue
+			}
+			others++
+			if !partSet[other] {
+				folded = false
+			}
+		}
+		if folded && others > 0 && others == len(parts) {
+			if len(parts) == 1 {
+				return parts
+			}
+			return []string{tok}
+		}
+	}
+	return distinct
+}
+
+func (s *runtimeState) subTokensAccepted(toks []string, clientKey string) bool {
+	distinct := normalizePresentedTokens(toks)
 	for _, tok := range distinct {
 		// Duplicated headers arrive comma-joined; check each
 		// presented spelling against the decoy. Acceptance
@@ -333,7 +484,11 @@ func resetHoneypotAlertGate() {
 	pendingHoneypotMu.Lock()
 	pendingHoneypot = nil
 	pendingHoneypotOwner = nil
+	pendingHoneypotClaimed = nil
 	pendingHoneypotMu.Unlock()
+	rejectedGraceUntilMu.Lock()
+	rejectedGraceUntil = map[string]bool{}
+	rejectedGraceUntilMu.Unlock()
 }
 
 // claimHoneypotAlert takes the alert slot for a hit at now, or
@@ -372,6 +527,7 @@ func claimHoneypotAlert(s *runtimeState, now time.Time, sending bool) (bool, int
 		if p.attempts > attempts {
 			attempts = p.attempts
 		}
+		notePendingClaimedLocked(p)
 		pendingHoneypot = nil
 	}
 	pendingHoneypotMu.Unlock()
@@ -459,6 +615,28 @@ func honeypotAlertBackoff(attempts int) time.Duration {
 var pendingHoneypotMu sync.Mutex
 var pendingHoneypot *pendingHoneypotAlert
 
+// pendingHoneypotClaimed records the encoded records a claim or
+// flush has taken out of memory while their sealed copy is still
+// on disk. Restore must not resurrect exactly those: a hit
+// landing mid-send restored the in-flight record, and the
+// success path then re-persisted it as a newer alert and sent
+// it again. Process-only on purpose -- a crash mid-send leaves
+// the disk record for the next boot to deliver. A successful
+// persist of the current queue clears the set (the disk no
+// longer holds any claimed record).
+var pendingHoneypotClaimed map[string]bool
+
+// notePendingClaimedLocked: caller holds pendingHoneypotMu.
+func notePendingClaimedLocked(p *pendingHoneypotAlert) {
+	if p == nil {
+		return
+	}
+	if pendingHoneypotClaimed == nil {
+		pendingHoneypotClaimed = map[string]bool{}
+	}
+	pendingHoneypotClaimed[encodePendingHoneypot(p)] = true
+}
+
 // pendingHoneypotOwner is the state whose sealed settings carry
 // the queued alert, so paths without a state handle (backoff
 // stamping) can still persist it.
@@ -534,6 +712,10 @@ func persistPendingHoneypotAlert(s *runtimeState) {
 	if err := s.persistAdminSettingsMode(
 		map[string]string{honeypotPendingKey: value}, true); err != nil {
 		consoleLogPush("[warn] 安全告警：待发告警落盘失败（内存中仍会重试）")
+	} else {
+		pendingHoneypotMu.Lock()
+		pendingHoneypotClaimed = nil
+		pendingHoneypotMu.Unlock()
 	}
 }
 
@@ -567,7 +749,7 @@ func restorePendingHoneypotAlert(s *runtimeState) {
 		return
 	}
 	pendingHoneypotMu.Lock()
-	if pendingHoneypot == nil {
+	if pendingHoneypot == nil && !pendingHoneypotClaimed[encodePendingHoneypot(p)] {
 		pendingHoneypot = p
 		pendingHoneypotOwner = s
 	}
@@ -598,7 +780,12 @@ func clearPersistedPendingHoneypotAlert(s *runtimeState, stamp time.Time) {
 		"driftline-settings.dat"))
 	if p := decodePendingHoneypot(layer[honeypotPendingKey]); p != nil &&
 		p.stamp.After(stamp) {
-		return // a newer alert's record; not ours to clear
+		pendingHoneypotMu.Lock()
+		claimed := pendingHoneypotClaimed[encodePendingHoneypot(p)]
+		pendingHoneypotMu.Unlock()
+		if !claimed {
+			return // a newer alert's record; not ours to clear
+		}
 	}
 	if layer[honeypotPendingKey] == "" {
 		return
@@ -673,6 +860,7 @@ func (s *runtimeState) flushPendingHoneypotAlert() {
 		pendingHoneypotMu.Unlock()
 		return
 	}
+	notePendingClaimedLocked(pending)
 	pendingHoneypot = nil
 	pendingHoneypotMu.Unlock()
 	honeypotAlertGate.Lock()
@@ -754,10 +942,17 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 	// an unrelated persist tombstone the decoy/grace entries.
 	// Same precondition as retireRotationEscapeAtBoot and
 	// rotationOwned.
+	// A stock marker (exact profile/environ copy) confers no
+	// ownership -- markerOwned's rule. Without it, a template
+	// carrying ROTATED=1 + panel record made the first panel
+	// token change tombstone a decoy/grace set that was never
+	// a real rotated set.
+	marker := false
 	s.mu.RLock()
-	marker := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
+	memMarker := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
 	s.mu.RUnlock()
-	if layer != nil && layer["ACCESS_TOKEN_ROTATED"] == "1" {
+	if (memMarker || (layer != nil && layer["ACCESS_TOKEN_ROTATED"] == "1")) &&
+		!s.sourceCopyValue("ACCESS_TOKEN_ROTATED", "1") {
 		marker = true
 	}
 	if updates != nil && updates["ACCESS_TOKEN_ROTATED"] == "1" {
@@ -771,7 +966,7 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 		return false
 	}
 	known := map[string]bool{}
-	recorded := ""
+	var recorded []string
 	s.mu.RLock()
 	// The live decoy is known too: a panel token copied from the
 	// decoy must not count as a fresh-token escape and promote
@@ -781,7 +976,10 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 			known[v] = true
 		}
 	}
-	recorded = strings.TrimSpace(s.envOverrides["ACCESS_TOKEN_PANEL_FP"])
+	if v := strings.TrimSpace(s.envOverrides["ACCESS_TOKEN_PANEL_FP"]); v != "" &&
+		!s.sourceCopyValue("ACCESS_TOKEN_PANEL_FP", v) {
+		recorded = append(recorded, v)
+	}
 	s.mu.RUnlock()
 	if layer != nil {
 		for _, k := range []string{"ACCESS_TOKEN", "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2", "HONEYPOT_TOKEN"} {
@@ -789,11 +987,12 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 				known[v] = true
 			}
 		}
-		if v := strings.TrimSpace(layer["ACCESS_TOKEN_PANEL_FP"]); v != "" {
-			recorded = v
+		if v := strings.TrimSpace(layer["ACCESS_TOKEN_PANEL_FP"]); v != "" &&
+			!s.sourceCopyValue("ACCESS_TOKEN_PANEL_FP", v) {
+			recorded = append(recorded, v)
 		}
 	}
-	if recorded == "" {
+	if len(recorded) == 0 {
 		// Legacy rotation without a record: fail closed. The
 		// console remains an escape route; inferring escape
 		// from an unknown panel token is what resurrected
@@ -803,8 +1002,15 @@ func (s *runtimeState) rotationEscape(layer, updates map[string]string) bool {
 	if known[panel] {
 		return false
 	}
-	if recorded != "-" && tokenFingerprint(panel) == strings.ToLower(recorded) {
-		return false
+	// Memory and layer records are a union, like the known set:
+	// a stale layer fingerprint (persist failure / backup
+	// rollback) must not override the live record matching the
+	// unchanged panel token. A stock record counts for neither
+	// side (filtered above).
+	for _, rec := range recorded {
+		if rec != "-" && tokenFingerprint(panel) == strings.ToLower(rec) {
+			return false
+		}
 	}
 	if s.burnedFingerprints(layer)[tokenFingerprint(panel)] {
 		return false
@@ -830,6 +1036,7 @@ func (s *runtimeState) rotationOwned() bool {
 // already the live credential. Burned fingerprints and the
 // panel record stay; only the rotated set and marker go.
 func (s *runtimeState) retireRotationEscapeAtBoot() {
+	s.anchorOverWindowGraceUntil()
 	s.mu.RLock()
 	marker := s.envOverrides["ACCESS_TOKEN_ROTATED"] == "1"
 	s.mu.RUnlock()

@@ -71,7 +71,11 @@ SHAPES = {
     "google-oauth-secret": re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}\b"),
     "stripe-live-key": re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b"),
     "slack-app-token": re.compile(r"\bxapp-[A-Za-z0-9-]{10,}\b"),
-    "tg-bot-token": re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"),
+    # (?<![0-9]) 而非 \b：bot<token> URL 形里 bot 与数字
+    # 同为词字符，\b 不成立（hunt9 第20队 P2-3，TG token
+    # 最常见出现形态整族漏）。
+    "tg-bot-token": re.compile(
+        r"(?<![0-9])[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"),
     "github-token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
     "github-pat": re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     "aws-access-key": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -109,57 +113,107 @@ SHAPES = {
         r"|[A-Za-z0-9+/]{86}==|[A-Za-z0-9_-]{86}==?"
         r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
         r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-        r"|[A-Za-z0-9_-]{32,})(?:\"\"\"|\x27\x27\x27|[\"'`])"),
+        r"|[A-Za-z0-9_-]{32,}"
+        # 带符号强口令（hunt9 第20队 P2-2：字符集不含符号
+        # 时越规范的口令越过门）：引号内整串，含字母+数字。
+        r"|(?=[^\"'\s]*[0-9])(?=[^\"'\s]*[A-Za-z])"
+        r"(?=[^\"'\s]*[!@#$%^&*])"
+        r"[A-Za-z0-9!@#$%^&*._+\-/=]{12,})"
+        r"(?:\"\"\"|\x27\x27\x27|[\"'`])"),
     # 通用秘密名无引号裸值：password=<20+ 混合字母数字>。
     "generic-secret-bare": re.compile(
         r"(?i)(?:password|passwd|secret|credential|api[_-]?key"
         r"|auth[_-]?token|access[_-]?token)"
         r"[A-Za-z0-9_]*\s*[:=]\s*[\"']?"
-        r"(?=[A-Za-z0-9+/=_.-]*[0-9])"
-        r"(?=[A-Za-z0-9+/=_.-]*[A-Za-z])"
-        r"[A-Za-z0-9+/=_.-]{20,}(?![A-Za-z0-9+/=_.-])"),
+        r"(?=[A-Za-z0-9+/=_.\-!@#$%^&*]*[0-9])"
+        r"(?=[A-Za-z0-9+/=_.\-!@#$%^&*]*[A-Za-z])"
+        r"[A-Za-z0-9+/=_.\-!@#$%^&*]{12,}"
+        r"(?![A-Za-z0-9+/=_.\-!@#$%^&*])"),
     # UUID 名绑定（UUID 即 HY2/VLESS/VMess 凭据本体）。
     "uuid-literal": re.compile(
-        r"(?i)(?:uuid|hy2[_-]?password|vless[_-]?id|vmess[_-]?id)"
+        r"(?i)(?<![A-Za-z0-9_])(?:uuid|tuuid|uid"
+        r"|hy2[_-]?password|vless[_-]?id"
+        r"|vmess[_-]?id)"
         r"[A-Za-z0-9_]*\s*[:=]\s*[\"']?"
         r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
         r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
-    # secret 名被赋非表达式字面量：YAML 无引号/引号键、流式
-    # 映射、export 行、行内 env 赋值、JSON 键同判（旧版只认
-    # 行首裸名，export EDGE_TOKEN=... 直接绕过）。
-    "secret-env-literal": re.compile(
-        r"(?im)(?:^|[\s{,;?&])(?:export\s+)?[\"']?"
-        r"(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
-        r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
-        r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY|API_PATH_SEED"
-        r"|HY2_PASSWORD|OBFS_PASSWORD)[\"']?\s*[:=]\s*"
-        r"(?:&[A-Za-z0-9_-]+\s+)?"
-        r"(?!\$\{\{)(?![\"']?\$\{\{)[\"']?"
-        r"[A-Za-z0-9+/=_.\-]{12,}"
-        # 下标赋值 environ["EDGE_TOKEN"] = "..."（名后是 "]）。
-        r"|(?:environ|env|getenv)\s*\[\s*[\"']"
-        r"(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
-        r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
-        r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)[\"']\s*\]"
-        r"\s*=\s*[\"'][A-Za-z0-9+/=_.\-]{12,}[\"']"
-        # YAML 块标量：值在下一行缩进裸写。
-        r"|^[ \t]*[\"']?(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
-        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
-        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
-        r"[\"']?\s*:\s*[>|][+-]?\s*\r?\n[ \t]+"
-        r"(?!\$\{\{)[A-Za-z0-9+/=_.\-]{12,}"
-        # Dockerfile ENV NAME value（空格形）。
-        r"|^ENV\s+(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
-        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
-        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
-        r"\s+(?!\$)[A-Za-z0-9+/=_.\-]{12,}"
-        # k8s env 列表：- name: EDGE_TOKEN / value: <值>。
-        r"|name:\s*[\"']?(?:MANIFEST_SIGNING_KEY|EDGE_TOKEN"
-        r"|TUNNEL_SECRET|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN"
-        r"|TG_BOT_TOKEN|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY)"
-        r"[\"']?\s*\r?\n\s*value:\s*[\"']?"
-        r"(?!\$\{\{)[A-Za-z0-9+/=_.\-]{12,}"),
+    # secret 名被赋非表达式字面量：见下方 SECRET_ENV_NAMES
+    # 构建（新名+旧别名同表，hunt9 第20队 P2-1）。
+    "secret-env-literal": None,  # 占位，下方构建后填入
 }
+
+# 运行时秘密名全表：新名 + envAliases 旧别名 + 轮换族
+# （hunt9 第20队 P2-1：SUB_TOKEN/ARGO_AUTH/TUNNEL_TOKEN/
+# HY2_OBFS_PWD/SUB_PATH_RANDOM 是 README 承诺继续支持、
+# 老部署正在用的名字，旧扫描名表一个都没有；HONEYPOT_
+# TOKEN/ACCESS_TOKEN_PREV* 是 admin.go 在册轮换族秘密）。
+# 对账钉在 test_check_source_credentials：core.go
+# envAliases 秘密项别名必须全在此表，防再漂移。
+SECRET_ENV_NAMES = (
+    "MANIFEST_SIGNING_KEY", "EDGE_TOKEN", "TUNNEL_SECRET",
+    "ARGO_AUTH", "TUNNEL_TOKEN", "ACCESS_TOKEN", "SUB_TOKEN",
+    "ACCESS_TOKEN_PREV", "ACCESS_TOKEN_PREV2",
+    "UDP_MASK_KEY", "HY2_OBFS_PWD", "NOTIFY_TOKEN",
+    "TG_BOT_TOKEN", "HONEYPOT_TOKEN", "ADMIN_PASSWORD",
+    "MODULE_KEY", "CODEC_KEY", "API_PATH_SEED",
+    "SUB_PATH_RANDOM", "HY2_PASSWORD", "OBFS_PASSWORD")
+_SECRET_ALT = "|".join(SECRET_ENV_NAMES)
+# 值：引号整串（含符号口令）或裸串（符号放行，hunt9
+# P2-2）。占位/表达式在 _count_shape 过滤。
+_SECRET_VALUE = (
+    r"(?:\"[^\"\n]{8,}\"|'[^'\n]{8,}'"
+    r"|[^\s\"'`,;}\]]{8,})")
+SHAPES["secret-env-literal"] = re.compile(
+    # 主形：NAME[:=]value，容忍前后缀变体 MY_EDGE_TOKEN /
+    # EDGE_TOKEN_2（hunt9 P3-1）、export、流式映射、query。
+    r"(?im)(?:^|[\s{,;?&])(?:export\s+)?[\"']?"
+    r"(?:[A-Za-z0-9]+_)?(?:" + _SECRET_ALT + r")"
+    r"(?:_[A-Za-z0-9]+)?[\"']?\s*[:=]\s*"
+    r"(?:&[A-Za-z0-9_-]+\s+)?"
+    r"(?!\$\{\{)(?![\"']?\$\{\{)" + _SECRET_VALUE +
+    # 下标赋值 environ["EDGE_TOKEN"] = "..."
+    r"|(?:environ|env|getenv)\s*\[\s*[\"']"
+    r"(?:" + _SECRET_ALT + r")[\"']\s*\]"
+    r"\s*=\s*" + _SECRET_VALUE +
+    # YAML 块标量：值在下一行缩进裸写。
+    r"|^[ \t]*[\"']?(?:" + _SECRET_ALT + r")"
+    r"[\"']?\s*:\s*[>|][+-]?\s*\r?\n[ \t]+"
+    r"(?!\$\{\{)[^\s\"']{8,}"
+    # Dockerfile ENV NAME value（空格形）。
+    r"|^ENV\s+(?:" + _SECRET_ALT + r")"
+    r"\s+(?!\$)" + _SECRET_VALUE +
+    # k8s env 列表：- name: EDGE_TOKEN / value: <值>。
+    r"|name:\s*[\"']?(?:" + _SECRET_ALT + r")"
+    r"[\"']?\s*\r?\n\s*value:\s*"
+    r"(?!\$\{\{)" + _SECRET_VALUE +
+    # PowerShell $env:NAME="..." / setx NAME value /
+    # XML <NAME>value</NAME>（hunt9 P3-2 日常载体形）。
+    r"|\$env:(?:" + _SECRET_ALT + r")\s*=\s*" + _SECRET_VALUE +
+    r"|\bsetx\s+(?:" + _SECRET_ALT + r")\s+" + _SECRET_VALUE +
+    r"|<(?:" + _SECRET_ALT + r")>\s*[^<\s]{8,}\s*</")
+
+# 裸凭据包形状（hunt9 第20队 P2-3）：运维最常整段粘贴的
+# 是凭据包本身——节点分享链接一条即整套可用凭据。
+SHAPES.update({
+    "node-share-link": re.compile(
+        r"\b(?:vless|vmess|hysteria2|hy2|ss|trojan)://"
+        r"(?:[^\s\"'<>@]{4,}@[^\s\"'<>]+"
+        r"|[A-Za-z0-9+/=]{20,})"),
+    "auth-header": re.compile(
+        r"(?i)authorization\s*:\s*(?:bearer|basic)\s+"
+        r"[A-Za-z0-9+/=_.-]{16,}"
+        r"|(?i:cookie)\s*:[^\n]*\bsession=[A-Za-z0-9+/=_.-]{16,}"),
+    "url-userinfo": re.compile(
+        r"https?://[^/\s:@\"']+:[^/\s:@\"']{4,}@"),
+    "url-token-query": re.compile(
+        r"[?&](?:token|access_token|auth|api_key|key)="
+        r"[A-Za-z0-9._-]{16,}"),
+    # 裸 Cloudflare 隧道 token：eyJ 长 base64 无点分段，
+    # jwt 形状（两点分段）不认。
+    "bare-tunnel-token": re.compile(
+        r"\beyJ[A-Za-z0-9+/=_-]{60,}(?![A-Za-z0-9+/=_.-])"),
+})
+
 B64_44 = re.compile(
     r"[\"'](?:[A-Za-z0-9+/]{43}=|[A-Za-z0-9_-]{43}=?)[\"']")
 # 裸 44 字 base64（无引号写进文档）：前后不得是引号/base64
@@ -178,6 +232,10 @@ DOC_SUFFIXES = (".md", ".txt", ".yml", ".yaml", ".json", ".toml",
 # 文档面裸 43 base64url（REALITY 私钥拼写）/裸+引号 88。
 DOC_B64_43 = re.compile(
     r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+DOC_UUID = re.compile(
+    r"(?<![0-9a-fA-F-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+    r"4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-"
+    r"[0-9a-fA-F]{12}(?![0-9a-fA-F-])")
 DOC_B64_88 = re.compile(
     r"[\"'][A-Za-z0-9+/]{86}==[\"']"
     r"|(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{86}==(?![A-Za-z0-9+/=])")
@@ -249,9 +307,16 @@ GUARDS = {
                            "udp_mask_key", "admin_password",
                            "module_key", "codec_key",
                            "api_path_seed", "hy2_password",
-                           "obfs_password"),
+                           "obfs_password", "argo_auth",
+                           "sub_path_random", "hy2_obfs_pwd",
+                           "honeypot"),
     "generic-secret-bare": ("=", ":"),
-    "uuid-literal": ("uuid", "hy2", "vless", "vmess"),
+    "uuid-literal": ("uuid", "uid", "hy2", "vless", "vmess"),
+    "node-share-link": "://",
+    "auth-header": ("authorization", "cookie"),
+    "url-userinfo": "://",
+    "url-token-query": ("token=", "auth=", "key="),
+    "bare-tunnel-token": "eyJ",
     "google-oauth-secret": "GOCSPX-",
     "stripe-live-key": "sk_live_",
     "slack-app-token": "xapp-",
@@ -259,16 +324,48 @@ GUARDS = {
 
 
 
-_EXPANDED_SECRET_NAMES = {
-    "TUNNEL_SECRET", "ACCESS_TOKEN", "UDP_MASK_KEY",
-    "NOTIFY_TOKEN", "TG_BOT_TOKEN", "ADMIN_PASSWORD",
-    "MODULE_KEY", "CODEC_KEY", "API_PATH_SEED",
-    "HY2_PASSWORD", "OBFS_PASSWORD"}
+_EXPANDED_SECRET_NAMES = set(SECRET_ENV_NAMES) - {
+    "MANIFEST_SIGNING_KEY", "EDGE_TOKEN"}
 _SECRET_NAME_RE = re.compile(
-    r"(MANIFEST_SIGNING_KEY|EDGE_TOKEN|TUNNEL_SECRET"
-    r"|ACCESS_TOKEN|UDP_MASK_KEY|NOTIFY_TOKEN|TG_BOT_TOKEN"
-    r"|ADMIN_PASSWORD|MODULE_KEY|CODEC_KEY|API_PATH_SEED"
-    r"|HY2_PASSWORD|OBFS_PASSWORD)", re.I)
+    "(" + "|".join(sorted(SECRET_ENV_NAMES, key=len,
+                          reverse=True)) + ")", re.I)
+# 口令类名：真实取值大量落在 8-19 字，不设高值长下限
+# （hunt9 第20队 P2-2）。
+_PASSWORD_NAMES = {"ADMIN_PASSWORD", "HY2_PASSWORD",
+                   "OBFS_PASSWORD", "HY2_OBFS_PWD"}
+_PLACEHOLDER_RE = re.compile(
+    r"(?i)^(your[-_]|example|placeholder|change[-_]?me|"
+    r"x{3,}|\*{3,}|<[^>]*>$|\$\{|test[-_]|fake[-_]|"
+    r"dummy|sample|redacted|none$|null$|true$|false$)"
+    r"|(^|[-_])(fake|selftest|example|sample|dummy)"
+    r"([-_]|$)")
+# 已知 CI 假夹具值精确清单（workflow/selftest 假凭据，
+# 值本身公开在仓内；新夹具须在此登记，不开整类豁免）。
+FIXTURE_VALUES = {"memfd-token-123", "tok-value-must-not-leak",
+                  "tok-SELFTEST-123"}
+
+
+def _secret_value(frag, name_match):
+    """从 secret-env 命中片段提取值（容忍符号/引号/载体形）。"""
+    rest = frag[name_match.end():]
+    # k8s: name 后换行 value: <值>；XML: >值</；块标量下一行。
+    for pattern in (r":\s*[>|][+-]?\s*\n[ \t]+",
+                    r"value\s*[:=]\s*", r">\s*"):
+        match = re.search(pattern, rest)
+        if match:
+            rest = rest[match.end():]
+            break
+    else:
+        rest = rest.lstrip(" \t\"']")
+        rest = re.sub(r"^\]\s*=\s*", "", rest)
+        rest = re.sub(r"^[:=]\s*", "", rest)
+        rest = re.sub(r"^&[A-Za-z0-9_-]+\s+", "", rest)
+        rest = rest.lstrip(" \t")
+    value_match = re.match(
+        r"(\"[^\"]*\"|'[^']*'|[^\s\"'`,;}\]<]+)", rest)
+    if not value_match:
+        return ""
+    return value_match.group(1).strip("\"' \t")
 
 
 def _count_shape(rel, category, pattern, text):
@@ -282,33 +379,76 @@ def _count_shape(rel, category, pattern, text):
     seed/b64/hex 类兜底）。"""
     matches = list(pattern.finditer(text))
     if category == "secret-env-literal":
-        doc_face = rel.lower().endswith(DOC_SUFFIXES)
+        doc_face = rel.lower().endswith(DOC_SUFFIXES) \
+            or rel.endswith((".env.example", "Dockerfile")) \
+            or ("/" not in rel and "." not in rel)
         count = 0
         for match in matches:
             frag = match.group(0)
             name_match = _SECRET_NAME_RE.search(frag)
             name = name_match.group(1).upper() \
                 if name_match else ""
-            value = re.split(r"[:=]\s*", frag)[-1] \
-                .strip("\"\x27 \t")
+            value = _secret_value(frag, name_match) \
+                if name_match else ""
+            if not value or _PLACEHOLDER_RE.search(value) \
+                    or value in FIXTURE_VALUES:
+                continue
+            # classic 启动器通知硬编码回退（用户裁定，与
+            # tg-bot-token 豁免同源）：只免 NOTIFY_TOKEN
+            # 这一名，该文件其他秘密照扫。
+            if rel in ("launcher/python/classic/app.py",
+                       "launcher/node/classic/index.js") \
+                    and name in ("NOTIFY_TOKEN", "TG_BOT_TOKEN"):
+                continue
+            if value.startswith(("${{", "$", "%")) \
+                    or "%s" in value or "%d" in value:
+                continue
+            if not doc_face and re.match(
+                    r"[A-Za-z_][A-Za-z0-9_.]*\(", value):
+                continue  # 代码表达式调用，不是字面量值
             if not doc_face and re.fullmatch(
                     r"[A-Za-z_][A-Za-z0-9_]*"
                     r"(\.[A-Za-z_][A-Za-z0-9_]*)+", value):
                 continue
-            if name not in _EXPANDED_SECRET_NAMES:
-                count += 1
+            # 测试文件夹具取舍（与 uuid/generic 同口径）：
+            # 扩展名/口令名在 *_test.go 里是夹具假值，
+            # EDGE/MANIFEST 两名在测试文件照抓。
+            if (rel.endswith("_test.go") or "/test_" in rel
+                    or rel.startswith("tools/test_")) \
+                    and name in _EXPANDED_SECRET_NAMES:
+                continue
+            # 阈值（hunt9 P2-2）：口令名 >=8；其余扩展名
+            # 文档面 >=12、代码面 >=16（UDP 16-hex 代码面
+            # 同判）；EDGE/MANIFEST 全面 >=8。
+            if name in _PASSWORD_NAMES:
+                threshold = 8
+            elif name not in _EXPANDED_SECRET_NAMES:
+                threshold = 8
             elif doc_face:
-                if len(value) >= 20 or (
-                        name == "UDP_MASK_KEY" and len(value) >= 16
-                        and re.fullmatch(r"[0-9a-fA-F]+", value)) or (
-                        name == "ACCESS_TOKEN" and len(value) >= 16
-                        and re.fullmatch(
-                            r"[0-9a-fA-F-]+", value)):
-                    count += 1
-            elif len(value) >= 24:
+                threshold = 12
+            elif name in ("UDP_MASK_KEY", "HY2_OBFS_PWD") \
+                    and re.fullmatch(r"[0-9a-fA-F]+", value):
+                threshold = 16
+            else:
+                # 代码面夹具假值密集（panel-notify-token 类
+                # 18-23 字），保持 24；文档面才是粘贴泄漏面。
+                threshold = 24
+            if len(value) >= threshold:
                 count += 1
         return count
-    if category in ("uuid-literal", "generic-secret-bare"):
+    if category == "url-userinfo":
+        if rel.endswith(("_test.go",)) or "/test_" in rel \
+                or rel.startswith("tools/test_"):
+            return 0
+        return sum(1 for match in matches
+                   if match.group(0).lower() not in (
+                       "http://user:pass@",
+                       "https://user:pass@",
+                       "http://username:password@",
+                       "https://username:password@"))
+    if category in ("uuid-literal", "generic-secret-bare",
+                    "node-share-link", "auth-header",
+                    "url-userinfo", "url-token-query"):
         if rel.endswith(("_test.go",)) or "/test_" in rel \
                 or rel.startswith("tools/test_"):
             return 0
@@ -326,7 +466,14 @@ def scan_text(rel, text):
                              (guard if isinstance(guard, tuple)
                               else (guard,))):
             continue
-        count = _count_shape(rel, category, pattern, text)
+        scan_source = text
+        if category == "secret-env-literal" and "\\u00" in text:
+            # JSON 转义键 {"EDGE\u005fTOKEN": ...}（hunt9
+            # P3-2）：解码 \uXXXX 后同判，只扫这一类防重复。
+            scan_source = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)), text)
+        count = _count_shape(rel, category, pattern, scan_source)
         if count:
             hits.append((category, count))
     rest = text
@@ -357,6 +504,15 @@ def scan_text(rel, text):
         count = len(DOC_B64_88.findall(rest))
         if count:
             hits.append(("doc-b64-88", count))
+        # 文档面裸 v4 UUID（hunt9 P2-3：UUID 本体即凭据，
+        # 与裸 64-hex/43-base64url 口径一致；nil 与 RFC
+        # 示例 UUID 豁免）。
+        uuids = [u for u in DOC_UUID.findall(rest)
+                 if u.lower() not in (
+                     "00000000-0000-0000-0000-000000000000",
+                     "123e4567-e89b-12d3-a456-426614174000")]
+        if uuids:
+            hits.append(("doc-bare-uuid", len(uuids)))
     return hits
 
 

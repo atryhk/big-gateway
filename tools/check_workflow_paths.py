@@ -42,7 +42,12 @@ def compile_pattern(pattern):
 
 
 def matches(patterns, path):
-    """True when path is selected, applying GitHub's last-match-wins rule."""
+    """True when path is selected, applying GitHub's last-match-wins rule.
+
+    patterns 为 None 表示无 paths 过滤（docs.yml 全量轻门，
+    hunt9 第20队 P2-4），任何路径都触发。"""
+    if patterns is None:
+        return True
     result = None
     for raw in patterns:
         negated, rx = compile_pattern(raw)
@@ -57,6 +62,8 @@ def load_paths(name):
     # PyYAML turns the bare key `on` into True.
     triggers = doc.get("on", doc.get(True))
     push = triggers.get("push") or {}
+    if not isinstance(push, dict) or "paths" not in push:
+        return None  # 无 paths 过滤 = 全触发
     return push.get("paths") or []
 
 
@@ -201,6 +208,18 @@ CASES = [
      {"main.yml", "launcher.yml", "docs.yml"}),
     (".github/workflows/docs.yml",
      {"main.yml", "launcher.yml", "docs.yml"}),
+    # 非 md 文档/配置面（hunt9 第20队 P2-4）：docs 无 paths
+    # 过滤后纯 txt/yaml/sh/env/Dockerfile/无后缀提交也扫。
+    ("notes.txt", {"docs.yml"}),
+    ("config.yaml", {"docs.yml"}),
+    ("docker-compose.yaml", {"docs.yml"}),
+    (".env.example", {"docs.yml"}),
+    ("deploy.sh", {"docs.yml"}),
+    ("Dockerfile", {"docs.yml"}),
+    ("settings.ini", {"docs.yml"}),
+    ("x.toml", {"docs.yml"}),
+    ("LICENSE", {"docs.yml"}),
+    ("notes", {"docs.yml"}),
 ]
 
 
@@ -224,6 +243,10 @@ def main():
                      ("main.yml", "launcher.yml", "docs.yml")}
 
     for path, want in CASES:
+        # docs.yml 无 paths 过滤（全量轻门）：每条用例都
+        # 额外触发 docs，期望集统一并入。
+        if paths_by_name.get("docs.yml") is None:
+            want = want | {"docs.yml"}
         got = {name for name, patterns in paths_by_name.items()
                if matches(patterns, path)}
 

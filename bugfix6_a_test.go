@@ -605,8 +605,11 @@ func TestBugfix6AllChannelPathCollisions(t *testing.T) {
 			hasChannelField = true
 		}
 	}
-	if hasChannelField && len(paths) != 3 {
-		t.Fatalf("heying reserved paths = %v, want all three channels", paths)
+	// Dual-state union (hunt9 team18): fixed three plus
+	// seed-derived three, so a seed toggle cannot land a
+	// channel on the door.
+	if hasChannelField && len(paths) != 6 {
+		t.Fatalf("heying reserved paths = %v, want dual-state six", paths)
 	}
 	for _, p := range paths {
 		if problem := s.adminPathProblem(p); problem == "" {

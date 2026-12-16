@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -102,13 +103,13 @@ type driftlineState struct {
 	// per address are capped like homepage creation is.
 	presenceIPKeys  map[string]map[string]int
 	presenceAnonIPs map[string]int
-	// presenceHits bounds distinct presence-pilot creations
-	// per address per minute (see presenceReserveBudget):
-	// the concurrent distinct cap alone was walked around
-	// by joining, leaving and rejoining under a fresh cookie
-	// -- each round left a 45 s session behind, so one
-	// address sequentially filled the whole non-reserve room.
-	presenceHits map[string][]time.Time
+	// distinctHits bounds distinct pilot creations per
+	// address per minute across BOTH faces (homepage
+	// admitHomeSession and presenceReserveBudget charge
+	// the same table): two independent buckets stacked
+	// to 16 from one address, plus the capped UDP join
+	// contribution that filled the non-reserve room.
+	distinctHits distinctCreationRate
 	// scorePersistMu serialises board file writes, which now
 	// happen outside mu (a double fsync under mu stalled
 	// sessions, presence and relay admission on a slow panel
@@ -154,7 +155,16 @@ func (s *runtimeState) initDriftline() {
 	st := s.driftState()
 	st.mu.Lock()
 	st.started = time.Now()
-	st.sim = nil
+	if st.sim != nil {
+		// In-process restart clears the room and the
+		// cold-start grace, but not the bot score budget:
+		// nil-ing the whole sim reset the 24/day cap and
+		// the 20-minute spacing on every restart.
+		st.sim.bots = nil
+		st.sim.started = st.started
+		st.sim.lastTick = st.started
+		st.sim.ou = 0
+	}
 	st.mu.Unlock()
 	cfg := s.simConfig()
 	if cfg.enabled {
@@ -546,6 +556,28 @@ func (st *driftlineState) addScoreAt(dir, name string, score int, at int64) (sco
 // saved and the board reached disk. A trimmed-off entry is
 // neither; a read-only state directory is saved only.
 func (st *driftlineState) addScoreState(dir, name string, score int, at int64) (scoreEntry, bool, bool) {
+	if dir != "" {
+		// Never write over a readable board this state
+		// has not read: a caller that skipped driftState
+		// used to overwrite the on-disk board with only
+		// its own in-memory rows. Peek first: a missing
+		// or corrupt board keeps the old write path
+		// (trimmed scores still write nothing), a
+		// readable one is merged via ensureLoaded, and
+		// loadPending still refuses the write below.
+		st.mu.Lock()
+		loaded := st.loadedDir == dir || st.loadedDirs[dir]
+		st.mu.Unlock()
+		if !loaded {
+			if raw, err := readScoreFile(filepath.Join(
+				dir, driftlineStateFile)); err == nil {
+				if rows, ok := parseScoreBoard(raw); ok &&
+					len(rows) > 0 {
+					st.ensureLoaded(dir)
+				}
+			}
+		}
+	}
 	if at <= 0 || at > time.Now().Unix() {
 		at = time.Now().Unix()
 	}
@@ -667,6 +699,8 @@ func (st *driftlineState) persistLocked(dir string) bool {
 // without it a power loss could rename an empty/partial file
 // over the good board. A failed .bak does not un-save the
 // main file. No st.mu is held here.
+var scoreBakWarnAt atomic.Int64
+
 func writeScoreBoard(dir string, raw []byte) bool {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return false
@@ -706,7 +740,16 @@ func writeScoreBoard(dir string, raw []byte) bool {
 	if !write(path) {
 		return false
 	}
-	_ = write(path + ".bak")
+	if !write(path + ".bak") {
+		// Main landed, recovery mirror did not: say so
+		// (throttled) instead of reporting plain success
+		// while the .bak silently rots.
+		now := time.Now().Unix()
+		if last := scoreBakWarnAt.Load(); now-last >= 60 &&
+			scoreBakWarnAt.CompareAndSwap(last, now) {
+			consoleLogPush("[warn] 排行榜备份副本写入失败，主文件已落盘")
+		}
+	}
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()

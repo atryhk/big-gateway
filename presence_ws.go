@@ -37,25 +37,49 @@ const presenceWSPing = 30 * time.Second
 // presenceWSFrameRate bounds inbound frames per socket: presence
 // telemetry is a few frames a minute, but an uncapped ping flood
 // made the server pong at line rate (CPU + bandwidth, 1:1).
-// Burst 60, refill 10/s; exceeding it ends the socket.
+// Burst 60, refill 10/s; exceeding it ends the socket. Bytes
+// are charged too: frames alone let a 60-frame burst of
+// 64 KiB payloads spend ~4 MiB of read/unmask/UTF-8 work
+// per socket (32 sockets ~20 MB/s sustained at refill).
+// Byte burst 128 KiB, refill 32 KiB/s -- orders above any
+// telemetry this socket carries.
 type wsFrameLimiter struct {
-	tokens float64
-	last   time.Time
+	tokens     float64
+	byteTokens float64
+	last       time.Time
 }
 
+const (
+	wsFrameByteBurst  = 128 << 10
+	wsFrameByteRefill = 32 << 10 // per second
+)
+
 func (l *wsFrameLimiter) allow(now time.Time) bool {
+	return l.allowFrame(now, 0)
+}
+
+func (l *wsFrameLimiter) allowFrame(now time.Time, length int64) bool {
 	if l.last.IsZero() {
-		l.tokens, l.last = 60, now
+		l.tokens, l.byteTokens, l.last = 60, wsFrameByteBurst, now
 	}
-	l.tokens += now.Sub(l.last).Seconds() * 10
+	elapsed := now.Sub(l.last).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	l.tokens += elapsed * 10
 	if l.tokens > 60 {
 		l.tokens = 60
 	}
+	l.byteTokens += elapsed * wsFrameByteRefill
+	if l.byteTokens > wsFrameByteBurst {
+		l.byteTokens = wsFrameByteBurst
+	}
 	l.last = now
-	if l.tokens < 1 {
+	if l.tokens < 1 || l.byteTokens < float64(length) {
 		return false
 	}
 	l.tokens--
+	l.byteTokens -= float64(length)
 	return true
 }
 
@@ -101,27 +125,52 @@ func presenceOriginOK(req *requestHead) bool {
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		rest = rest[:i]
 	}
-	// Default ports are the same authority spelled two
-	// ways: Origin https://example.com:443 with Host
-	// example.com (or the reverse, behind a tunnel/proxy
-	// that rewrites Host) used to 400 legitimate presence.
+	// Default ports, a trailing dot and zero-padded port
+	// spellings are the same authority written different
+	// ways: Origin https://example.com:443 (or
+	// example.com. / :0443) with Host example.com -- or
+	// the reverse, behind a tunnel/proxy that rewrites
+	// Host -- used to 400 legitimate presence.
 	scheme := ""
 	if i := strings.Index(origin, "://"); i >= 0 {
 		scheme = strings.ToLower(origin[:i])
 	}
-	stripDefault := func(authority string) string {
-		if scheme == "https" &&
-			strings.HasSuffix(authority, ":443") {
-			return authority[:len(authority)-4]
+	normalize := func(authority string) string {
+		authority = strings.ToLower(strings.TrimSpace(authority))
+		hostPart, portPart := authority, ""
+		if strings.HasPrefix(authority, "[") {
+			if j := strings.Index(authority, "]"); j >= 0 {
+				hostPart = authority[:j+1]
+				if j+1 < len(authority) && authority[j+1] == ':' {
+					portPart = authority[j+2:]
+				}
+			}
+		} else if j := strings.LastIndex(authority, ":"); j >= 0 {
+			hostPart, portPart = authority[:j], authority[j+1:]
 		}
-		if scheme == "http" &&
-			strings.HasSuffix(authority, ":80") {
-			return authority[:len(authority)-3]
+		hostPart = strings.TrimSuffix(hostPart, ".")
+		if portPart != "" {
+			if n, err := strconv.Atoi(portPart); err == nil {
+				if (scheme == "https" && n == 443) ||
+					(scheme == "http" && n == 80) {
+					portPart = ""
+				} else {
+					portPart = strconv.Itoa(n)
+				}
+			}
 		}
-		return authority
+		if portPart == "" {
+			return hostPart
+		}
+		return hostPart + ":" + portPart
 	}
-	return strings.EqualFold(stripDefault(rest),
-		stripDefault(host))
+	// Userinfo is never part of a browser Origin authority;
+	// its presence means a crafted header, refuse outright
+	// rather than normalising it into a match.
+	if strings.Contains(rest, "@") {
+		return false
+	}
+	return normalize(rest) == normalize(host)
 }
 
 // presenceReserve is the keyless form (each socket its own
@@ -205,6 +254,67 @@ func presenceLifetime(key string) time.Duration {
 	_, _ = h.Write([]byte(key))
 	return presenceMaxLifetime +
 		time.Duration(h.Sum32()%300)*time.Second
+}
+
+// distinctCreationRate is the shared distinct-pilot
+// creation budget for the homepage and presence faces:
+// one table, one key口径 (clientRateKey), one window.
+// It has its own mutex; callers hold st.mu (presence) or
+// homeSessMu+st.mu (homepage), so the lock order is
+// always st.mu -> rate.mu and never the reverse.
+type distinctCreationRate struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+// distinctRateTableCap bounds the table: the reserve path
+// charges before the socket write, so a reserve-then-fail
+// shape from many addresses could otherwise grow it
+// without bound (the old presenceHits had no hard cap
+// and swept the whole table under st.mu).
+const distinctRateTableCap = 4096
+
+func (r *distinctCreationRate) charge(key string,
+	now time.Time, limit int, window time.Duration) bool {
+	if key == "" {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hits == nil {
+		r.hits = map[string][]time.Time{}
+	}
+	if _, known := r.hits[key]; !known &&
+		len(r.hits) >= distinctRateTableCap {
+		// Bounded incremental sweep of expired keys;
+		// still full means a flood of fresh addresses
+		// inside one window, new keys wait.
+		seen := 0
+		for k, v := range r.hits {
+			seen++
+			if seen > 256 {
+				break
+			}
+			if len(v) == 0 || now.Sub(v[len(v)-1]) >= window {
+				delete(r.hits, k)
+			}
+		}
+		if len(r.hits) >= distinctRateTableCap {
+			return false
+		}
+	}
+	hits := r.hits[key][:0]
+	for _, at := range r.hits[key] {
+		if now.Sub(at) < window {
+			hits = append(hits, at)
+		}
+	}
+	if len(hits) >= limit {
+		r.hits[key] = hits
+		return false
+	}
+	r.hits[key] = append(hits, now)
+	return true
 }
 
 // presenceReserveKey atomically checks capacity and counts the
@@ -296,42 +406,27 @@ func (st *driftlineState) presenceReserveBudget(key, ipKey string,
 		return false
 	}
 	if !already && !ownSession && ipKey != "" {
-		// Distinct-creation rate per address, the same
-		// 8/min the homepage charges (homeSessionDistinct
-		// PerIP): the concurrent distinct cap alone was
-		// walked around sequentially -- join, leave,
-		// rejoin under a fresh cookie, each round leaving
-		// a 45 s session, until one address held the whole
-		// non-reserve room and legitimate newcomers were
-		// refused. A browser that loaded the page first
+		// Distinct-creation rate per address, charged to
+		// the ONE table the homepage also charges
+		// (distinctCreationRate on driftlineState): two
+		// independent 8/min buckets stacked to 16 distinct
+		// pilots from one address, and with the UDP join
+		// contribution capped at 8 the non-reserve room
+		// (24) filled from a single IP plus spoofed UDP.
+		// The concurrent distinct cap alone was walked
+		// around sequentially -- join, leave, rejoin under
+		// a fresh cookie, each round leaving a 45 s
+		// session. A browser that loaded the page first
 		// holds a live session and is exempt above, so
 		// this never double-charges the normal join; only
 		// socket-first distinct pilots pay, exactly the
 		// forged-cookie shape. NAT取舍同主页: past 8 new
-		// socket-first pilots a minute behind one address,
-		// presence waits for the window; page/status serve.
-		now := time.Now()
-		if st.presenceHits == nil {
-			st.presenceHits = map[string][]time.Time{}
-		}
-		hits := st.presenceHits[ipKey][:0]
-		for _, at := range st.presenceHits[ipKey] {
-			if now.Sub(at) < time.Minute {
-				hits = append(hits, at)
-			}
-		}
-		if len(hits) >= presenceMaxDistinctPerIP {
-			st.presenceHits[ipKey] = hits
+		// distinct pilots a minute behind one address
+		// across both faces, presence waits for the
+		// window; page/status serve.
+		if !st.distinctHits.charge(ipKey, time.Now(),
+			presenceMaxDistinctPerIP, time.Minute) {
 			return false
-		}
-		st.presenceHits[ipKey] = append(hits, now)
-		if len(st.presenceHits) > 1024 {
-			for k, v := range st.presenceHits {
-				if len(v) == 0 ||
-					now.Sub(v[len(v)-1]) >= time.Minute {
-					delete(st.presenceHits, k)
-				}
-			}
 		}
 	}
 	st.joinedSockets++
@@ -723,7 +818,7 @@ func readWSFrameFinLimited(br *bufio.Reader,
 		(opcode == 8 && length == 1) {
 		return 0, nil, false, io.ErrUnexpectedEOF
 	}
-	if limit != nil && !limit.allow(time.Now()) {
+	if limit != nil && !limit.allowFrame(time.Now(), length) {
 		return 0, nil, false, io.ErrUnexpectedEOF
 	}
 	var mask [4]byte

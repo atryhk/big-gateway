@@ -81,6 +81,46 @@ TRUE_COND = r"(?:true|:|!\s*(?:false|:)|test\s+true|\[\s*true\s*\])"
 FUNC_DEF_RE = re.compile(
     r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{"
     r"|^function\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+# 括号体函数定义 python3() ( return 0 )（hunt9 第14队 P2-4）：
+# 只认 { 体的旧正则不毒化，影子解释器照样生效。
+FUNC_PAREN_RE = re.compile(
+    r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\(")
+# run 内换执行环境的赋值/export 键（hunt9 第14队 P2-4）：
+# PATH/PYTHONPATH 换解释器、LD_*/NODE_OPTIONS 注入、GOFLAGS
+# 换测试执行器。与 workflow env 黑名单同族，run 内同判毒化。
+POISON_ENV_RE = re.compile(
+    r"^(?:export\s+|declare\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+    r"(PATH|PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|LD_PRELOAD"
+    r"|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|NODE_OPTIONS"
+    r"|BASH_ENV|ENV|ZDOTDIR|GOFLAGS|GOTOOLCHAIN|CC|CXX"
+    r"|GH_HOST|GIT_CONFIG[A-Z_]*)\s*(?:=|$)")
+
+
+def _set_errexit(seg):
+    """set 段对 errexit 的作用：False=关、True=开、None=无关。
+
+    认 set +ex / set +euo pipefail / builtin set +e / set +o
+    errexit（hunt9 第14队 P2-4：旧正则 \\+[A-Za-z]*e\\b 在
+    +ex 上无词界、段首 builtin 也不认）。"""
+    match = re.match(r"^(?:builtin\s+|command\s+)?set\b(.*)$", seg)
+    if not match:
+        return None
+    result = None
+    args = match.group(1).split()
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-o", "+o") and i + 1 < len(args):
+            if args[i + 1] == "errexit":
+                result = arg == "-o"
+            i += 2
+            continue
+        if re.fullmatch(r"-[A-Za-z]+", arg) and "e" in arg:
+            result = True
+        elif re.fullmatch(r"\+[A-Za-z]+", arg) and "e" in arg:
+            result = False
+        i += 1
+    return result
 
 
 def _strip_shell_noise(run):
@@ -151,6 +191,36 @@ def _step_disabled(node):
     return False
 
 
+def _matrix_has_leg(matrix, dim, value):
+    """扣 exclude 后矩阵是否仍有 dim==value 的腿。
+
+    hunt9 第14队 P2-3：只查维度值表含 full 时，加
+    exclude: [{variant: full}] 后该步永不执行仍计数。
+    按 GitHub 语义枚举笛卡尔积、扣 exclude（全键匹配）、
+    再并 include（include 在 exclude 后处理，可加回腿）。"""
+    if not isinstance(matrix, dict):
+        return False
+    dims = {k: [str(v) for v in vals]
+            for k, vals in matrix.items()
+            if k not in ("include", "exclude")
+            and isinstance(vals, list)}
+    combos = [{}]
+    for key, values in dims.items():
+        combos = [dict(combo, **{key: v})
+                  for combo in combos for v in values]
+        if len(combos) > 512:
+            return False  # 枚举失控 fail-closed 不计数
+    excludes = [e for e in matrix.get("exclude") or []
+                if isinstance(e, dict)]
+    combos = [c for c in combos if not any(
+        all(str(c.get(k)) == str(v) for k, v in e.items())
+        for e in excludes)]
+    for entry in matrix.get("include") or []:
+        if isinstance(entry, dict):
+            combos.append({k: str(v) for k, v in entry.items()})
+    return any(c.get(dim) == value for c in combos)
+
+
 def _step_gating(node, job=None):
     """step/job 的调用是否真拦发布：无 if 或 if 恒真、无 coe。
 
@@ -172,13 +242,8 @@ def _step_gating(node, job=None):
             return False
         matrix = ((job.get("strategy") or {}).get("matrix")
                   or {})
-        values = [str(v) for v in matrix.get(match.group(1))
-                  or []]
-        for entry in matrix.get("include") or []:
-            if isinstance(entry, dict) \
-                    and entry.get(match.group(1)) is not None:
-                values.append(str(entry[match.group(1)]))
-        if match.group(2) not in values:
+        if not _matrix_has_leg(matrix, match.group(1),
+                               match.group(2)):
             return False
     coe = node.get("continue-on-error")
     if coe is not None and _norm_expr(coe) not in ("false", "0"):
@@ -186,8 +251,26 @@ def _step_gating(node, job=None):
     return True
 
 
+def _for_literal_list(line):
+    """for x in a b; do ... 字面非空列表（必迭代）。
+
+    for i in;（空）/ for f in $files（可空展开）/ 命令替换
+    列表都可能零迭代，不算。"""
+    match = re.match(r"^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+"
+                     r"([^;$`]+?)\s*(?:;|\bdo\b|$)", line)
+    return bool(match and match.group(1).strip()
+                and "$" not in match.group(1))
+
+
 def gating_calls_in_run(run):
-    """一个 run 块里真会执行且失败会红的 tools 脚本名集合。"""
+    """一个 run 块里真会执行且失败会红的 tools 脚本名集合。
+
+    hunt9 第14队 P2-3/P2-4：条件块（if/for/while/until/case）
+    体内调用在 push 路径上可零执行，不计数（恒真 if 体除外）；
+    cond && check 链尾调用同理；set 变体/source/export 危险
+    键/cd/hash/trap 任意信号/括号体函数定义毒化后续计数。
+    状态变异在条件块内出现同样毒化（执行与否不确定，
+    fail-closed）。"""
     called = set()
     # 行续接先拼：check \ 换行 || true 是同一命令（hunt8 P2-2）。
     text = re.sub(r"\\\n[ \t]*", " ", _strip_shell_noise(run or ""))
@@ -197,11 +280,24 @@ def gating_calls_in_run(run):
     set_e = True        # GitHub runs bash -e by default
     poisoned = False    # eval/trap/interpreter-shadow seen
     # Block stack: dict(dead=provably-dead branch,
-    # true_branch=if-true body, exit_seen=exit/exec inside).
+    # conditional=body may not run, true_branch=if-true body,
+    # exit_seen=exit/exec inside, exit_ok=exit 0/裸 exit inside).
     blocks = []
     func_depth = 0      # inside a function definition body
+    func_paren = 0      # inside a paren-body function definition
+
+    def block(dead_=False, conditional=False, true_branch=False):
+        return {"dead": dead_, "conditional": conditional,
+                "true_branch": true_branch, "exit_seen": False,
+                "exit_ok": False}
+
     for pos, line in enumerate(lines):
         last = pos == len(lines) - 1
+        if func_paren:
+            func_paren += line.count("(") - line.count(")")
+            if func_paren <= 0:
+                func_paren = 0
+            continue
         if func_depth:
             func_depth += line.count("{") - line.count("}")
             if func_depth <= 0:
@@ -213,97 +309,142 @@ def gating_calls_in_run(run):
                 line = rest
             else:
                 continue
-        if line == "fi" or line.startswith("fi ") or line == "done" \
-                or line.startswith("done "):
+        if re.match(r"^(fi|done|esac)\b", line):
             if blocks:
-                block = blocks.pop()
-                if block["true_branch"] and block["exit_seen"]:
+                closed = blocks.pop()
+                if closed["true_branch"] and closed["exit_seen"]:
                     dead = True
+                elif closed["conditional"] and closed["exit_ok"] \
+                        and not closed["dead"]:
+                    # if cond; then exit 0; fi 之后调用可被
+                    # 条件跳过（exit 非零是失败路径，不毒化）。
+                    poisoned = True
             continue
         if re.match(r"^(else|elif)\b", line):
             if blocks:
-                # else of a dead branch is live; else of a true
-                # branch is dead; else of conditional is live.
                 was = blocks[-1]
-                blocks[-1] = {
-                    "dead": was["true_branch"],
-                    "true_branch": False, "exit_seen": False}
+                if was["conditional"] and was["exit_ok"] \
+                        and not was["dead"]:
+                    poisoned = True
+                # else of a dead branch is conditional-live;
+                # else of a true branch is dead; else of
+                # conditional is conditional.
+                blocks[-1] = block(
+                    dead_=was["true_branch"],
+                    conditional=not was["true_branch"])
             continue
         # Function definition: body calls are not executions.
         func = FUNC_DEF_RE.match(line)
-        if func:
-            name = func.group(1) or func.group(2)
+        paren = FUNC_PAREN_RE.match(line)
+        if func or paren:
+            name = (func.group(1) or func.group(2)) if func \
+                else paren.group(1)
             if name in ("python3", "node"):
                 poisoned = True
-            depth = line.count("{") - line.count("}")
-            if depth > 0:
-                func_depth = depth
+            if paren and not func:
+                depth = line.count("(") - line.count(")")
+                if depth > 0:
+                    func_paren = depth
+            else:
+                depth = line.count("{") - line.count("}")
+                if depth > 0:
+                    func_depth = depth
             continue
-        # Track if/for/while/until blocks opening on this line.
+        # Track if/for/while/until/case blocks opening here.
         opens = None
         if re.match(r"^(?:if|while)\s+" + FALSE_COND + r"\b", line) \
                 or re.match(r"^until\s+" + TRUE_COND + r"\b", line):
-            opens = {"dead": True, "true_branch": False,
-                     "exit_seen": False}
-        elif re.match(r"^if\s+" + TRUE_COND + r"\b", line):
-            opens = {"dead": False, "true_branch": True,
-                     "exit_seen": False}
-        elif re.match(r"^(if|for|while|until)\b", line):
-            opens = {"dead": False, "true_branch": False,
-                     "exit_seen": False}
+            opens = block(dead_=True)
+        elif re.match(r"^(?:if|while)\s+" + TRUE_COND + r"\b", line) \
+                or re.match(r"^until\s+" + FALSE_COND + r"\b", line) \
+                or _for_literal_list(line):
+            # 恒真条件体、字面非空 for 列表体必跑至少一次。
+            opens = block(true_branch=True)
+        elif re.match(r"^(if|for|while|until|case)\b", line):
+            opens = block(conditional=True)
         in_dead = dead or any(b["dead"] for b in blocks) \
             or (opens is not None and opens["dead"])
-        if in_dead:
-            if opens is not None and not re.search(
-                    r"\b(fi|done)\b", line):
-                blocks.append(opens)
-            continue
+        in_conditional = any(b["conditional"] for b in blocks) \
+            or (opens is not None and opens["conditional"])
+        # 同行开块又关块（if c; then check; fi）：体在同行，
+        # 条件性对同行段同样生效；关块后毒化规则同 fi 行。
+        closes_same_line = opens is not None and bool(
+            re.search(r"\b(fi|done|esac)\b", line))
         segments = _segments(line)
         for idx, (operator, segment) in enumerate(segments):
             seg = segment.strip()
             seg = re.sub(r"^(then|do)\s+", "", seg)
             if operator == "||":
                 continue
-            # Shell-state mutations poison/swallow what follows.
-            if re.match(r"^set\s+\+[A-Za-z]*e\b", seg) \
-                    or re.match(r"^set\s+\+o\s+errexit\b", seg):
-                set_e = False
+            if in_dead:
                 continue
-            if re.match(r"^set\s+-[A-Za-z]*e\b", seg) \
-                    or re.match(r"^set\s+-o\s+errexit\b", seg):
-                set_e = True
+            # Shell-state mutations poison/swallow what follows,
+            # including inside conditional blocks.
+            errexit = _set_errexit(seg)
+            if errexit is not None:
+                if errexit is False:
+                    set_e = False
+                elif not in_conditional:
+                    set_e = True
                 continue
-            if re.match(r"^(eval|trap)\b", seg) and (
-                    seg.startswith("eval")
-                    or re.search(r"\b(ERR|EXIT)\b", seg)):
-                # eval 可改 set +e/重定义解释器；trap ERR/EXIT
-                # 吞失败。此后调用一律不计数（fail-closed）。
+            if re.match(r"^(eval|trap)\b", seg) \
+                    or re.match(r"^(\.|source)\s", seg) \
+                    or re.match(r"^alias\s+(python3|node)=", seg) \
+                    or re.match(r"^hash\b", seg) \
+                    or POISON_ENV_RE.match(seg):
+                # eval/source 可改 set +e/重定义解释器；trap
+                # 任意信号（0/err/exit 小写形同判）可吞失败；
+                # hash -p 换命令解析；export PATH/PYTHONPATH
+                # 等换执行环境。此后调用一律不计数。
                 poisoned = True
                 continue
-            if re.match(r"^alias\s+(python3|node)=", seg):
+            cd = re.match(r"^(cd|pushd)\s+(.+)$", seg)
+            if cd and not re.fullmatch(
+                    r"(?:\./)?tools|\.|\"?\$GITHUB_WORKSPACE\"?"
+                    r"|\$\{GITHUB_WORKSPACE\}",
+                    cd.group(2).strip()):
+                # cd 到别处后 tools/ 相对解析已换面；cd tools
+                # 是裸调用合法形态（BARE_CALL_RE），不毒化。
                 poisoned = True
                 continue
             if re.match(r"^(exit|exec)\b", seg) \
                     and operator in (None, ";", "&&"):
-                if blocks:
-                    blocks[-1]["exit_seen"] = True
-                    if blocks[-1]["true_branch"]:
-                        # if true; then exit 0; check; fi 里
-                        # exit 后的同块调用永不执行。
-                        blocks[-1]["dead"] = True
+                exit_ok = bool(re.match(
+                    r"^exit\s*(0\s*)?$", seg)) or \
+                    seg.startswith("exec")
+                if blocks or opens is not None:
+                    target = blocks[-1] if blocks else opens
+                    target["exit_seen"] = True
+                    target["exit_ok"] = target["exit_ok"] or exit_ok
+                    if target["true_branch"]:
+                        target["dead"] = True
+                        in_dead = True
                 else:
                     dead = True
+                    in_dead = True
                 break
-            if poisoned or not set_e:
+            if poisoned or not set_e or in_conditional:
                 continue
             match = CALL_RE.match(seg)
+            bare_cd = False
             if not match and idx > 0:
                 prev = segments[idx - 1][1].strip()
                 if operator == "&&" and re.fullmatch(
                         r"cd\s+(?:\./)?tools", prev):
                     match = BARE_CALL_RE.match(seg)
+                    bare_cd = True
             if not match:
                 continue
+            if operator == "&&" and not bare_cd:
+                # cond && check：条件不成立时调用零执行且
+                # bash -e 不退出（hunt9 P2-3）。前段本身是
+                # 已计数调用时链式 check && check2 的 check2
+                # 在 check 成功后必跑、失败时步已红，计数；
+                # 前段是 cd tools 已在 bare_cd 放行。
+                prev = segments[idx - 1][1].strip()
+                prev = re.sub(r"^(then|do)\s+", "", prev)
+                if not CALL_RE.match(prev):
+                    continue
             # What follows decides whether failure still fails:
             # `|| anything` handles it; `&` backgrounds; `|`
             # makes pipe status the last command's; `&& next`
@@ -317,16 +458,18 @@ def gating_calls_in_run(run):
                     continue
                 if next_operator == "&&":
                     later_ops = [op for op, _ in segments[idx + 1:]]
-                    if "||" in later_ops or not last or blocks:
+                    if "||" in later_ops or not last or blocks \
+                            or opens is not None:
                         continue
             called.add(match.group(1))
-        if opens is not None and not re.search(r"\bfi\b|\bdone\b", line):
+        if opens is not None and not closes_same_line:
             blocks.append(opens)
-        elif opens is not None and opens["true_branch"] \
-                and re.search(r"\bexit\b", line) \
-                and re.search(r"\bfi\b", line):
-            # if true; then exit 0; fi 单行形：其后全死。
-            dead = True
+        elif opens is not None:
+            if opens["true_branch"] and opens["exit_seen"]:
+                dead = True
+            elif opens["conditional"] and opens["exit_ok"] \
+                    and not opens["dead"]:
+                poisoned = True
     return called
 
 
@@ -401,10 +544,18 @@ def called_scripts(root=ROOT):
 def main():
     called = called_scripts()
     missing = []
-    for path in sorted(glob.glob(os.path.join(ROOT, "tools", "check_*.*"))):
-        name = os.path.basename(path)
-        if not (name.endswith(".py") or name.endswith(".js")):
+    # 枚举面（hunt9 第14队 P3-5）：子目录 check、check_x.sh、
+    # 大写扩展名同样入枚举——新增此类脚本不接线即红，
+    # 不许靠换后缀/挪子目录躲覆盖门。
+    paths = sorted(
+        glob.glob(os.path.join(ROOT, "tools", "check_*"))
+        + glob.glob(os.path.join(ROOT, "tools", "*", "check_*")))
+    for path in paths:
+        if not os.path.isfile(path) \
+                or "__pycache__" in path.split(os.sep) \
+                or path.endswith(".pyc"):
             continue
+        name = os.path.basename(path)
         if name in EXEMPT:
             print("EXEMPT  %-32s %s" % (name, EXEMPT[name]))
             continue

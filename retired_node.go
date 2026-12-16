@@ -145,7 +145,7 @@ function logAccess(remote, method, pathName, status) {
 
 function sanitizeName(raw) {
   let name = typeof raw === 'string' ? raw : '';
-  name = name.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  name = name.replace(/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/g, '').trim();
   name = Array.from(name).slice(0, 24).join('').trim();
   return name || 'pilot';
 }
@@ -179,8 +179,16 @@ function sortScores() {
 }
 
 function readScores(file) {
+  // 256KiB 帽+普通文件守卫与启动器同口径：FIFO 不打开
+  // 阻塞启动，超帽按损坏隔离回滚 .bak。
+  const st = fs.statSync(file);
+  if (!st.isFile()) {
+    const e = new Error('scores not a file'); e.code = 'EISDIR'; throw e;
+  }
+  if (st.size > 262144) throw new Error('scores shape');
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const rows = Array.isArray(data) ? data : data.scores;
+  const rows = Array.isArray(data) ? data
+    : data && typeof data === 'object' ? data.scores : null;
   if (!Array.isArray(rows)) throw new Error('scores shape');
   return rows.map(cleanEntry).filter(Boolean);
 }
@@ -211,7 +219,10 @@ function loadScores() {
   scoresPending = false;
   let sawCorrupt = false;
   for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
-    try { fs.chmodSync(file, 0o600); } catch (e) {}
+    try {
+      if (!fs.lstatSync(file).isSymbolicLink() &&
+          fs.statSync(file).isFile()) fs.chmodSync(file, 0o600);
+    } catch (e) {}
     try {
       scores = readScores(file);
       sortScores();
@@ -240,16 +251,22 @@ function saveScores() {
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
     const data = JSON.stringify({ scores: scores.slice(0, SCORE_LIMIT) });
     for (const file of [STATE_PATH, STATE_PATH + '.bak']) {
-      // Unique wx tmp: a pre-planted symlink is never followed.
+      // Unique wx tmp: a pre-planted symlink is never followed;
+      // any failure removes the tmp instead of leaking it.
       const tmp = file + '.tmp-' + process.pid + '-' +
         crypto.randomBytes(4).toString('hex');
-      const fd = fs.openSync(tmp, 'wx', 0o600);
       try {
-        fs.writeSync(fd, data);
-        fs.fsyncSync(fd);
-      } finally { fs.closeSync(fd); }
-      fs.chmodSync(tmp, 0o600);
-      fs.renameSync(tmp, file);
+        const fd = fs.openSync(tmp, 'wx', 0o600);
+        try {
+          fs.writeSync(fd, data);
+          fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+        fs.chmodSync(tmp, 0o600);
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        try { fs.unlinkSync(tmp); } catch (err) {}
+        throw e;
+      }
     }
     return true;
   } catch (e) {
@@ -1283,8 +1300,14 @@ function materializeAssets() {
       if (!same) {
         const tmp = target + '.tmp-' + process.pid + '-' +
           crypto.randomBytes(4).toString('hex');
-        fs.writeFileSync(tmp, data, { flag: 'wx' });
-        fs.renameSync(tmp, target);
+        try {
+          fs.writeFileSync(tmp, data, { flag: 'wx' });
+          fs.renameSync(tmp, target);
+        } catch (e) {
+          // dest is a directory etc.: never leak the tmp.
+          try { fs.unlinkSync(tmp); } catch (err) {}
+          throw e;
+        }
       }
     } catch (e) { /* read-only disk: serving continues */ }
     setImmediate(step);

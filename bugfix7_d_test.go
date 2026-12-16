@@ -297,7 +297,9 @@ for env, want in [({"APP_PORT": "18099"}, 18099),
                   ({"ALLOCATION_PORT": "18096"}, 18096)]:
     mm, _ = load("thin", env)
     check("port-table-%s" % want, mm.PORT == want)
-eng = b"\x7fELF" + b"x" * 5000
+import platform as _pf
+_mach = (183 if _pf.machine().lower() in ("aarch64", "arm64") else 62).to_bytes(2, "little")
+eng = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0" + _mach + b"x" * 5000
 h = hashlib.sha256(eng).hexdigest(); name = "engine-x86.so"
 m3, d3 = load("thin"); open(m3.ENGINE, "wb").write(eng)
 m3._provisional_prev(name, h, m3._hold_engine_fd(m3.ENGINE))
@@ -309,7 +311,7 @@ m5, d5 = load("thin")
 open(m5.ENGINE, "wb").write(b"CLEAN")
 open(m5.ENGINE + ".prev", "wb").write(eng)
 check("record-loss-update-off", m5._update_off_path() == m5.ENGINE + ".prev")
-new = b"\x7fELF" + b"y" * 5000
+new = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0" + _mach + b"y" * 5000
 nh = hashlib.sha256(new).hexdigest()
 open(m5.ENGINE, "wb").write(new)
 m5._provisional_prev(name, nh, m5._hold_engine_fd(m5.ENGINE))

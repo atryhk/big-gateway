@@ -202,3 +202,77 @@ class Hunt8AnchorTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("FAIL  python thin has no decoy",
                       proc.stdout)
+
+
+class Hunt9AnchorTest(unittest.TestCase):
+    """hunt9 第16队 P2-1：锚注释翻转/诱饵/拼接/单引号。"""
+
+    def test_comment_cannot_flip_anchor(self):
+        import os
+        import tempfile
+        from tools.check_thin_launcher import anchor_form
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "net_verify.go"), "w") as fh:
+                fh.write(
+                    'package x\n'
+                    '// legacy form "driftline-release-128mb-"\n'
+                    'func f() { if envKeyID != '
+                    '"driftline-release-big-"'
+                    '+hex.EncodeToString(sum[:])[:12] {} }\n')
+            self.assertEqual(anchor_form(tmp),
+                             ("driftline-release-big",
+                              "edge-kit-xl"))
+            # 两比较点并存 = 多义 fail-closed。
+            with open(os.path.join(tmp, "net_verify.go"), "a") as fh:
+                fh.write('func g() { if envKeyID != '
+                         '"driftline-release-128mb-"'
+                         '+hex.EncodeToString(sum[:])[:12] {} }\n')
+            self.assertEqual(anchor_form(tmp), ("", ""))
+
+    def test_classic_comment_decoy_and_owner(self):
+        from tools.check_thin_launcher import (
+            asset_repo_violations, classic_pack_url)
+        url = classic_pack_url(
+            "python",
+            '# DEFAULT_PACK_URL = "https://raw.'
+            'githubusercontent.com/atryhk/edge-kit-xl/main/x"\n'
+            'DEFAULT_PACK_URL = "https://raw.'
+            'githubusercontent.com/atryhk/edge-kit/main/x"\n\n')
+        self.assertIn("edge-kit/main", url)
+        self.assertTrue(asset_repo_violations(
+            "https://raw.githubusercontent.com/evil/"
+            "edge-kit-xl/main/x", "edge-kit-xl"))
+
+    def test_thin_splice_and_comment_only(self):
+        from tools.check_thin_launcher import thin_asset_ok
+        good = ('UPDATE_URL = (os.environ.get("X") or '
+                '"https://raw.githubusercontent.com/atryhk/'
+                'edge-kit/main/lib")\n')
+        self.assertTrue(thin_asset_ok("python", good, "edge-kit"))
+        spliced = ('# https://raw.githubusercontent.com/atryhk/'
+                   'edge-kit/main/lib\n'
+                   'UPDATE_URL = "https://raw.'
+                   'githubusercontent.com/atryhk/"'
+                   '+"edge-kit/main/lib"\n')
+        self.assertFalse(thin_asset_ok("python", spliced,
+                                       "edge-kit"))
+
+    def test_split_word_and_single_quote_prefix(self):
+        import os
+        import tempfile
+        from tools.check_thin_launcher import (
+            contains_word, publish_repo)
+        self.assertTrue(contains_word(
+            '_NOTE = "蜜" + "罐" + "dec" + "oy"', "蜜罐"))
+        self.assertTrue(contains_word(
+            "_NOTE = '蜜'+'罐'+'\\u0064ecoy'", "decoy"))
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "tools"))
+            with open(os.path.join(
+                    tmp, "tools", "publish_pack.py"), "w") as fh:
+                fh.write("DEFAULT_REPO = 'atryhk/edge-kit-xl'\n"
+                         "KEY_ID_PREFIX = "
+                         "'driftline-release-128mb'\n")
+            self.assertEqual(
+                publish_repo(tmp),
+                ("edge-kit-xl", "driftline-release-128mb"))

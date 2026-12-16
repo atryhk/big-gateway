@@ -1,5 +1,6 @@
 # 入仓清单：快照必须带齐的全部文件。
 # 刷新: python3 tools/check_tracked_files.py --update
+# count: 430
 .gitattributes
 .github/workflows/docs.yml
 .github/workflows/launcher.yml
@@ -58,6 +59,12 @@ bugfix7_d_test.go
 bugfix7_f_test.go
 bugfix7_g_test.go
 bugfix7_int_test.go
+bugfix8_a_test.go
+bugfix8_b_test.go
+bugfix8_c_test.go
+bugfix8_d_test.go
+bugfix8_f_test.go
+bugfix8_g_test.go
 build.sh
 build_defaults.go
 console_page.go
@@ -413,6 +420,7 @@ tunnelwrap/bugfix3_b_test.go
 tunnelwrap/bugfix5_f_test.go
 tunnelwrap/bugfix6_f_test.go
 tunnelwrap/bugfix7_f_test.go
+tunnelwrap/bugfix8_f_test.go
 tunnelwrap/go.mod
 tunnelwrap/go.sum
 tunnelwrap/main.go

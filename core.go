@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -210,10 +211,18 @@ type runtimeState struct {
 	// cleared the reach stopped latch, guarded by the
 	// reach mutex (see latchReachStopped/clearReachStopped).
 	reachLatchGen uint64
-	// homeSessHits bounds distinct homepage session
-	// creations per client address (see admitHomeSession).
-	homeSessMu   sync.Mutex
-	homeSessHits map[string][]time.Time
+	// reachStoppedFast mirrors the latch for the rt1/abort
+	// window between the mu state transition and
+	// latchReachStopped: rt1 sets it under mu before
+	// unlocking, so a writer scheduled in that gap already
+	// sees stopped (hunt9 team19 P2-1 window 2).
+	// latchReachStopped/clearReachStopped keep it in step
+	// with r.stopped on accepted transitions.
+	reachStoppedFast atomic.Bool
+	// homeSessMu serialises homepage admission; the
+	// distinct-creation rate itself lives on
+	// driftlineState.distinctHits, shared with presence.
+	homeSessMu sync.Mutex
 
 	// Driftline cover frontend
 	driftMu     sync.Mutex
@@ -245,9 +254,29 @@ type runtimeState struct {
 	// rebuild in the same process used to lose the repeat
 	// window and re-send a card delivered minutes earlier.
 	// Guarded by tgStepMu (only tgNotifyStep touches them).
-	tgLastSentAt       time.Time
-	tgRecentSigs       map[string]time.Time
+	tgLastSentAt time.Time
+	tgRecentSigs map[string]time.Time
+	// tgRecentClamped marks repeat stamps that were in the
+	// future and clamped to first observation: those cards
+	// are suppressed for the clamped window but not adopted
+	// as sent, so the change card still goes out when the
+	// window closes instead of being silenced for good.
+	tgRecentClamped    map[string]bool
 	tgRestartHoldUntil time.Time
+	// Destination-keyed failure debt (hunt9 team12 P2-1):
+	// retry_after/permanent/backoff bind the destination
+	// (chat+token+API fingerprint), not the card signature.
+	// A sig change or wake inside the window used to clear
+	// the streak and retry into Telegram's flood window,
+	// extending the ban. tgFailGateArmed latches once a
+	// gated trigger has been seen, so flapping back to the
+	// failed signature cannot slip through either. Guarded
+	// by tgStepMu like the fields above.
+	tgFailDest         string
+	tgFailSig          string
+	tgFailUntil        time.Time
+	tgFailures         int
+	tgFailGateArmed    bool
 	tgWake             chan struct{}
 	honeypotMu         sync.Mutex
 	portAllocated      bool
@@ -930,6 +959,7 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 	envFile := s.envFilePath(warnf)
 	raw, readErr := os.ReadFile(envFile)
 	restoredPlain := false
+	plaintextUpload := false
 	if readErr != nil {
 		// Main file missing: a surviving backup is the last saved
 		// generation, not a reset request. Restore and say so.
@@ -962,6 +992,7 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 		} else if plain, ok := unsealEnv(raw); ok {
 			raw = plain
 		} else if looksLikePlaintextSettings(raw) {
+			plaintextUpload = true
 			// First boot: the operator uploaded it in clear. Re-read it into
 			// memory, then replace the file with a sealed copy so the settings
 			// are not sitting in plaintext on the writable layer afterwards.
@@ -1008,6 +1039,18 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 			// overrides the changed hash and blocks password
 			// change -- and the next save (even a no-change one)
 			// rewrites the file without them.
+			// A plaintext upload must not plant core-written
+			// internal records (pending alert / notify
+			// debounce) into memory either: filterPlaintext
+			// Settings already keeps them out of the sealed
+			// copy, but the raw parse below applied them for
+			// this boot (hunt9 team13 P3-4 core half).
+			if plaintextUpload && (k == honeypotPendingKey ||
+				strings.HasPrefix(k, "NOTIFY_LAST_") ||
+				strings.HasPrefix(k, "NOTIFY_PART_")) {
+				dropped = append(dropped, k)
+				continue
+			}
 			if !validSettingsKey(k) || neverPersistSettingsKey(k) {
 				if k != "" {
 					dropped = append(dropped, k)
@@ -1096,7 +1139,7 @@ func (s *runtimeState) loadProfileLocked(profileStr string,
 					"ACCESS_TOKEN_BURNED", "ACCESS_TOKEN_PANEL_FP",
 					"NOTIFY_LAST_SIG", "NOTIFY_LAST_AT",
 					"NOTIFY_LAST_TEMP", "NOTIFY_PART_SIG",
-					"NOTIFY_PART_DONE":
+					"NOTIFY_PART_DONE", honeypotPendingKey:
 					continue
 				}
 				// Console-owned families: once the marker is in
@@ -2382,6 +2425,7 @@ func (s *runtimeState) abortStartGen(gen uint64) bool {
 	ln := s.tcpLn
 	s.tcpLn = nil
 	latchGen := s.runGen
+	s.reachStoppedFast.Store(true)
 	s.mu.Unlock()
 
 	// Latch the reach stopped state synchronously, scoped
@@ -2421,6 +2465,17 @@ func (s *runtimeState) latchReachStopped(gen uint64) {
 	r.stopped = true
 	r.loopGen++
 	r.mu.Unlock()
+	s.reachStoppedFast.Store(true)
+	// Drain relay.want writers already inside
+	// writeRelayWant (hunt9 team19 P2-1 window 1): the
+	// gate now sits inside relayWantMu, so a queued writer
+	// re-checks after this latch and refuses; a writer
+	// already past the gate finishes its rename before
+	// the latch returns, linearising its write before the
+	// stop. r.mu is released first: writeRelayWant's gate
+	// takes r.mu under relayWantMu.
+	relayWantMu.Lock()
+	relayWantMu.Unlock()
 	s.stopUDPHeartbeat()
 }
 
@@ -2431,6 +2486,14 @@ func (s *runtimeState) latchReachStopped(gen uint64) {
 // (hunt8 team19 P2-1). Generation-scoped the same way: a
 // stale tail clearing after rt1 latched is refused.
 func (s *runtimeState) clearReachStopped(gen uint64) {
+	// Take relayWantMu before clearing (hunt9 team19
+	// P2-1): a writer queued on it from the stopped
+	// generation must meet the gate while the latch is
+	// still set and refuse, not slip an on in behind the
+	// clear. Lock order relayWantMu -> r.mu matches
+	// writeRelayWant's gate.
+	relayWantMu.Lock()
+	defer relayWantMu.Unlock()
 	r := s.reach()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2440,6 +2503,7 @@ func (s *runtimeState) clearReachStopped(gen uint64) {
 	s.reachLatchGen = gen
 	r.stopped = false
 	r.loopGen++
+	s.reachStoppedFast.Store(false)
 }
 
 // invalidateReachFormCache drops the cached form at boot:
@@ -3270,6 +3334,10 @@ type tgNotifyFacts struct {
 	// restart debounce keys on this, not signature equality.
 	tempHost bool
 	sub, sig string
+	// dest fingerprints the destination (chat+token+API):
+	// the flood window and permanent verdict bind it, not
+	// the card, so failure backoff keys on this.
+	dest string
 }
 
 func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
@@ -3305,10 +3373,14 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 		ready = !f.runWS || f.role == rolePanelOnly ||
 			f.role == rolePanelHook || subHasWSNode(sub)
 	}
+	chat, token := s.tgCreds()
+	apiBase := s.notifyAPIBase()
+	destSum := sha256.Sum256([]byte(strings.Join([]string{
+		chat, token, apiBase,
+	}, "\x00")))
 	sig := ""
 	if sub != "" {
 		e := s.telegramEntries()
-		chat, token := s.tgCreds()
 		// Signature covers what the card carries and where it
 		// goes: nodes, entrances, destination, API base and
 		// host. Instance name/form are identity decoration --
@@ -3318,21 +3390,30 @@ func (s *runtimeState) tgNotifyFacts() tgNotifyFacts {
 		sum := sha256.Sum256([]byte(strings.Join([]string{
 			sub, e.directEntry, e.directPanel, e.directSub,
 			e.tunnelEntry, e.tunnelPanel, e.tunnelSub,
-			chat, token, s.notifyAPIBase(), host,
+			chat, token, apiBase, host,
 		}, "\x00")))
 		sig = hex.EncodeToString(sum[:])
 	}
+	// tempHost describes the card being sent, so it reads
+	// the hostname after refreshSubscription's adopt, like
+	// the signature does -- the pre-refresh value recorded
+	// a temp card as fixed (restart debounce漏记) and a
+	// fixed card as temp (hunt9 team02 P3-1).
+	s.mu.RLock()
+	hostAfter := strings.TrimSpace(s.argoDomain)
+	s.mu.RUnlock()
 	return tgNotifyFacts{enabled: true, ready: ready,
-		tempHost: isTempRelayHost(host), sub: sub, sig: sig}
+		tempHost: tempRelayHostValue(hostAfter), sub: sub, sig: sig,
+		dest: hex.EncodeToString(destSum[:])}
 }
 
 // tgWatcherState is the watcher's local bookkeeping across polls.
 type tgWatcherState struct {
 	failures int
-	// failedSig is the card signature the failure streak
-	// belongs to: a changed card/credential resets the
-	// streak instead of inheriting a permanent verdict
-	// earned by the old destination.
+	// failedSig is the card signature that last failed.
+	// The streak itself lives on the runtime keyed by
+	// destination (tgFail*): a changed card does not reset
+	// it, only a changed destination or a success does.
 	failedSig    string
 	pendingSig   string
 	pendingSince time.Time
@@ -3375,16 +3456,22 @@ func (s *runtimeState) tgPersistedLastSend() (string, time.Time, bool) {
 	s.mu.RLock()
 	sig := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_SIG"])
 	atRaw := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_AT"])
-	temp := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_TEMP"]) == "1"
+	tempRaw := strings.TrimSpace(s.envOverrides["NOTIFY_LAST_TEMP"])
 	s.mu.RUnlock()
 	sec, err := strconv.ParseInt(atRaw, 10, 64)
 	if sig == "" || err != nil || sec <= 0 {
 		return "", time.Time{}, false
 	}
-	if s.sourceCopyValue("NOTIFY_LAST_SIG", sig) {
+	// The whole record is settings-layer or none of it is:
+	// checking only SIG let an environ AT/TEMP splice onto
+	// a sealed SIG and forge the debounce (future AT holds
+	// the first card, past AT voids it; hunt9 team12 P3-4).
+	if s.sourceCopyValue("NOTIFY_LAST_SIG", sig) ||
+		s.sourceCopyValue("NOTIFY_LAST_AT", atRaw) ||
+		(tempRaw != "" && s.sourceCopyValue("NOTIFY_LAST_TEMP", tempRaw)) {
 		return "", time.Time{}, false
 	}
-	return sig, time.Unix(sec, 0), temp
+	return sig, time.Unix(sec, 0), tempRaw == "1"
 }
 
 // tgRecordLastSend persists the delivered-card record for
@@ -3425,6 +3512,13 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	// watchers alive, and both must not send the same card.
 	s.tgStepMu.Lock()
 	defer s.tgStepMu.Unlock()
+	if s.reachStopped() {
+		// rt1 latched: a step crossing the stop (or a
+		// sleep select that chose wake over stop) must not
+		// send a card or persist last-send behind the
+		// stopped runtime (hunt9 team19 P3-1).
+		return 30 * time.Second
+	}
 	facts := s.tgNotifyFacts()
 	if !facts.enabled {
 		// Hot-enable is a poll away. A force flag must not
@@ -3518,8 +3612,31 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			}
 		}
 		if sentSig != "" && facts.sig != sentSig {
+			if at, ok := s.tgRecentSigs[facts.sig]; ok && at.After(now) {
+				// Stamp from a clock that was ahead at
+				// send: clamp to first observation, or
+				// the flap-back card stays suppressed
+				// until the clock catches up plus the
+				// whole window (hunt9 team12 P3-7).
+				s.tgRecentSigs[facts.sig] = now
+				if s.tgRecentClamped == nil {
+					s.tgRecentClamped = map[string]bool{}
+				}
+				s.tgRecentClamped[facts.sig] = true
+			}
 			if at, ok := s.tgRecentSigs[facts.sig]; ok &&
 				now.Sub(at) < tgRepeatSigWindow {
+				if s.tgRecentClamped[facts.sig] {
+					// Clamped stamp: hold for the
+					// clamped window without
+					// adopting, so the change card
+					// sends when it closes.
+					if w.pendingSig != facts.sig {
+						w.pendingSig = facts.sig
+						w.pendingSince = now
+					}
+					return tgRepeatSigWindow - now.Sub(at)
+				}
 				// Flap back to a card already delivered
 				// inside the window (tunnel down/up,
 				// candidate oscillation): adopt it
@@ -3532,6 +3649,7 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 				w.readySig = ""
 				return 30 * time.Second
 			}
+			delete(s.tgRecentClamped, facts.sig)
 		}
 	}
 	if !force && facts.sig == sentSig {
@@ -3580,7 +3698,12 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 		// signature sends when the window opens. Force
 		// (console save) and the first card are exempt.
 		// A negative elapsed is a clock step backwards:
-		// treat as zero, never as window-expired.
+		// treat as zero, never as window-expired, and
+		// clamp the stamp so the cap is bounded by the
+		// interval instead of the clock skew.
+		if s.tgLastSentAt.After(now) {
+			s.tgLastSentAt = now
+		}
 		elapsed := now.Sub(s.tgLastSentAt)
 		if elapsed < 0 {
 			elapsed = 0
@@ -3589,9 +3712,47 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			return tgChangeMinInterval - elapsed
 		}
 	}
-	if w.failedSig != "" && w.failedSig != facts.sig {
-		w.failures = 0
+	// Destination-keyed failure debt: the flood window /
+	// permanent cadence / backoff bind chat+token+API, not
+	// the card. A signature change (tunnel rename, candidate
+	// flap) or a wake inside the window must not clear the
+	// streak and retry into the window -- that extended
+	// Telegram's ban, the exact failure honouring
+	// retry_after exists to prevent (hunt9 team12 P2-1).
+	// Only a destination change clears the debt. Force to
+	// the same destination does not bypass (declared): a
+	// credential save that actually changes the destination
+	// clears it above and sends at once; re-saving the same
+	// credentials inside a flood window waits it out, and
+	// the card still sends when the window opens.
+	if s.tgFailDest != "" && s.tgFailDest != facts.dest {
+		s.tgFailDest = ""
+		s.tgFailSig = ""
+		s.tgFailUntil = time.Time{}
+		s.tgFailures = 0
+		s.tgFailGateArmed = false
 		w.failedSig = ""
+	}
+	if !s.tgFailUntil.IsZero() && now.Before(s.tgFailUntil) {
+		// The one ungated shape is this watcher's own
+		// scheduled retry of the same card: its sleep
+		// already enforced the delay. Every new trigger
+		// -- changed signature, force, a rebuilt watcher
+		// (local streak out of sync with the runtime's),
+		// or any step after a gated trigger latched --
+		// waits out the remaining window.
+		if force || facts.sig != s.tgFailSig || s.tgFailGateArmed ||
+			w.failures != s.tgFailures {
+			s.tgFailGateArmed = true
+			return s.tgFailUntil.Sub(now)
+		}
+	} else if !s.tgFailUntil.IsZero() {
+		s.tgFailUntil = time.Time{}
+		s.tgFailGateArmed = false
+	}
+	w.failures = s.tgFailures
+	if s.reachStopped() {
+		return 30 * time.Second // rt1 during sampling, see above
 	}
 	if err := send(facts.sub); err != nil {
 		w.failures++
@@ -3625,14 +3786,29 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 			// Permanent verdict (bad token/chat/card):
 			// retrying cannot fix it, so drop to a
 			// half-hour cadence instead of every few
-			// minutes forever. A credential/card change
-			// resets the streak above; the changed card
-			// sends on the next poll after this delay.
+			// minutes forever. A destination change
+			// clears the debt above; a card change to
+			// the same destination waits out the cadence.
 			delay = 30 * time.Minute
 		}
+		// Record the debt against the destination so a
+		// signature change, wake or watcher rebuild inside
+		// the window cannot retry early (see the gate
+		// above). The watcher sleep still returns the
+		// same delay for the ordinary scheduled retry.
+		s.tgFailDest = facts.dest
+		s.tgFailSig = facts.sig
+		s.tgFailUntil = now.Add(delay)
+		s.tgFailures = w.failures
+		s.tgFailGateArmed = false
 		return delay
 	}
 	w.failures = 0
+	s.tgFailDest = ""
+	s.tgFailSig = ""
+	s.tgFailUntil = time.Time{}
+	s.tgFailures = 0
+	s.tgFailGateArmed = false
 	w.pendingSig = ""
 	w.waitingEmptySince = time.Time{}
 	w.waitingReadySince = time.Time{}
@@ -3645,9 +3821,11 @@ func (s *runtimeState) tgNotifyStep(w *tgWatcherState, now time.Time, send func(
 	for sig, at := range s.tgRecentSigs {
 		if now.Sub(at) >= tgRepeatSigWindow {
 			delete(s.tgRecentSigs, sig)
+			delete(s.tgRecentClamped, sig)
 		}
 	}
 	s.tgRecentSigs[facts.sig] = now
+	delete(s.tgRecentClamped, facts.sig)
 	s.mu.Lock()
 	s.tgSent = true
 	s.tgSentSig = facts.sig
@@ -4081,6 +4259,23 @@ func tgRetryAfter(err error) time.Duration {
 	return 0
 }
 
+// tgRetryAfterClamp bounds a server-supplied retry_after:
+// seconds are clamped before the Duration multiply, or a
+// huge value from a self-hosted NOTIFY_API proxy overflowed
+// negative and the watcher retried inside the flood window
+// it was told to wait out (hunt9 team12 P3-5). Seven days
+// is far beyond any real Telegram flood window.
+func tgRetryAfterClamp(secs int64) time.Duration {
+	const maxSecs = 7 * 24 * 3600
+	if secs <= 0 {
+		return 0
+	}
+	if secs > maxSecs {
+		secs = maxSecs
+	}
+	return time.Duration(secs) * time.Second
+}
+
 // sendTelegramText posts one already-rendered HTML card. Split out
 // so alerts (honeypot) are not wrapped in the subscription card:
 // a security alert under a "节点:" heading reads as a node list
@@ -4167,6 +4362,21 @@ func (s *runtimeState) sendTelegramText(body string) error {
 			if verdict.OK != nil {
 				ok = ok && *verdict.OK
 			}
+			if ok && verdict.OK == nil &&
+				len(strings.TrimSpace(string(raw))) > 0 {
+				// 2xx with a non-JSON body is a proxy
+				// error page, not a delivery: recording
+				// it as sent lost the card forever
+				// (hunt9 team12 P3-6). Retryable, not
+				// permanent (a permanent verdict drops
+				// honeypot alerts), and returned at once
+				// so watcher/pending backoff owns the
+				// retry. Declared tradeoff: an empty-body
+				// 2xx still counts as delivered, for
+				// proxies that strip the body.
+				return &tgSendError{msg: fmt.Sprintf(
+					"telegram HTTP %d non-JSON response", resp.StatusCode)}
+			}
 			if ok {
 				return nil
 			}
@@ -4176,16 +4386,19 @@ func (s *runtimeState) sendTelegramText(body string) error {
 			}
 			te := &tgSendError{msg: fmt.Sprintf("telegram HTTP %d", code)}
 			if verdict.Parameters.RetryAfter > 0 {
-				te.retryAfter = time.Duration(verdict.Parameters.RetryAfter) * time.Second
+				te.retryAfter = tgRetryAfterClamp(int64(verdict.Parameters.RetryAfter))
 			} else if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
 				// 503/429 from a self-hosted NOTIFY_API
 				// proxy carries the delay in the header,
 				// not Telegram's JSON parameters -- in
 				// delta-seconds or HTTP-date form.
-				if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
-					te.retryAfter = time.Duration(secs) * time.Second
+				if secs, err := strconv.ParseInt(ra, 10, 64); err == nil && secs > 0 {
+					te.retryAfter = tgRetryAfterClamp(secs)
 				} else if when, err := http.ParseTime(ra); err == nil {
 					if d := time.Until(when); d > 0 {
+						if max := tgRetryAfterClamp(7 * 24 * 3600); d > max {
+							d = max
+						}
 						te.retryAfter = d
 					}
 				}
@@ -5772,6 +5985,7 @@ func rt1() C.int {
 	bx := app.boxInst
 	app.boxInst = nil
 	latchGen := app.runGen
+	app.reachStoppedFast.Store(true)
 	app.mu.Unlock()
 
 	// Latch reach stopped synchronously (hunt8 team19
@@ -7814,31 +8028,16 @@ func (s *runtimeState) admitHomeSession(skey, addrKey string) bool {
 		st.countForAdmissionLocked(now) >= driftlineCapacity-relayReserveSlots {
 		return false
 	}
-	// Per-IP distinct rate (handover is not a new pilot).
+	// Per-IP distinct rate (handover is not a new pilot),
+	// charged to the ONE table presence also charges:
+	// two independent 8/min buckets stacked to 16
+	// distinct pilots from one address, and with the
+	// capped UDP join contribution the non-reserve room
+	// filled from a single IP plus spoofed UDP.
 	if !handover && addrKey != "" {
-		if s.homeSessHits == nil {
-			s.homeSessHits = make(map[string][]time.Time)
-		}
-		hits := s.homeSessHits[addrKey][:0]
-		for _, at := range s.homeSessHits[addrKey] {
-			if now.Sub(at) < homeSessionWindow {
-				hits = append(hits, at)
-			}
-		}
-		if len(hits) >= homeSessionDistinctPerIP {
-			s.homeSessHits[addrKey] = hits
+		if !st.distinctHits.charge(addrKey, now,
+			homeSessionDistinctPerIP, homeSessionWindow) {
 			return false
-		}
-		s.homeSessHits[addrKey] = append(hits, now)
-		// Bound the table: expired addresses are dropped
-		// opportunistically when it grows past a lobby's
-		// worth of sources.
-		if len(s.homeSessHits) > 1024 {
-			for k, v := range s.homeSessHits {
-				if len(v) == 0 || now.Sub(v[len(v)-1]) >= homeSessionWindow {
-					delete(s.homeSessHits, k)
-				}
-			}
 		}
 	}
 	if handover {
@@ -9832,6 +10031,14 @@ func tuneRuntime() {
 			}
 		} else {
 			operatorWarnf("GOMEMLIMIT %q is not a size or off; using the tier value", raw)
+			if effective == 0 {
+				// Roomy, no tier to fall back to: clear
+				// whatever the runtime applied from the
+				// exec spelling instead of keeping a
+				// refused soft limit (hunt9 team07 P3-4).
+				debug.SetMemoryLimit(1 << 62)
+				tunedMemLimit = 0
+			}
 		}
 	}
 	if !memApplied && effective > 0 {
@@ -9870,6 +10077,14 @@ func tuneRuntime() {
 			gogcApplied = true
 		} else {
 			operatorWarnf("GOGC %q is not a positive number or off; using the tier value", raw)
+			if !lowMemMode && (effective == 0 || effective >= 96<<20) {
+				// Roomy rejected value: the runtime may
+				// be running the launcher's rewritten
+				// exec spelling (or GOGC=0's GC-every-
+				// alloc); land the default explicitly.
+				debug.SetGCPercent(100)
+				tunedGOGC = 100
+			}
 		}
 	}
 	if gogcApplied {

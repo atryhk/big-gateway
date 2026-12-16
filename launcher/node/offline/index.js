@@ -77,18 +77,117 @@ function sessionRefresh(req) {
   if (sid) humanTouch('c:' + sid, false);
 }
 const tier = (process.env.RESOURCE_TIER || '').trim().toLowerCase();
-const lmRaw = (process.env.LOW_MEM || '').trim().toLowerCase();
-if (['1', 'true', 'on', 'yes', 'y'].includes(lmRaw) ||
-    (/^\d{1,9}$/.test(lmRaw) && parseInt(lmRaw, 10) > 0))
-  process.env.LOW_MEM = '1';
-else if (['0', 'false', 'off', 'no', 'n'].includes(lmRaw))
-  process.env.LOW_MEM = '0';
-if (!lmRaw && ['strict', '128', 'roomy', 'full'].includes(tier))
-  process.env.LOW_MEM = ['strict', '128'].includes(tier) ? '1' : '0';
+function parseLowMemSpelling(raw) {
+  // [值, 是否显式, 是否垃圾]:与核心 parseLowMemRaw 同
+  // 口径,含 +1/1234567890 显式开、00/-1/看不懂为垃圾。
+  const text = String(raw || '').trim().toLowerCase();
+  if (!text) return [false, false, false];
+  if (['1', 'true', 'on', 'yes', 'y'].includes(text))
+    return [true, true, false];
+  if (['0', 'false', 'off', 'no', 'n'].includes(text))
+    return [false, true, false];
+  if (/^[+-]?\d+$/.test(text)) {
+    const n = BigInt(text);
+    if (n > 0n && n <= 9223372036854775807n)
+      return [true, true, false];
+  }
+  return [false, false, true];
+}
+// 预热门本地决定(hunt9 team07 P2-2/P2-3):显式 LOW_MEM/
+// tier 归一写回 environ;未定档/空/垃圾只用本地变量按
+// 内存门决定预热/keep/绘制帽,绝不注入 LOW_MEM=1
+// 压过控制台关档,空/垃圾在场也不绕过门。
+let [lowMemLocal, lmExplicit, lmGarbage] =
+  parseLowMemSpelling(process.env.LOW_MEM || '');
+if (lmExplicit) {
+  process.env.LOW_MEM = lowMemLocal ? '1' : '0';
+} else if (!lmGarbage &&
+    ['strict', '128', 'roomy', 'full'].includes(tier)) {
+  lowMemLocal = ['strict', '128'].includes(tier);
+  lmExplicit = true;
+  process.env.LOW_MEM = lowMemLocal ? '1' : '0';
+} else lowMemLocal = null;
+
+function rewriteExecEnviron(name, raw, safe) {
+  // Go 运行时 dlopen 时读 exec 期 environ 块,不是 libc
+  // environ:delete process.env 够不着它(hunt9 team07
+  // P2-1 实证清洗后仍 fatal)。经 /proc/self/mem 把栈上
+  // exec 字符串原地改写成等长内安全拼写(safe + NUL);
+  // live 值另行归一供核心/隧道落地意图。失败返回 false。
+  if (safe.length > raw.length) return false;
+  try {
+    const needle = Buffer.from(name + '=' + raw + '\0');
+    const maps = fs.readFileSync('/proc/self/maps', 'utf8')
+      .split('\n');
+    for (const line of maps) {
+      if (!line.includes('[stack]')) continue;
+      const range = line.split(' ')[0].split('-');
+      const lo = parseInt(range[0], 16);
+      const hi = parseInt(range[1], 16);
+      const fd = fs.openSync('/proc/self/mem', 'r+');
+      try {
+        const buf = Buffer.alloc(hi - lo);
+        fs.readSync(fd, buf, 0, buf.length, lo);
+        // 栈上每处副本都改写:首个命中可能是保存的副本,
+        // 不是 Go 读的 exec environ 串(CI x86 GOGC 未改)。
+        let idx = buf.indexOf(needle), hit = false;
+        while (idx >= 0) {
+          const payload = Buffer.from(safe + '\0');
+          fs.writeSync(fd, payload, 0, payload.length,
+            lo + idx + name.length + 1);
+          hit = true;
+          idx = buf.indexOf(needle, idx + 1);
+        }
+        if (hit) return true;
+      } finally { fs.closeSync(fd); }
+    }
+  } catch (e) { }
+  return false;
+}
+function knobRuntimeSafe(name, raw, ok) {
+  const v = raw.trim();
+  if (ok === null || raw !== v) return false;
+  if (v === ok) return true;
+  return name === 'GOMEMLIMIT' &&
+    /^[0-9]+(B|KiB|MiB|GiB|TiB)$/.test(v);
+}
+function knobExecSafeSpelling(name, raw) {
+  if (name === 'GOMEMLIMIT') return raw.length >= 3 ? 'off' : '9';
+  if (name === 'GOGC') return raw.length >= 2 ? '40' : '4';
+  return '2';
+}
+function knobReexec(fatal) {
+  // 原地改写失败时的兜底:koffi execve 带清洗后 env
+  // re-exec 自身一次;不可用/防环标记在场则明说不循环。
+  if (process.env._DRIFTLINE_KNOB_REEXEC === '1') {
+    console.log('Driftline config: panel knob(s) ' +
+      fatal.join(',') + ' could not be made safe for the ' +
+      'engine runtime; it may refuse to load');
+    return;
+  }
+  try {
+    const koffi = require('koffi');
+    const libc = koffi.load('libc.so.6');
+    const execve = libc.func(
+      'int execve(const char *path, const char **argv, ' +
+      'const char **envp)');
+    process.env._DRIFTLINE_KNOB_REEXEC = '1';
+    const argv = [process.execPath,
+      ...process.argv.slice(1), null];
+    const envp = [...Object.entries(process.env)
+      .map(([k, v]) => k + '=' + v), null];
+    execve(process.execPath, argv, envp);
+  } catch (e) { }
+  console.log('Driftline config: panel knob(s) ' +
+    fatal.join(',') + ' could not be made safe for the ' +
+    'engine runtime; it may refuse to load');
+}
 
 function sanitizeGoKnobs() {
-  // 面板 env 旋钮垃圾在 dlopen 时被 Go 运行时 fatal 杀宿主,
-  // 核心够不着:映射前校验,归一/封顶,垃圾 unset 并明说。
+  // 面板 env 旋钮 dlopen 时被 Go 运行时按 exec environ
+  // 解析,垃圾 fatal/天文 GOMAXPROCS 分配杀宿主:exec
+  // 字符串原地改写安全拼写,live 归一/封顶,垃圾退档。
+  const fatal = [];
   for (const name of ['GOMEMLIMIT', 'GOGC', 'GOMAXPROCS']) {
     const raw = process.env[name] || '';
     if (!raw.trim()) continue;
@@ -111,27 +210,35 @@ function sanitizeGoKnobs() {
       if (name === 'GOGC' && n >= 1 && n <= 100000) ok = String(n);
       if (name === 'GOMAXPROCS' && n >= 1) ok = String(Math.min(n, 1024));
     }
+    if (!knobRuntimeSafe(name, raw, ok) &&
+        !rewriteExecEnviron(name, raw,
+          knobExecSafeSpelling(name, raw)))
+      fatal.push(name);
     if (ok === null) {
       console.log('Driftline config: ' + name + '=' + JSON.stringify(raw) +
         ' in the panel environment is not a valid value; ignoring it');
-      delete process.env[name];
+      // 短于 'off' 的被拒 GOMEMLIMIT live 保留原样,供
+      // 核心/隧道清除分支清掉运行时小限额;其余 unset。
+      if (!(name === 'GOMEMLIMIT' && raw.trim().length < 3))
+        delete process.env[name];
     } else process.env[name] = ok;
   }
+  if (fatal.length) knobReexec(fatal);
 }
 sanitizeGoKnobs();
 function memCapLow() {
   // 预热门内存上限档:未显式定档时 128MB 自动档进低内存门。
   let entries = [];
-  try { entries = fs.readFileSync('/proc/self/' + 'cg' + 'roup', 'utf8').split('\n'); }
+  try { entries = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\n'); }
   catch (e) { }
   const cands = [];
   for (const e of entries) {
     const f = e.split(':');
     if (f.length < 3) continue;
     let root = null, leaf = '';
-    if (f[1] === '') { root = '/sys/fs/' + 'cg' + 'roup'; leaf = 'memory.max'; }
+    if (f[1] === '') { root = '/sys/fs/cgroup'; leaf = 'memory.max'; }
     else if (f[1].split(',').includes('memory')) {
-      root = '/sys/fs/' + 'cg' + 'roup/memory'; leaf = 'memory.limit_in_bytes';
+      root = '/sys/fs/cgroup/memory'; leaf = 'memory.limit_in_bytes';
     }
     if (!root) continue;
     const parts = f.slice(2).join(':').split('/')
@@ -139,8 +246,8 @@ function memCapLow() {
     for (let d = parts.length; d >= 0; d--)
       cands.push(path.join(root, ...parts.slice(0, d), leaf));
   }
-  if (!cands.length) cands.push('/sys/fs/' + 'cg' + 'roup/memory.max',
-    '/sys/fs/' + 'cg' + 'roup/memory/memory.limit_in_bytes');
+  if (!cands.length) cands.push('/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes');
   for (const c of cands) {
     try {
       const val = parseInt(fs.readFileSync(c, 'utf8').trim(), 10);
@@ -149,7 +256,7 @@ function memCapLow() {
   }
   return false;
 }
-if (!('LOW_MEM' in process.env) && memCapLow()) process.env.LOW_MEM = '1';
+if (lowMemLocal === null) lowMemLocal = memCapLow();
 function sanitizeName(s) {
   const cleaned = [...s.slice(0, 128).replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .trim()].slice(0, 24).join('').trim();
@@ -544,8 +651,8 @@ async function drawGalleryPNG(item) {
 }
 // 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出十几 MB
 // 画布中间态（Buffer 在 V8 帽外）；低内存 1 路/留 2 张。
-const galleryDrawLimit = process.env.LOW_MEM === '1' ? 1 : 2;
-const galleryKeep = process.env.LOW_MEM === '1' ? 2 : 12;
+const galleryDrawLimit = lowMemLocal ? 1 : 2;
+const galleryKeep = lowMemLocal ? 2 : 12;
 let galleryDrawActive = 0;
 const galleryDrawWaiters = [];
 function galleryDrawAcquire() {
@@ -572,13 +679,21 @@ function galleryDisk(slug, data) {
     } catch (e) {}
     const tmp = dest + '.tmp-' + process.pid + '-' +
       [...crypto.randomBytes(4)].map((b) => b.toString(16).padStart(2, '0')).join('');
-    fs.writeFileSync(tmp, data, { flag: 'wx', mode: 0o644 });
-    if (engineLive) { fs.unlinkSync(tmp); return; }
-    fs.renameSync(tmp, dest);
+    try {
+      fs.writeFileSync(tmp, data, { flag: 'wx', mode: 0o644 });
+      if (engineLive) { fs.unlinkSync(tmp); return; }
+      fs.renameSync(tmp, dest);
+    } catch (e) {
+      // dest 是目录等失败必清 tmp，远程轮转不填盘。
+      try { fs.unlinkSync(tmp); } catch (err) {}
+    }
   } catch (e) {}
 }
 function galleryPNG(item) {
-  if (galleryCache[item[0]]) return Promise.resolve(galleryCache[item[0]]);
+  if (galleryCache[item[0]]) {
+    galleryDisk(item[0], galleryCache[item[0]]);
+    return Promise.resolve(galleryCache[item[0]]);
+  }
   if (!galleryPending[item[0]]) {
     galleryPending[item[0]] = (async () => {
       await galleryDrawAcquire();
@@ -597,7 +712,7 @@ function galleryPNG(item) {
 }
 function galleryPrewarm() {
   // 只在降级面预热（引擎活着时图库归引擎）；低内存不预热。
-  if (process.env.LOW_MEM === '1' || engineLive) return;
+  if (lowMemLocal || engineLive) return;
   (async () => {
     await new Promise((r) => setTimeout(r, 2000));
     for (const it of GALLERY_ITEMS) {
@@ -735,9 +850,22 @@ function serveGame() {
       send(ADMIN, 'text/html; charset=utf-8');
     } else if (req.method === 'POST' &&
         req.url.split('?')[0] === '/api/score') {
-      let raw = '';
-      req.on('data', (c) => { if (raw.length < 4096) raw += c; });
+      // 体帽 4096 真执法：累计超帽即 413 断开，不排空解析。
+      let raw = '', total = 0, tooBig = false;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > 4096) {
+          if (!tooBig) {
+            tooBig = true;
+            res.writeHead(413, { 'Content-Length': 0 });
+            res.end(); req.destroy();
+          }
+          return;
+        }
+        raw += c;
+      });
       req.on('end', () => {
+        if (tooBig) return;
         try {
           const data = JSON.parse(raw || '{}');
           if (typeof data.name !== 'string' || !Number.isInteger(data.score)) throw 0;
@@ -819,7 +947,9 @@ function arch() {
 }
 function checkEngine() {
   const a = arch();
-  if (!fs.existsSync(ENGINE)) {
+  let isFile = false;
+  try { isFile = fs.statSync(ENGINE).isFile(); } catch (e) {}
+  if (!isFile) {
     throw new Error('driftline-engine.so not found next to index.js; ' +
       'place the ' + a + ' engine build beside index.js and restart');
   }
@@ -897,7 +1027,7 @@ function loadEngine(p) {
       settled = true;
       // 超时不 terminate：在途 FFI 杀不干净。记 pending，
       // 降级面先服务，迟到结果回来记一行、不无声丢失。
-      bootWorkerPending = { worker, done: false, ok: false, message: '' };
+      bootWorkerPending = { worker, done: false, ok: false, message: '', since: Date.now() };
       console.log('Driftline engine boot timed out after 60s; ' +
         'serving game only');
       reject(new Error('engine boot timed out'));
@@ -950,10 +1080,12 @@ async function main() {
   console.log('ambient bot pilots keep rooms warm; humans first');
   // V8 帽值真解析（大帽冒充不算）；自动档无 env 信号时
   // 启动器看不见限额，核心/隧道仍自动定档，声明残留。
-  const capMatch = /--max-old-space-size=(\d+)/
-    .exec(process.execArgv.join(' ') + ' ' +
-      (process.env.NODE_OPTIONS || ''));
-  if (process.env.LOW_MEM === '1' && (!capMatch || +capMatch[1] > 64)) {
+  const capMatches = [...(process.execArgv.join(' ') + ' ' +
+      (process.env.NODE_OPTIONS || ''))
+      .matchAll(/--max[-_]old[-_]space[-_]size=(\d+)/g)];
+  const capMatch = capMatches.length ?
+    capMatches[capMatches.length - 1] : null;
+  if (lowMemLocal && (!capMatch || +capMatch[1] === 0 || +capMatch[1] > 64)) {
     console.log('low-memory profile: restart with NODE_OPTIONS=--max-old-space-size=32 (cap covers JS heap only; buffers/native memory are outside it)');
   }
   galleryPrewarm(); tickPlayers();
@@ -977,7 +1109,9 @@ async function main() {
       if (!bootWorkerPending) break;
       let srv = null, srvOk = false;
       while (!bootWorkerPending.done) {
-        if (!srv) {
+        // 慢 boot 未达永挂线不绑游戏面陪等，免迟到 bind
+        // 撞端口；永挂（超时后 120s）后才陪等。
+        if (!srv && Date.now() - (bootWorkerPending.since || 0) > 120000) {
           srvRebuilding = true;
           srv = serveGame();
           srvOk = await new Promise((r) => {
@@ -990,6 +1124,8 @@ async function main() {
         await new Promise((r) => setTimeout(r, 1000));
       }
       bootWorkerPending = null;
+      for (const k of Object.keys(galleryCache)) delete galleryCache[k];
+      galleryPrewarm();
       if (srv) {
         if (srv.closeAllConnections) srv.closeAllConnections();
         await Promise.race([

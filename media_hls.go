@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -143,10 +144,18 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 	dead := "/media/hls/" + id + "/r?u=&sig=&exp=0&d=0"
 	rewrite := func(uri string) (string, bool) {
 		trimmed := strings.TrimSpace(uri)
-		// Inline keys (EXT-X-KEY URI="data:...") are part of the
-		// playlist, not a fetch target; leave them byte-identical.
+		// Inline keys (EXT-X-KEY URI="data:...;base64,...")
+		// are part of the playlist, not a fetch target;
+		// leave a well-formed base64 data URI
+		// byte-identical. Any other data: shape
+		// (data:text/plain,https://secret/...) is an
+		// unsigned URL smuggled past the rewrite in a
+		// bare line or attribute: dead-link it.
 		if strings.HasPrefix(strings.ToLower(trimmed), "data:") {
-			return uri, true
+			if mediaDataURIIsInlineKey(trimmed) {
+				return uri, true
+			}
+			return dead, true
 		}
 		// Empty, query-only, fragment-only and LL-HLS variable
 		// references resolve against the base itself: signing
@@ -178,12 +187,10 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 			// player at a dead local path instead.
 			return dead, true
 		}
-		if abs.Scheme == baseURL.Scheme &&
-			abs.Host == baseURL.Host &&
-			abs.Path == baseURL.Path &&
-			abs.RawQuery == baseURL.RawQuery {
+		if mediaIsSelfReference(abs, baseURL) {
 			// Self-reference (".", the playlist's own name
-			// with its token): same base leak as empty URI.
+			// with its token, in any spelling): same base
+			// leak as empty URI.
 			return dead, true
 		}
 		target := abs.String()
@@ -239,51 +246,232 @@ func (s *runtimeState) mediaHLSRewriteExp(playlist, base, id string,
 	return strings.TrimSuffix(out.String(), "\n"), true
 }
 
-// mediaScrubTagURLs removes http(s):// and protocol-relative
-// URL literals from a rewritten tag/comment line. URI
-// attributes have already been replaced with local signed
-// paths, so any remaining absolute URL is a non-URI position
-// (comment, title, NAME, VALUE) leaking an upstream address.
-// The token is cut at the first delimiter that cannot be in
-// an unquoted attribute value, leaving the line shape intact
-// (NAME="" / #EXTINF:6, / bare comment).
-func mediaScrubTagURLs(line string) string {
-	for {
-		lower := strings.ToLower(line)
-		i := strings.Index(lower, "http://")
-		if j := strings.Index(lower, "https://"); j >= 0 &&
-			(i < 0 || j < i) {
-			i = j
-		}
-		if i < 0 {
-			// Protocol-relative //host/path in a quoted or
-			// =-introduced position.
-			for k := 0; k+1 < len(line); k++ {
-				if line[k] == '/' && line[k+1] == '/' &&
-					k > 0 && (line[k-1] == '"' ||
-					line[k-1] == '\'' ||
-					line[k-1] == '=' ||
-					line[k-1] == ' ' ||
-					line[k-1] == ',') {
-					i = k
-					break
-				}
-			}
-		}
-		if i < 0 {
-			return line
-		}
-		end := i
-		for end < len(line) {
-			c := line[end]
-			if c == ' ' || c == '\t' || c == '"' ||
-				c == '\'' || c == '\r' || c == '>' {
-				break
-			}
-			end++
-		}
-		line = line[:i] + line[end:]
+// mediaDataURIIsInlineKey reports whether a data: URI is
+// the inline-key shape: a ;base64 header and a base64
+// payload, nothing a holder can read as an address.
+func mediaDataURIIsInlineKey(uri string) bool {
+	rest := uri[len("data:"):]
+	head, payload, ok := strings.Cut(rest, ",")
+	if !ok || payload == "" {
+		return false
 	}
+	if !strings.HasSuffix(strings.ToLower(
+		strings.TrimSpace(head)), ";base64") {
+		return false
+	}
+	for _, c := range payload {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+			c >= '0' && c <= '9' || c == '+' || c == '/' ||
+			c == '-' || c == '_' || c == '=' ||
+			c == ' ' || c == '\t') {
+			return false
+		}
+	}
+	return true
+}
+
+// mediaCanonicalHost normalises a URL host for
+// comparison: lower-case, trailing dot stripped, IP
+// literals in canonical form. ORIGIN.example and
+// origin.example. are one host spelled two ways, and
+// the self-reference check used to sign one of them
+// into u= with the base token attached.
+func mediaCanonicalHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimSuffix(host, ".")
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	return host
+}
+
+// mediaIsSelfReference reports whether abs names the
+// playlist base itself, in any spelling. Scheme, port
+// and query are ignored: an http spelling, an explicit
+// :443, or a query variant of the base path on the base
+// host still carries the base address (and usually its
+// token), and a segment that resolves to the playlist's
+// own path is the playlist, never a segment.
+func mediaIsSelfReference(abs, baseURL *url.URL) bool {
+	return mediaCanonicalHost(abs) ==
+		mediaCanonicalHost(baseURL) &&
+		path.Clean("/"+abs.Path) ==
+			path.Clean("/"+baseURL.Path)
+}
+
+// mediaScrubTagURLs removes URL literals from a rewritten
+// tag/comment line in ONE pass. URI attributes have already
+// been replaced with local signed paths, so any remaining
+// address literal is a non-URI position (comment, title,
+// NAME, VALUE) leaking an upstream address unsigned. The
+// old shape deleted one URL then rescanned and rebuilt
+// the whole line: a 160 KiB tag line of short URLs took
+// ~48 s of CPU (playlist-shaped DoS, no cancellation).
+// Shapes removed: http(s):// in plain, backslash-escaped
+// and percent-encoded spellings; protocol-relative
+// //host after any delimiter (paren/tab/semicolon forms
+// used to pass); bare host/path and bare absolute-path
+// tokens. Declared取舍: a title that literally writes a
+// host/path or /path/path is mangled -- shape damage
+// beats an unsigned upstream address. The rewritten
+// local /media/hls/ paths are exempt.
+func mediaScrubTagURLs(line string) string {
+	var out strings.Builder
+	out.Grow(len(line))
+	for i := 0; i < len(line); {
+		if end, ok := mediaScrubTokenAt(line, i); ok {
+			i = end
+			continue
+		}
+		out.WriteByte(line[i])
+		i++
+	}
+	return out.String()
+}
+
+func mediaScrubTokenEnd(line string, i int) int {
+	for i < len(line) {
+		switch line[i] {
+		case ' ', '\t', '"', '\'', '\r', '<', '>':
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+func mediaScrubBoundary(line string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch line[i-1] {
+	case ' ', '\t', '"', '\'', '=', ',', '(', '[', '{',
+		';', ':', '#', '<':
+		return true
+	}
+	return false
+}
+
+func mediaScrubHasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) &&
+		strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func mediaScrubTokenAt(line string, i int) (int, bool) {
+	rest := line[i:]
+	// Scheme literals, plain/escaped/encoded. No boundary
+	// requirement: NAME=xhttps://... still leaks.
+	for _, scheme := range []string{"https", "http"} {
+		if !mediaScrubHasPrefixFold(rest, scheme) {
+			continue
+		}
+		tail := rest[len(scheme):]
+		for _, sep := range []string{
+			"://", `:\/\/`, `:\\/\\/`, ":%2f%2f",
+			"%3a%2f%2f", "%3a//", `%3a\/\/`,
+		} {
+			if mediaScrubHasPrefixFold(tail, sep) {
+				return mediaScrubTokenEnd(line, i), true
+			}
+		}
+	}
+	if !mediaScrubBoundary(line, i) {
+		return 0, false
+	}
+	// Protocol-relative literals.
+	for _, sep := range []string{"//", `\/\/`, `\\/\\/`, "%2f%2f"} {
+		if mediaScrubHasPrefixFold(rest, sep) {
+			after := i + len(sep)
+			if after < len(line) && mediaScrubHostChar(line[after]) {
+				return mediaScrubTokenEnd(line, i), true
+			}
+			return 0, false
+		}
+	}
+	// Bare absolute path (/v/TOKEN/seg.ts in a comment).
+	if line[i] == '/' && i+1 < len(line) &&
+		mediaScrubHostChar(line[i+1]) &&
+		!strings.HasPrefix(rest, "/media/hls/") {
+		end := mediaScrubTokenEnd(line, i)
+		if strings.Contains(line[i+1:end], "/") {
+			return end, true
+		}
+		return 0, false
+	}
+	// Bare host/path (secret-cdn.example/seg.ts).
+	if end, ok := mediaScrubBareHost(line, i); ok {
+		return end, true
+	}
+	return 0, false
+}
+
+func mediaScrubHostChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+// mediaScrubBareHost recognises host/path at i: dotted
+// labels with an alphabetic TLD (or a dotted quad),
+// optional :port, then a slash. A host alone (no path)
+// is scrubbed only in attribute-value position (after
+// a quote or =), where it is an address, not prose.
+func mediaScrubBareHost(line string, i int) (int, bool) {
+	j := i
+	labels := 0
+	lastLabelStart := i
+	for j < len(line) {
+		start := j
+		for j < len(line) && (mediaScrubHostChar(line[j]) ||
+			line[j] == '-') {
+			j++
+		}
+		if j == start {
+			return 0, false
+		}
+		labels++
+		lastLabelStart = start
+		if j < len(line) && line[j] == '.' &&
+			j+1 < len(line) && mediaScrubHostChar(line[j+1]) {
+			j++
+			continue
+		}
+		break
+	}
+	if labels < 2 {
+		return 0, false
+	}
+	tld := line[lastLabelStart:j]
+	alpha, numeric := true, true
+	for k := 0; k < len(tld); k++ {
+		if !(tld[k] >= 'a' && tld[k] <= 'z' ||
+			tld[k] >= 'A' && tld[k] <= 'Z') {
+			alpha = false
+		}
+		if !(tld[k] >= '0' && tld[k] <= '9') {
+			numeric = false
+		}
+	}
+	if !(alpha && len(tld) >= 2 || numeric && labels == 4) {
+		return 0, false
+	}
+	k := j
+	if k < len(line) && line[k] == ':' {
+		m := k + 1
+		for m < len(line) && line[m] >= '0' && line[m] <= '9' {
+			m++
+		}
+		if m > k+1 {
+			k = m
+		}
+	}
+	if k < len(line) && line[k] == '/' {
+		return mediaScrubTokenEnd(line, i), true
+	}
+	if i > 0 && (line[i-1] == '"' || line[i-1] == '\'' ||
+		line[i-1] == '=') {
+		return mediaScrubTokenEnd(line, i), true
+	}
+	return 0, false
 }
 
 // mediaHostStaticBlocked reports host spellings that name a
@@ -301,12 +489,20 @@ func mediaHostStaticBlocked(host string) bool {
 		return true
 	}
 	for _, suf := range []string{".localhost", ".local",
-		".internal", ".nip.io", ".sslip.io", ".xip.io"} {
+		".internal", ".nip.io", ".sslip.io", ".xip.io",
+		".lvh.me", ".localtest.me", ".vcap.me"} {
 		if strings.HasSuffix(host, suf) {
 			return true
 		}
 	}
-	if host == "localhost" {
+	// Wildcard-DNS names that resolve to loopback and
+	// cloud metadata names: the fetch-time DNS answer
+	// gate would refuse them anyway, but signing them
+	// into u= leaked the topology first.
+	switch host {
+	case "localhost", "lvh.me", "localtest.me", "vcap.me",
+		"metadata.goog", "metadata.google.internal",
+		"instance-data":
 		return true
 	}
 	if net.ParseIP(host) != nil {
@@ -532,9 +728,80 @@ func mediaPrefixHasPlaylist(prefix []byte) bool {
 	return false
 }
 
+// mediaSniffBinaryWindow is the minimum head scan before
+// a NUL byte may release a body as binary: the old
+// any-NUL early exit made the verdict depend on upstream
+// chunking (a 1-byte NUL first chunk released the body
+// before a playlist marker in the next chunk was seen).
+// A marker after this window sits behind at least 4 KiB
+// of binary garbage -- not a playlist any player parses
+// -- the same declared-cap philosophy as the 64 KiB
+// text scan. Low-bitrate binary starts wait for 4 KiB,
+// not the full window.
+const mediaSniffBinaryWindow = 4 << 10
+
+// mediaSniffScanner is the incremental #EXTM3U line-start
+// detector: each byte is examined once, however the
+// upstream chunks it (rescanning the whole prefix per
+// read was quadratic under 1-byte trickle).
+type mediaSniffScanner struct {
+	// state: 0 line start (skipping BOM/space), 1 matching
+	// the marker, 2 inside a decided line.
+	state int
+	match int // marker bytes matched so far
+	bom   int // BOM bytes matched at stream start, -1 done
+}
+
+func (sc *mediaSniffScanner) feed(chunk []byte) bool {
+	const marker = "#EXTM3U"
+	for _, c := range chunk {
+		if sc.bom >= 0 {
+			if c == []byte{0xef, 0xbb, 0xbf}[sc.bom] {
+				sc.bom++
+				if sc.bom == 3 {
+					sc.bom = -1
+				}
+				continue
+			}
+			sc.bom = -1
+			// fall through: c is real content
+		}
+		switch sc.state {
+		case 0: // line start
+			switch c {
+			case ' ', '\t', '\r', '\v', '\f':
+				// still line start (TrimSpace口径)
+			case '\n':
+				// empty line, still line start
+			case '#':
+				sc.state, sc.match = 1, 1
+			default:
+				sc.state = 2
+			}
+		case 1: // matching marker
+			if c == marker[sc.match] {
+				sc.match++
+				if sc.match == len(marker) {
+					return true
+				}
+			} else if c == '\n' {
+				sc.state = 0
+			} else {
+				sc.state = 2
+			}
+		default: // decided line: skip to newline
+			if c == '\n' {
+				sc.state = 0
+			}
+		}
+	}
+	return false
+}
+
 // mediaReadSniffPrefix reads up to mediaSniffMaxPrefix bytes,
-// stopping early once a playlist marker is seen or the body
-// ends. The returned prefix must be replayed to the client when
+// stopping early once a playlist marker is seen, a binary
+// body has filled the decision window, or the body ends.
+// The returned prefix must be replayed to the client when
 // the body is not a playlist. cancel (may be nil) is the fetch
 // context's cancel, fired by the idle/total watchdog.
 func mediaReadSniffPrefix(body io.Reader,
@@ -548,6 +815,8 @@ func mediaReadSniffPrefix(body io.Reader,
 		defer total.Stop()
 	}
 	buf := make([]byte, 8<<10)
+	var scanner mediaSniffScanner
+	sawNUL := false
 	for len(prefix) < mediaSniffMaxPrefix {
 		want := buf
 		if rem := mediaSniffMaxPrefix - len(prefix); rem < len(want) {
@@ -558,19 +827,23 @@ func mediaReadSniffPrefix(body io.Reader,
 			if idle != nil {
 				idle.Reset(mediaSniffIdle)
 			}
-			prefix = append(prefix, want[:n]...)
-			if mediaPrefixHasPlaylist(prefix) {
+			chunk := want[:n]
+			prefix = append(prefix, chunk...)
+			if scanner.feed(chunk) {
 				return prefix, true, nil
 			}
-			if bytes.IndexByte(prefix, 0) >= 0 {
-				// Binary body: no text playlist marker
-				// can follow a NUL in the head. Waiting
-				// to fill 64 KiB before releasing the
-				// first byte delayed low-bitrate audio
-				// starts by seconds (and 502'd streams
-				// too slow to fill the window inside
-				// the sniff total). Text-shaped bodies
-				// still scan the full cap.
+			if !sawNUL && bytes.IndexByte(chunk, 0) >= 0 {
+				sawNUL = true
+			}
+			if sawNUL && len(prefix) >= mediaSniffBinaryWindow {
+				// Binary body, decision window scanned
+				// with no marker: release. Waiting for
+				// the full 64 KiB delayed low-bitrate
+				// audio starts by seconds (and 502'd
+				// streams too slow to fill the window
+				// inside the sniff total). The verdict
+				// depends only on the bytes, never on
+				// how they were chunked.
 				return prefix, false, nil
 			}
 		}
@@ -704,6 +977,17 @@ func (s *runtimeState) mediaHLSPlaylistRespCancel(bw *bufio.Writer,
 	depth int, parentExp int64, resp *http.Response, start time.Time,
 	cancel context.CancelFunc) bool {
 	defer resp.Body.Close()
+	if resp.StatusCode == 300 || resp.StatusCode == 304 {
+		// Not a playlist answer: 300 used to rewrite its
+		// body as a 200 playlist, 304 has no body to
+		// rewrite. Both are upstream errors here.
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+			Kind: "hls-list", Entry: mediaEntryKind(s, req),
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 502})
+		s.writeError(bw, req, 502, keep)
+		return keep
+	}
 	raw, err := mediaReadAllIdle(resp.Body, 1<<20, cancel)
 	// A UTF-8 BOM before #EXTM3U is common from Windows-side
 	// encoders; it used to 502 the whole playlist.
@@ -763,6 +1047,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	hdr := map[string]string{"Range": req.headers["range"],
+		"If-Range":          req.headers["if-range"],
 		"If-None-Match":     req.headers["if-none-match"],
 		"If-Modified-Since": req.headers["if-modified-since"]}
 	if item.Referer != "" {
@@ -793,6 +1078,33 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		s.writeError(bw, req, 502, keep)
 		return keep
 	}
+	if resp.StatusCode == 304 {
+		// Conditional revalidation answer: frame it
+		// bodyless before any CT/sniff verdict (a 304
+		// with text/html or no CT used to 502, forcing a
+		// full refetch).
+		defer resp.Body.Close()
+		in, out, complete := s.mediaStreamUpstreamCtx(
+			bw, req, resp, 0, cancel)
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
+			In: in, Out: out,
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 304})
+		return keep && req.keepAlive && complete
+	}
+	if resp.StatusCode == 300 {
+		// Multiple Choices has no playable meaning here;
+		// a playlist body under it used to be rewritten
+		// as 200, a media CT streamed as a bare 300.
+		_ = resp.Body.Close()
+		s.mediaRecord(mediaStat{At: start.Unix(), Item: item.ID,
+			Kind: "hls-seg", Entry: mediaEntryKind(s, req),
+			Ms:     time.Since(start).Milliseconds(),
+			Status: 502})
+		s.writeError(bw, req, 502, keep)
+		return keep
+	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	// Nested-playlist recognition: content type, the final URL
 	// *path* (a query string used to defeat the suffix check and
@@ -808,16 +1120,17 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 	// multipart/byteranges answer to a multi-range request)
 	// leaked exactly like a generic-typed one, because the
 	// probe used to run only for generic types while the
-	// in-place sniff was skipped for head-skipping slices. Only for a
-	// real 206: an upstream that ignores Range answers 200
-	// from byte 0, and that body is sniffed in place.
+	// in-place sniff was skipped for head-skipping slices.
+	// The status code is not evidence: a 200/203/226
+	// carrying a misaligned Content-Range is a slice too,
+	// while a plain 200 from byte 0 is sniffed in place.
 	// The skip decision trusts the RESPONSE, not the
 	// request: a client asking bytes=0-99 (or nothing) whose
 	// upstream answers a misaligned 206 from byte 500 used
 	// to be sniffed in place, find no marker mid-playlist,
 	// and stream the raw slice with its segment URLs.
 	skipsHead := mediaRespSkipsHead(resp)
-	if !isPlaylist && req.method == "GET" && resp.StatusCode == 206 &&
+	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 &&
 		skipsHead {
 		var conclusive bool
 		isPlaylist, conclusive = s.mediaSniffPlaylist(ctx, item,
@@ -847,7 +1160,7 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 		}
 	}
 	if !isPlaylist && req.method == "GET" && resp.StatusCode < 400 &&
-		(resp.StatusCode != 206 || !skipsHead) {
+		!skipsHead {
 		// Every content type, not just generic ones: a playlist
 		// body under a video/* label still leaks its segment
 		// URLs to whoever holds the signed link.
@@ -873,9 +1186,11 @@ func (s *runtimeState) mediaHLSSegment(bw *bufio.Writer, req *requestHead,
 			s.writeError(bw, req, 502, keep)
 			return keep
 		}
-		if resp.StatusCode == 206 {
+		if resp.StatusCode == 206 ||
+			resp.Header.Get("Content-Range") != "" {
 			// Any ranged slice -- including one starting at
-			// byte 0 (bytes=0-39) -- is a fragment: refetch
+			// byte 0 (bytes=0-39), and any status carrying
+			// a Content-Range -- is a fragment: refetch
 			// whole and rewrite. Rewriting the slice used to
 			// serve a truncated playlist as a complete 200,
 			// Content-Range swallowed.
@@ -958,22 +1273,26 @@ func mediaGenericCT(ct string) bool {
 		ct == "text/plain" || ct == "binary/octet-stream"
 }
 
-// mediaRespSkipsHead reports whether a 206 response body
+// mediaRespSkipsHead reports whether a response body
 // provably starts at byte 0. The Content-Range header is
-// the evidence, not the client's Range request: a missing,
-// malformed or non-zero-start range, and a multipart answer,
-// all count as skipping the head (probe or refetch, never
-// sniff-and-stream a slice that may start mid-playlist).
+// the evidence, not the client's Range request and not
+// the status code: a missing range on a 206, a malformed
+// or non-zero-start range at ANY status (200/203/226
+// carrying a misaligned Content-Range used to be sniffed
+// in place mid-playlist and streamed raw), and a
+// multipart answer all count as skipping the head
+// (probe or refetch, never sniff-and-stream a slice).
+// A plain non-206 with no Content-Range starts at 0.
 func mediaRespSkipsHead(resp *http.Response) bool {
-	if resp.StatusCode != 206 {
-		return false
-	}
 	if strings.HasPrefix(strings.ToLower(
-		resp.Header.Get("Content-Type")),
+		strings.TrimSpace(resp.Header.Get("Content-Type"))),
 		"multipart/byteranges") {
 		return true
 	}
 	cr := strings.TrimSpace(resp.Header.Get("Content-Range"))
+	if cr == "" {
+		return resp.StatusCode == 206
+	}
 	if !strings.HasPrefix(strings.ToLower(cr), "bytes ") {
 		return true
 	}
@@ -1008,6 +1327,7 @@ func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
 	if item.Referer != "" {
 		hdr["Referer"] = item.Referer
 	}
+	probeStart := time.Now()
 	resp, final, err := s.mediaFetchAllowed(probeCtx, target,
 		"GET", hdr, false, allowedPort)
 	if err != nil {
@@ -1024,8 +1344,15 @@ func (s *runtimeState) mediaSniffPlaylist(ctx context.Context,
 		resp.Header.Get("Content-Type")), final, nil) {
 		return true, true
 	}
-	_, sniffed, sniffErr := mediaReadSniffPrefix(resp.Body,
+	prefix, sniffed, sniffErr := mediaReadSniffPrefix(resp.Body,
 		probeCancel)
+	// Probe bytes are real upstream traffic; they used to
+	// be invisible in the ledger. Status 0: a probe is
+	// not a play and must not move LastPlay.
+	s.mediaRecord(mediaStat{At: probeStart.Unix(),
+		Item: item.ID, Kind: "hls-probe",
+		In: int64(len(prefix)),
+		Ms: time.Since(probeStart).Milliseconds()})
 	if sniffErr != nil && !sniffed {
 		return false, false
 	}

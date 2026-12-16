@@ -204,15 +204,24 @@ def sanitize_name(value):
     if not isinstance(value, str):
         value = ""
     cleaned = "".join(
-        ch for ch in value if ord(ch) >= 32 and ord(ch) != 127)
+        ch for ch in value if ord(ch) >= 32
+        and not 127 <= ord(ch) <= 159
+        and not 0xD800 <= ord(ch) <= 0xDFFF)
     cleaned = cleaned.strip()[:NAME_MAX].strip()
     return cleaned or "pilot"
 
 
 def _read_scores(path):
+    # 256KiB 帽+普通文件守卫与启动器同口径：FIFO 不打开
+    # 阻塞启动，超帽按损坏隔离回滚 .bak。
+    if os.path.lexists(path) and not os.path.isfile(path):
+        raise OSError("scores not a regular file")
+    if os.path.getsize(path) > 262144:
+        raise ValueError("scores too large")
     with open(path, "r", encoding="utf-8") as handle:
         raw = json.load(handle)
-    rows = raw.get("scores", []) if isinstance(raw, dict) else None
+    rows = raw if isinstance(raw, list) else \
+        raw.get("scores", []) if isinstance(raw, dict) else None
     if not isinstance(rows, list):
         raise ValueError("scores shape")
     cleaned = []
@@ -257,7 +266,8 @@ def _quarantine(path):
         target = "%s-%d" % (base, counter)
     try:
         os.replace(path, target)
-        os.chmod(target, 0o600)
+        if os.path.isfile(target) and not os.path.islink(target):
+            os.chmod(target, 0o600)
     except OSError:
         pass
 
@@ -273,7 +283,8 @@ def load_scores():
     _scores_pending[0] = False
     for path in (STATE_PATH, STATE_PATH + ".bak"):
         try:
-            os.chmod(path, 0o600)
+            if os.path.isfile(path) and not os.path.islink(path):
+                os.chmod(path, 0o600)
         except OSError:
             pass
         try:
@@ -298,15 +309,22 @@ def save_scores_locked():
     os.chmod(DATA_DIR, 0o700)
     data = json.dumps({"scores": _scores[:SCORE_KEEP]}).encode()
     for path in (STATE_PATH, STATE_PATH + ".bak"):
-        # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+        # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖；
+        # 任一步失败清 tmp 不累积。
         tmp_path = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT
+                         | os.O_EXCL, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            try: os.unlink(tmp_path)
+            except OSError: pass
+            raise
 
 
 def top_scores(limit):
@@ -3032,12 +3050,19 @@ def materialize_assets():
                             continue
             except OSError:
                 pass
-            # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖。
+            # tmp 唯一名 O_EXCL：预置符号链接不跟随覆盖；
+            # dest 是目录等失败必清 tmp 不漏。
             tmp = path + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(body)
-            os.replace(tmp, path)
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL, 0o644)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(body)
+                os.replace(tmp, path)
+            except OSError:
+                try: os.unlink(tmp)
+                except OSError: pass
+                continue
         except OSError:
             continue
 

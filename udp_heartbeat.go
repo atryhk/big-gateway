@@ -162,9 +162,18 @@ func (s *runtimeState) udpHeartbeatLoop(conn *net.UDPConn) {
 		}
 		pkt := append([]byte(nil), buf[:n]...)
 		h := s.heartbeat()
-		h.mu.Lock()
-		h.requests++
-		h.mu.Unlock()
+		// Requests counts game-shaped packets only: every
+		// stray datagram used to inflate it, so the status
+		// line's request/reply pair compared garbage
+		// against answers.
+		if len(pkt) >= udpGameMinRequest &&
+			len(pkt) <= udpGameMaxRequest &&
+			string(pkt[0:4]) == udpGameMagic &&
+			pkt[4] == udpGameVersion {
+			h.mu.Lock()
+			h.requests++
+			h.mu.Unlock()
+		}
 		reply := s.handleUDPGamePacketStandalone(pkt, addr)
 		if reply == nil {
 			continue
@@ -266,14 +275,21 @@ func (s *runtimeState) udpHeartbeatStatus() string {
 	h := s.heartbeat()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// A write error while the socket is still recorded
+	// used to be masked by the listening line: the port
+	// claimed to answer while every reply failed.
+	errSuffix := ""
+	if h.conn != nil && h.err != "" {
+		errSuffix = "，最近错误：" + h.err
+	}
 	switch {
 	case h.conn != nil && h.partial:
 		// Dual-stack bind failed and only IPv4 bound: the
 		// v6 side has no responder, say so instead of
 		// claiming the whole port.
-		return fmt.Sprintf("UDP 游戏心跳独立监听中（仅 IPv4，端口 %d，请求 %d/应答 %d）", h.port, h.requests, h.replies)
+		return fmt.Sprintf("UDP 游戏心跳独立监听中（仅 IPv4，端口 %d，请求 %d/应答 %d%s）", h.port, h.requests, h.replies, errSuffix)
 	case h.conn != nil:
-		return fmt.Sprintf("UDP 游戏心跳独立监听中（端口 %d，请求 %d/应答 %d）", h.port, h.requests, h.replies)
+		return fmt.Sprintf("UDP 游戏心跳独立监听中（端口 %d，请求 %d/应答 %d%s）", h.port, h.requests, h.replies, errSuffix)
 	case !s.udpGameStandaloneEnabled():
 		return "UDP 游戏心跳已关（UDP_GAME=0）"
 	case h.err != "":

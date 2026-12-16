@@ -130,7 +130,7 @@ func (s *runtimeState) envSourceLayer(key string) string {
 		}
 		if isSelfPublishedEnv(n, v) ||
 			((n == "PUBLIC_HOST" || n == "ARGO_DOMAIN") &&
-				isTempRelayHost(v)) {
+				tempRelayHostValue(v)) {
 			deferred = true
 			continue
 		}
@@ -570,8 +570,13 @@ func (r *reachState) now() time.Time {
 	return time.Now()
 }
 
-// reachStopped reports the rt1 latch.
+// reachStopped reports the rt1 latch. The fast mirror
+// covers the rt1 window before latchReachStopped runs
+// (hunt9 team19 P2-1 window 2).
 func (s *runtimeState) reachStopped() bool {
+	if s.reachStoppedFast.Load() {
+		return true
+	}
 	r := s.reach()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -666,8 +671,12 @@ func (s *runtimeState) connectorInitialStart() bool {
 // hostname into PUBLIC_HOST; configuredRelayValue blanks that,
 // so a quick tunnel alone does not count as a pair.
 func (s *runtimeState) relayPairSet() bool {
+	// A temp hostname in any spelling is the running (or a
+	// previous) connector's output, not a configured pair
+	// half: configuredRelayValue only blanks the canonical
+	// suffix spelling, so judge the normalised value.
 	return s.configuredRelayValue("TUNNEL_SECRET") != "" ||
-		s.configuredRelayValue("PUBLIC_HOST") != ""
+		relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false) != ""
 }
 
 // relayPairCleared is the thin manager's resurrection gate: the
@@ -1399,6 +1408,19 @@ func (s *runtimeState) connectorWatchdog() {
 	prevReason := r.lastConnectorReason
 	r.lastConnectorReason = reason
 	r.mu.Unlock()
+	switch reason {
+	case "", "warming", "off", "refused", "stopped", "download",
+		"load", "start", "cpu", "arch", "libc", "noexec", "manifest":
+	default:
+		// Unknown verdict (panel LINK_FAIL typo, or a newer
+		// launcher's reason word against this core): no
+		// verdict, matching linkSuppressesRelay. It used to
+		// fall into the restart ladder and bounce the
+		// connector at once; now it follows the warming
+		// clock and escalates only past the timeout if the
+		// tunnel never comes up (hunt9 team02 P3-2).
+		reason = "warming"
+	}
 	if reason == "" || reason == "warming" {
 		s.mu.RLock()
 		up, domain := s.tunnelUp, s.argoDomain
@@ -1409,7 +1431,7 @@ func (s *runtimeState) connectorWatchdog() {
 		// it earns the stable-ladder reset like reason=="",
 		// instead of clearing the stable clock every tick
 		// and inheriting a stale high backoff tier.
-		if up && (reason == "" || isTempRelayHost(domain)) {
+		if up && (reason == "" || tempRelayHostValue(domain)) {
 			r.warmingSince = time.Time{}
 			if r.connectorStableSince.IsZero() {
 				r.connectorStableSince = now
@@ -1452,6 +1474,10 @@ func (s *runtimeState) connectorWatchdog() {
 		}
 		r.mu.Unlock()
 		if escalate {
+			// A mis-cleared non-canonical fixed pair must
+			// be back in the environ before cf_start reads
+			// it, or the restart dies on the missing half.
+			s.republishConfiguredFixedHost()
 			if actionHook != nil {
 				actionHook("restart")
 			} else if err := s.writeRelayWant("restart"); err != nil {
@@ -1523,6 +1549,9 @@ func (s *runtimeState) connectorWatchdog() {
 	// flag, so a wedged classic connector never healed.
 	// Restart stops first in both forms; for a connector
 	// that is simply down it is the same fresh start.
+	// Republish a mis-cleared fixed pair first (see the
+	// warming escalation above).
+	s.republishConfiguredFixedHost()
 	if actionHook != nil {
 		actionHook("restart")
 	} else if hook != nil {
@@ -1593,6 +1622,18 @@ func (s *runtimeState) reconcileReach() {
 // watchdog plus an hourly egress-candidate refresh when no better
 // publish address exists. No probing of our own ingress, ever.
 func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
+	// Entry must not clear a latch rt1 already set (hunt9
+	// team19 P2-1 window 3): runConnectorLoop's generation
+	// check ran before entry, and rt1 closes stopCh before
+	// latching, so a closed stopCh at entry means this
+	// loop's generation is already stopped -- refuse
+	// instead of clearing the latch and seeding watchers
+	// for a dead generation.
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
 	r0 := s.reach()
 	r0.mu.Lock()
 	r0.loopGen++
@@ -1626,6 +1667,14 @@ func (s *runtimeState) connectorLoop(stopCh <-chan struct{}) {
 		case <-stopCh:
 			return
 		case <-ticker.C:
+		}
+		// Double-ready select may pick the tick after rt1
+		// closed stopCh (hunt9 team19 P2-2 shape): re-check
+		// before running a tick behind the stopped runtime.
+		select {
+		case <-stopCh:
+			return
+		default:
 		}
 		s.connectorLoopTick()
 	}

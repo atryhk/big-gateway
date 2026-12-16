@@ -394,14 +394,167 @@ def _check_concurrency(name, where, value, allowed_groups):
     return fails
 
 
+# env 执行面键族（hunt9 第14队 P2-6）：黑名单逐个补永远漏
+# 下一个（GOFLAGS -exec 换测试执行器、GH_HOST 改发布目标、
+# CC/GIT_CONFIG_* 注入工具链）。执行面族前缀/后缀一律拒，
+# 现行合法键逐项豁免（新合法键须在此登记）。
+ALLOWED_ENV_KEYS = {
+    "APP_BASE_DIR", "ARGO_DOMAIN", "AS_TAG", "CFIP",
+    "CHANNEL_MODE", "DIRECT_ENABLE", "EDGE_TOKEN", "EXPORT_FILE",
+    "GARBLE_LITERALS", "GARBLE_VERSION", "GH_TOKEN", "GOAMD64",
+    "GOARM64", "GO_VERSION", "HY2_OBFS", "IN_ARGO_DOMAIN",
+    "IN_ARGO_PROTOCOL", "IN_ENABLE_ARGO", "IN_SUB_PATH",
+    "KSRT_MODE", "KSRT_STEALTH", "MANIFEST_SIGNING_KEY",
+    "NODE_HOST", "NODE_PORT", "NOTIFY_API", "NOTIFY_CHAT",
+    "NOTIFY_NAME", "NOTIFY_ON", "NOTIFY_TOKEN", "PLAIN_ENGINE",
+    "SEED_MODE", "SERVER_IP", "SERVER_PORT", "SINGBOX_TAGS",
+    "SUB_MODE", "SUB_PATH", "SUB_TOKEN", "TAGS", "TG_API_BASE",
+    "TG_BOT_TOKEN", "TG_CHAT_ID", "TG_NOTIFY",
+}
+DANGEROUS_ENV_RE = re.compile(
+    r"^(GO|GH_|GIT_|PYTHON|NODE_|LD_|DYLD_|JAVA_|RUBY|PERL|"
+    r"DOTNET_|NPM_|YARN_|PIP_|CARGO_|RUST|CMAKE_|MAKE|"
+    r"OPENSSL_|SSL_|CURL_|DOCKER_|AWS_|CC$|CXX$|AR$|AS$|LD$|"
+    r"GOTOOLCHAIN|KUBECONFIG|BASH_|ZDOTDIR|ENV$)"
+    r"|(_OPTIONS|_FLAGS|_PATH|_HOME|_PRELOAD|_LIBRARY_PATH)$")
+
+
 def _check_env_keys(name, where, env):
     if not isinstance(env, dict):
         return []
-    bad = sorted(k for k in env if str(k).upper() in DANGEROUS_ENV)
+    bad = sorted(
+        k for k in env
+        if str(k).upper() in DANGEROUS_ENV
+        or (str(k).upper() not in ALLOWED_ENV_KEYS
+            and DANGEROUS_ENV_RE.search(str(k).upper())))
     if bad:
         return ["%s: %s env 危险键 %s 禁止（换解释器/注入启动"
-                "脚本/伪造步输出）" % (name, where, bad)]
+                "脚本/伪造步输出/改工具链与发布目标）"
+                % (name, where, bad)]
     return []
+
+
+# 非 checkout action 的 with 白名单（hunt9 第14队 P2-5）：
+# cache path 覆盖 tools/、download path 解到工作区根、
+# upload 同名污染、setup-* 由仓内任意文件定工具链，旧版
+# 全不查。键与值域逐 action 钉死现行形态。
+ACTION_WITH = {
+    "actions/cache": {
+        "path": {"~/.cache/pip", "~/go/bin/garble",
+                 "~/go/pkg/mod", "~/.cache/go-build"},
+        "key": None,          # 前缀另查
+        "restore-keys": None,
+    },
+    "actions/download-artifact": {
+        "name": {"helpers", "packed-${{ matrix.arch }}"},
+        "pattern": {"packed-*", "plain-*"},
+        "path": {"artifacts"},
+        "merge-multiple": {True, False},
+    },
+    "actions/upload-artifact": {
+        "name": {"helpers", "net", "packed-${{ matrix.arch }}",
+                 "plain-${{ matrix.arch }}",
+                 "engine-${{ matrix.variant }}-${{ matrix.arch }}"},
+        "path": None,         # 逐行另查
+        "compression-level": {0},
+        "if-no-files-found": {"error"},
+        "retention-days": {1},
+    },
+    "actions/setup-go": {
+        "go-version": {"${{ env.GO_VERSION }}"},
+        "cache": {True, False},
+        "cache-dependency-path": {"go.sum", "tunnelwrap/go.sum"},
+    },
+    "actions/setup-python": {
+        "python-version": {"3.12"},
+        "cache": {"pip"},
+        "cache-dependency-path": {
+            "tools/requirements-ci.txt",
+            "launcher/python/classic/requirements.txt"},
+    },
+    "actions/setup-node": {
+        "node-version": {"22"},
+    },
+}
+CACHE_KEY_PREFIXES = ("pip-", "so-v2-", "garble-")
+
+
+def _check_action_with(name, where, action, with_):
+    """一个白名单 action 的 with 键/值域违规（空=过）。"""
+    if action == "actions/checkout":
+        return []  # checkout 另有专查（persist-credentials）
+    spec = ACTION_WITH.get(action)
+    if spec is None:
+        return []
+    if with_ is None:
+        with_ = {}
+    if not isinstance(with_, dict):
+        return ["%s: %s %s with 不是映射" % (name, where, action)]
+    fails = []
+    extra = set(with_) - set(spec)
+    if extra:
+        fails.append("%s: %s %s with 多余键 %s 禁止（输入面"
+                     "未钉可换文件/工具链面）"
+                     % (name, where, action, sorted(extra)))
+    for key, allowed in spec.items():
+        if key not in with_:
+            continue
+        value = with_[key]
+        if action == "actions/cache" and key == "key":
+            if not str(value).startswith(CACHE_KEY_PREFIXES):
+                fails.append("%s: %s cache key %r 前缀不在白名单"
+                             % (name, where, value))
+            continue
+        if action == "actions/cache" and key == "restore-keys":
+            if not str(value).startswith(CACHE_KEY_PREFIXES):
+                fails.append("%s: %s cache restore-keys %r "
+                             "前缀不在白名单" % (name, where, value))
+            continue
+        if action == "actions/upload-artifact" and key == "path":
+            for line in str(value).splitlines():
+                line = line.strip()
+                if line and (line in ("tools", "launcher",
+                                      ".github", ".")
+                             or line.startswith(
+                                 ("/", "..", "tools/", "launcher/",
+                                  ".github/"))
+                             or "/../" in line or "**" in line):
+                    fails.append(
+                        "%s: %s upload-artifact path %r 禁止"
+                        "（可污染同名 artifact 内容面）"
+                        % (name, where, line))
+            continue
+        if allowed is None:
+            continue
+        # 多行值（cache path/setup 依赖路径）逐行判白名单。
+        values = [v.strip() for v in str(value).splitlines()
+                  if v.strip()] if isinstance(value, str) \
+            and "\n" in value else [value]
+        for item in values:
+            if item not in allowed:
+                fails.append("%s: %s %s with.%s=%r 不在白名单 %s"
+                             % (name, where, action, key, item,
+                                sorted(map(repr, allowed))))
+    return fails
+
+
+def _check_credential_env(name, where, env):
+    """workflow/job 级凭据 env 禁止（hunt9 第14队 P2-1）。
+
+    凭据挂在 job 级 env 时每步都继承，fresh 之前的普通步
+    也能碰秘密，且拓扑按 step env 认发布步完全看不见。
+    凭据只许挂在钉死的 step 上。"""
+    if not isinstance(env, dict):
+        return []
+    fails = []
+    for key, value in env.items():
+        secrets, _inputs, _bare = _refs(str(value))
+        if secrets or str(key).upper() in CREDENTIAL_ENV_KEYS:
+            fails.append(
+                "%s: %s env 键 %s 挂凭据禁止（凭据只许钉死 "
+                "step，job/workflow 级每步继承绕过 fresh）"
+                % (name, where, key))
+    return fails
 
 
 def _check_refs(name, where, node, job_name):
@@ -487,6 +640,64 @@ def _check_runs_on(name, job_name, job):
     return []
 
 
+# GITHUB_ENV 唯一合法写入步（dispatch 输入转 env，gate 侧）
+# 与其可写键白名单（hunt9 第14队 P2-2）。
+GITHUB_ENV_STEP = ("main.yml", "Prepare build defaults")
+GITHUB_ENV_KEYS = {"OFFLINE_MODE", "TUNNEL_ENABLE", "PUBLIC_HOST",
+                   "CDN_PROTOCOL", "API_PATH"}
+# 未受信上下文插值进 run（hunt9 第14队 P3-1）：PR 标题/
+# 分支名/自由文本输入是外部输入，插值即脚本注入，只许 env
+# 传递。boolean 输入与 matrix/env 插值不在此列。
+UNTRUSTED_RUN_RE = re.compile(
+    r"\$\{\{[^}]*\bgithub\s*\.\s*(?:event|head_ref|ref_name)\b"
+    r"|\$\{\{[^}]*\binputs\s*\.\s*(?:argo_domain|sub_path)\b",
+    re.I)
+
+
+def _check_run_surface(name, where, job_name, step, run):
+    """run 文本执行面：GITHUB_ENV/PATH 跨步投毒 + 未受信插值。
+
+    hunt9 第14队 P2-2：静态 env 危险键已禁，但 run 里写
+    $GITHUB_ENV/$GITHUB_PATH 影响后续步（fresh 步继承
+    PYTHONPATH 可伪造 compare 返回、gate 步 python3 解析
+    到仓内 stub）。GITHUB_PATH 全禁；GITHUB_ENV 只许钉死
+    的 dispatch 步且写入键白名单。"""
+    fails = []
+    if "GITHUB_PATH" in run:
+        fails.append("%s: %s run 写 GITHUB_PATH 禁止（后续步 "
+                     "命令解析被投毒）" % (name, where))
+    if "GITHUB_ENV" in run:
+        if (name, step.get("name")) != GITHUB_ENV_STEP \
+                or job_name in PUBLISH_JOBS:
+            fails.append(
+                "%s: %s run 写 GITHUB_ENV 禁止（只许 main.yml "
+                "钉死 dispatch 步，跨步投毒绕 fresh/gate）"
+                % (name, where))
+        else:
+            written = set(re.findall(
+                r"""vals\[["']([A-Z_]+)["']\]"""
+                r"""|echo\s+["']([A-Z_]+)=""", run))
+            written = {a or b for a, b in written}
+            # pairs 映射的目标键同样是写入键。
+            written |= set(re.findall(
+                r"""["']IN_[A-Z_]+["']\s*:\s*["']([A-Z_]+)["']""",
+                run))
+            bad = written - GITHUB_ENV_KEYS
+            if bad or not written:
+                fails.append(
+                    "%s: %s GITHUB_ENV 写入键 %s 不在白名单 %s"
+                    % (name, where, sorted(bad or written),
+                       sorted(GITHUB_ENV_KEYS)))
+            if "validate_dispatch_inputs.py" not in run:
+                fails.append("%s: %s GITHUB_ENV 步缺 dispatch "
+                             "输入校验" % (name, where))
+    if UNTRUSTED_RUN_RE.search(run):
+        fails.append("%s: %s run 插值未受信上下文"
+                     "（github.event/head_ref/自由文本 inputs）"
+                     "禁止，只许 env 传递" % (name, where))
+    return fails
+
+
 def check_doc(name, doc):
     """一份 workflow 的违规清单（空=过）。"""
     fails = []
@@ -528,12 +739,13 @@ def check_doc(name, doc):
                     shape.search(option) for shape in CREDENTIAL_SHAPES):
                 fails.append("%s: dispatch 输入 %s 的选项是凭据形"
                              % (name, iname))
-    # 顶层权限只读（read-all 含 id-token 等读面，不放行）。
+    # 顶层权限只读且必须显式（hunt9 第14队 P3-2：不写
+    # permissions 时令牌权限取决于仓设置默认值，门禁未强制；
+    # read-all 含 id-token 等读面，不放行）。
     top_perm = doc.get("permissions")
-    if top_perm is not None and top_perm != {"contents": "read"} \
-            and top_perm != {}:
-        fails.append("%s: 顶层 permissions 必须是 contents: read，实际 %r"
-                     % (name, top_perm))
+    if top_perm != {"contents": "read"}:
+        fails.append("%s: 顶层 permissions 必须是显式 contents: "
+                     "read，实际 %r" % (name, top_perm))
     if "defaults" in doc:
         fails.append("%s: workflow 级 defaults 禁止（shell/"
                      "working-directory 执行环境未钉）" % name)
@@ -541,6 +753,8 @@ def check_doc(name, doc):
         name, "workflow 级", doc.get("concurrency"),
         ALLOWED_WORKFLOW_CONCURRENCY.get(name, set()))
     fails += _check_env_keys(name, "workflow 级", doc.get("env"))
+    fails += _check_credential_env(name, "workflow 级",
+                                   doc.get("env"))
     # job 之外的引用（run-name/env/defaults/concurrency/on 等）：
     # 顶层只许静态文本，secret/input/token 一律拒。dispatch 输入
     # 定义本身在 on 里，其默认值已在上面查凭据形，这里只查
@@ -579,6 +793,8 @@ def check_doc(name, doc):
             name, "job %s" % job_name, job.get("concurrency"),
             allowed_group)
         fails += _check_env_keys(
+            name, "job %s" % job_name, job.get("env"))
+        fails += _check_credential_env(
             name, "job %s" % job_name, job.get("env"))
         if _compact(job.get("continue-on-error")) not in ("", "false", "0"):
             fails.append("%s: job %s continue-on-error %r 禁止"
@@ -656,11 +872,28 @@ def check_doc(name, doc):
                 if key not in seen_notify:
                     seen_notify.add(key)
                     fails.append(fail)
+        seen_step_ids = set()
         for step in job.get("steps") or []:
             if not isinstance(step, dict):
                 continue
             where = "job %s step %r" % (
                 job_name, step.get("name") or step.get("id") or "?")
+            # 重复 step id（hunt9 第14队 P3-3）：outputs 归属
+            # 靠 GitHub 语义，第二个 id=fresh 可顶替判定面。
+            if step.get("id") is not None:
+                if step["id"] in seen_step_ids:
+                    fails.append("%s: %s step id %r 重复禁止"
+                                 % (name, where, step["id"]))
+                seen_step_ids.add(step["id"])
+                if step["id"] in ("fresh", "fresh2", "fresh3",
+                                  "secrets") and job_name not in \
+                        PUBLISH_JOBS_BY_FILE.get(name, set()):
+                    fails.append("%s: %s 保留 id %r 只许发布 job"
+                                 % (name, where, step["id"]))
+            run = step.get("run") or ""
+            if isinstance(run, str):
+                fails += _check_run_surface(
+                    name, where, job_name, step, run)
             if step.get("shell") is not None \
                     and step.get("shell") != "bash":
                 fails.append("%s: %s shell %r 禁止（只许默认/"
@@ -691,6 +924,8 @@ def check_doc(name, doc):
                 elif not sep or not re.fullmatch(r"[0-9a-f]{40}", ref):
                     fails.append("%s: job %s 的 uses %s 未 SHA 钉版"
                                  % (name, job_name, uses))
+                fails += _check_action_with(
+                    name, where, action, step.get("with"))
                 if action == "actions/checkout":
                     with_ = step.get("with") or {}
                     extra = set(with_) - {"persist-credentials"}
@@ -783,6 +1018,65 @@ def _needs_closure(jobs, start):
     return seen
 
 
+def _check_docs_topology(docs):
+    """docs.yml 入拓扑（hunt9 第14队 P2-7 + 第20队 P2-4）。
+
+    旧版只钉 main/launcher，docs 扫描步加条件 if 或改
+    run: true 全绿，纯文档提交凭据扫描原样复活跳过；
+    paths 只认 md/rst/docs，纯 txt/yaml/sh 提交三 workflow
+    都不触发。现行口径：docs 无 paths 过滤全量轻门
+    （全树扫描秒级），job/步形态钉死。"""
+    fails = []
+    doc = docs.get("docs.yml")
+    if not isinstance(doc, dict):
+        return ["docs.yml: 必需 workflow 缺失（纯文档/配置"
+                "提交凭据扫描轻门）"]
+    trig = _triggers(doc)
+    if set(trig) != {"push", "pull_request"}:
+        fails.append("docs.yml: 触发器必须是 push+pull_request，"
+                     "实际 %r" % sorted(trig))
+    push = trig.get("push") or {}
+    if not isinstance(push, dict) or push.get("branches") != ["main"] \
+            or set(push) - {"branches"}:
+        fails.append("docs.yml: push 必须是 branches [main] 且"
+                     "无 paths 过滤（纯 txt/yaml/sh 提交也要扫），"
+                     "实际 %r" % (push,))
+    pr = trig.get("pull_request")
+    if pr not in (None, {}):
+        fails.append("docs.yml: pull_request 不许带 paths 过滤，"
+                     "实际 %r" % (pr,))
+    jobs = doc.get("jobs") or {}
+    if set(jobs) != {"docs"}:
+        fails.append("docs.yml: jobs 必须恰 docs 一个，实际 %r"
+                     % sorted(jobs))
+        return fails
+    job = jobs["docs"] or {}
+    if job.get("if") is not None \
+            or _compact(job.get("continue-on-error")) not in (
+                "", "false", "0") or "env" in job \
+            or "permissions" in job:
+        fails.append("docs.yml: docs job if/coe/env/permissions "
+                     "未钉（轻门可被条件跳过/吞红）")
+    steps = [s for s in job.get("steps") or []
+             if isinstance(s, dict)]
+    runs = [(s.get("run") or "").strip() for s in steps]
+    want_runs = ["", "python3 tools/check_source_credentials.py",
+                 "python3 tools/check_tracked_files.py"]
+    if runs != want_runs:
+        fails.append("docs.yml: 步序列必须是 checkout+凭据扫描"
+                     "+入仓门，实际 %r" % (runs,))
+    for step in steps:
+        if step.get("if") is not None \
+                or _compact(step.get("continue-on-error")) not in (
+                    "", "false", "0") \
+                or step.get("shell") not in (None, "bash") \
+                or "working-directory" in step or "env" in step:
+            fails.append("docs.yml: 步 %r 执行环境未钉"
+                         "（条件 if/coe/shell/wd/env）"
+                         % (step.get("name"),))
+    return fails
+
+
 def check_topology(docs, root=ROOT, patterns_by_file=None):
     """发布拓扑钉（空=过）：needs 闭包/门禁链/新鲜度步/分支/
     互斥组/路径表对账。删 needs、删新鲜度步、挪走秘密门、
@@ -790,6 +1084,7 @@ def check_topology(docs, root=ROOT, patterns_by_file=None):
     门禁步条件跳过/吞红/执行环境、发布步子串条件与未标记
     发布步、paths 内容收窄，一并钉死。"""
     fails = []
+    fails += _check_docs_topology(docs)
     coverage = _sibling("ci_check_coverage")
     freshness = _sibling("release_freshness")
     required_paths = {
@@ -814,6 +1109,23 @@ def check_topology(docs, root=ROOT, patterns_by_file=None):
                          "paths-ignore 绕触发面）"
                          % (name, sorted(extra_push)))
         yaml_paths = push.get("paths") or []
+        # paths 语法钉（hunt9 第14队 P2-8）：拓扑旧版只查
+        # 必需子集，末尾加 '!admin.go' 可让单文件 push 不
+        # 触发且新鲜度同判不触发、旧 run 照发。否定只许
+        # launcher 排除 check 脚本的现行形态；字符类/花
+        # 括号语法全禁（新鲜度实现已补字符类，此处再钉
+        # 语法子集防两处 glob 口径漂移）。
+        for pattern in yaml_paths:
+            text = str(pattern)
+            if any(ch in text for ch in "[]{}"):
+                fails.append("%s: push.paths %r 含字符类/花括号"
+                             "语法禁止" % (name, text))
+            if text.startswith("!") and not (
+                    name == "launcher.yml" and re.fullmatch(
+                        r"!tools/check_[A-Za-z0-9_]+\.py", text)):
+                fails.append("%s: push.paths 否定项 %r 禁止"
+                             "（只许 launcher 排除 check 脚本）"
+                             % (name, text))
         missing_paths = required_paths[name] - set(yaml_paths)
         if missing_paths:
             fails.append("%s: push.paths 缺必需触发面 %s"
@@ -956,9 +1268,41 @@ def check_topology(docs, root=ROOT, patterns_by_file=None):
                 fresh_at[step["id"]] = idx
             if step.get("id") == "secrets":
                 env = step.get("env") or {}
-                if not set(env) <= CREDENTIAL_ENV_KEYS:
-                    fails.append("%s: secrets 预检步 env 多余键 "
-                                 "%s" % (name, sorted(env)))
+                # secrets 预检步钉死（hunt9 第14队 P2-1）：
+                # 旧版只查 env 键子集，run 换 curl 外发 +
+                # 写 ready=true 全绿，秘密在 fresh 判定前
+                # 被碰、ready 被伪造。env 精确两键精确表达式，
+                # run 只许判空 + 写 ready/summary，禁一切
+                # 外发/执行命令，且必须在 fresh 之后。
+                want_env = {
+                    "EDGE_TOKEN": "secrets.edge_token",
+                    "MANIFEST_SIGNING_KEY":
+                        "secrets.manifest_signing_key"}
+                if set(env) != set(want_env) or any(
+                        _compact(env.get(k)) != v
+                        for k, v in want_env.items()):
+                    fails.append("%s: secrets 预检步 env 必须是"
+                                 "且仅是 EDGE_TOKEN/"
+                                 "MANIFEST_SIGNING_KEY 精确表达式，"
+                                 "实际 %r" % (name, sorted(env)))
+                run = step.get("run") or ""
+                if re.search(r"\b(curl|wget|gh|python3?|node|"
+                             r"eval|exec|nc|base64|printenv|env|"
+                             r"cat|cp|mv|tee)\b", run) \
+                        or "ready=" not in run \
+                        or "EDGE_TOKEN" not in run:
+                    fails.append("%s: secrets 预检步 run 未钉死"
+                                 "（只许判空+写 ready，禁外发/"
+                                 "执行命令）" % name)
+                if step.get("if") is not None \
+                        or step.get("shell") not in (None, "bash") \
+                        or "working-directory" in step:
+                    fails.append("%s: secrets 预检步 if/shell/"
+                                 "working-directory 未钉" % name)
+                if "fresh" in fresh_at and idx < fresh_at["fresh"]:
+                    fails.append("%s: secrets 预检步在新鲜度步"
+                                 "之前（秘密在 fresh 判定前被碰）"
+                                 % name)
         if "fresh" not in fresh_at or "fresh2" not in fresh_at:
             fails.append("%s: %s 必须有 fresh+fresh2 两道新鲜度"
                          "步（发布前复查 TOCTOU），实际 %r"
@@ -970,7 +1314,18 @@ def check_topology(docs, root=ROOT, patterns_by_file=None):
             flat = run.replace('"', "").replace("'", "")
             env_keys = set(step.get("env") or {})
             marker = bool(PUBLISH_MARKER_RE.search(flat))
-            credential = bool(env_keys & CREDENTIAL_ENV_KEYS) \
+            # 凭据步按 env 值认人（hunt9 第14队 P2-1）：
+            # env 改名 TOKEN=${{ secrets.EDGE_TOKEN }} 旧版
+            # 键名不在集合就不认发布步、无 fresh 条件照跑。
+            # 步内任何 secret 引用（env/with/run）都算凭据步，
+            # 只许 fresh*/secrets 钉死步与带精确 fresh if
+            # 的发布步。
+            step_secrets = []
+            for text in _value_strings(step):
+                found, _i, _b = _refs(text)
+                step_secrets += found
+            credential = bool(
+                (env_keys & CREDENTIAL_ENV_KEYS) or step_secrets) \
                 and step.get("id") not in (
                     "fresh", "fresh2", "fresh3", "secrets")
             if not (marker or credential):

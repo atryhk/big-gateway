@@ -257,20 +257,105 @@ const ALIAS_OF = {
     UDP_LAX: ['HY2_INSECURE'], UDP_BRUTAL: ['HY2_BRUTAL'],
     UDP_UP_MBPS: ['HY2_UP_MBPS'], UDP_DOWN_MBPS: ['HY2_DOWN_MBPS'],
 };
+
+function rewriteExecEnviron(name, raw, safe) {
+  // Go 运行时 dlopen 时读 exec 期 environ 块,不是 libc
+  // environ:delete process.env 够不着它(hunt9 team07
+  // P2-1 实证清洗后仍 fatal)。经 /proc/self/mem 把栈上
+  // exec 字符串原地改写成等长内安全拼写(safe + NUL);
+  // live 值另行归一供核心/隧道落地意图。失败返回 false。
+  if (safe.length > raw.length) return false;
+  try {
+    const needle = Buffer.from(name + '=' + raw + '\0');
+    const maps = fs.readFileSync('/proc/self/maps', 'utf8')
+      .split('\n');
+    for (const line of maps) {
+      if (!line.includes('[stack]')) continue;
+      const range = line.split(' ')[0].split('-');
+      const lo = parseInt(range[0], 16);
+      const hi = parseInt(range[1], 16);
+      const fd = fs.openSync('/proc/self/mem', 'r+');
+      try {
+        const buf = Buffer.alloc(hi - lo);
+        fs.readSync(fd, buf, 0, buf.length, lo);
+        // 栈上每处副本都改写:首个命中可能是保存的副本,
+        // 不是 Go 读的 exec environ 串(CI x86 GOGC 未改)。
+        let idx = buf.indexOf(needle), hit = false;
+        while (idx >= 0) {
+          const payload = Buffer.from(safe + '\0');
+          fs.writeSync(fd, payload, 0, payload.length,
+            lo + idx + name.length + 1);
+          hit = true;
+          idx = buf.indexOf(needle, idx + 1);
+        }
+        if (hit) return true;
+      } finally { fs.closeSync(fd); }
+    }
+  } catch (e) { }
+  return false;
+}
+function knobRuntimeSafe(name, raw, ok) {
+  const v = raw.trim();
+  if (ok === null || raw !== v) return false;
+  if (v === ok) return true;
+  return name === 'GOMEMLIMIT' &&
+    /^[0-9]+(B|KiB|MiB|GiB|TiB)$/.test(v);
+}
+function knobExecSafeSpelling(name, raw) {
+  if (name === 'GOMEMLIMIT') return raw.length >= 3 ? 'off' : '9';
+  if (name === 'GOGC') return raw.length >= 2 ? '40' : '4';
+  return '2';
+}
+function knobReexec(fatal) {
+  // 原地改写失败时的兜底:koffi execve 带清洗后 env
+  // re-exec 自身一次;不可用/防环标记在场则明说不循环。
+  if (process.env._DRIFTLINE_KNOB_REEXEC === '1') {
+    console.log('Driftline config: panel knob(s) ' +
+      fatal.join(',') + ' could not be made safe for the ' +
+      'engine runtime; it may refuse to load');
+    return;
+  }
+  try {
+    const koffi = require('koffi');
+    const libc = koffi.load('libc.so.6');
+    const execve = libc.func(
+      'int execve(const char *path, const char **argv, ' +
+      'const char **envp)');
+    process.env._DRIFTLINE_KNOB_REEXEC = '1';
+    const argv = [process.execPath,
+      ...process.argv.slice(1), null];
+    const envp = [...Object.entries(process.env)
+      .map(([k, v]) => k + '=' + v), null];
+    execve(process.execPath, argv, envp);
+  } catch (e) { }
+  console.log('Driftline config: panel knob(s) ' +
+    fatal.join(',') + ' could not be made safe for the ' +
+    'engine runtime; it may refuse to load');
+}
+
 function sanitizePanelKnobs() {
-    // 面板 env 旋钮垃圾 dlopen 时 fatal:校验/归一/封顶,
-    // 垃圾 unset 明说(与文件头同口径)。
+    // 面板 env 旋钮 dlopen 时被 Go 运行时按 exec environ
+    // 解析,垃圾 fatal/天文 GOMAXPROCS 杀宿主:exec 字符串
+    // 原地改写安全拼写,live 校验/归一/封顶(与文件头同
+    // 口径 knobValue),垃圾退档并明说(hunt9 team07 P2-1)。
+    const fatal = [];
     for (const name of ['GOMEMLIMIT', 'GOGC', 'GOMAXPROCS']) {
         const raw = process.env[name] || '';
         if (!raw.trim()) continue;
         const knob = knobValue(name, raw);
+        if (!knobRuntimeSafe(name, raw, knob) &&
+            !rewriteExecEnviron(name, raw,
+                knobExecSafeSpelling(name, raw)))
+            fatal.push(name);
         if (knob === null) {
             console.log('Driftline config: ' + name + '=' +
                 JSON.stringify(raw) + ' in the panel ' +
                 'environment is not a valid value; ignoring it');
-            delete process.env[name];
+            if (!(name === 'GOMEMLIMIT' && raw.trim().length < 3))
+                delete process.env[name];
         } else process.env[name] = knob;
     }
+    if (fatal.length) knobReexec(fatal);
 }
 function applyDefaults() {
     sanitizePanelKnobs();
@@ -476,7 +561,8 @@ function tunnelRequested() {
     }
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
     if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
-    for (const name of ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN']) {
+    for (const name of ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN',
+            'PUBLIC_HOST', 'ARGO_DOMAIN']) {
         if (env(name)) return true;
     }
     // 构建自带的默认值，放在密封配置文件里。
@@ -486,7 +572,9 @@ function tunnelRequested() {
     }
     const bflag = (built.TUNNEL_ENABLE || '').toLowerCase();
     if (bflag) return ['1', 'true', 'yes', 'on'].includes(bflag);
-    return false;
+    // 存量别名凭据对（无控制台标记）与核心同口径认。
+    return ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN']
+        .some((n) => !!built[n]);
 }
 
 // 低内存专用档的上界。和 core.go 的 lowMemCeiling、app.py 的同名常量一致：
@@ -556,7 +644,10 @@ function parseLowMem(raw) {
     const text = String(raw || '').trim().toLowerCase();
     if (['1', 'true', 'on', 'yes', 'y'].includes(text)) return [true, true];
     if (['0', 'false', 'off', 'no', 'n'].includes(text)) return [false, true];
-    if (/^\d{1,9}$/.test(text) && parseInt(text, 10) > 0) return [true, true];
+    if (/^[+-]?\d+$/.test(text)) {
+        const n = BigInt(text);
+        if (n > 0n && n <= 9223372036854775807n) return [true, true];
+    }
     return [false, false];
 }
 
@@ -594,7 +685,8 @@ function tunnelForcedByEnv() {
     if (tunnelHardOff() || tunnelModeOff()) return false;
     const flag = (env('TUNNEL_ENABLE') || '').toLowerCase();
     if (flag) return ['1', 'true', 'yes', 'on'].includes(flag);
-    return ['TUNNEL_SECRET', 'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
+    return ['TUNNEL_SECRET', 'ARGO_AUTH', 'TUNNEL_TOKEN',
+        'PUBLIC_HOST', 'ARGO_DOMAIN'].some((n) => !!env(n));
 }
 
 // 把 低内存档交给核心，并记一行日志。
@@ -612,10 +704,12 @@ function applyLowMem() {
     // Node 宿主本身常驻就比 Python 大一截，V8 堆又没有上限：
     // 小内存上优先 Python 启动器，或给 V8 一个上限（不自动
     // re-exec，改启动命令是操作员的决定）。
-    const capMatch = /--max-old-space-size=(\d+)/
-        .exec(process.execArgv.join(' ') + ' ' +
-            (process.env.NODE_OPTIONS || ''));
-    if (!capMatch || +capMatch[1] > 64) {
+    const capMatches = [...(process.execArgv.join(' ') + ' ' +
+            (process.env.NODE_OPTIONS || ''))
+            .matchAll(/--max[-_]old[-_]space[-_]size=(\d+)/g)];
+    const capMatch = capMatches.length ?
+        capMatches[capMatches.length - 1] : null;
+    if (!capMatch || +capMatch[1] === 0 || +capMatch[1] > 64) {
         console.log('low-memory profile: Node host has no V8 heap cap; ' +
                     'prefer the Python launcher on small-memory machines, or set ' +
                     'NODE_OPTIONS=--max-old-space-size=32 ' +
@@ -1225,14 +1319,15 @@ function withQuietStdio(fn) {
     try {
         nullFd = openFn(os.devNull, O_WRONLY);
         if (nullFd < 0) return fn();
+        // 先 flush 再 dup2：缓冲输出不被冲进 devnull 丢失。
+        for (const stream of [process.stdout, process.stderr]) {
+            try { stream.flush && stream.flush(); } catch (e) { /* noop */ }
+        }
         for (const fd of [1, 2]) {
             const copy = dup(fd);
             if (copy < 0) continue;
             saved.push([fd, copy]);
             dup2(nullFd, fd);
-        }
-        for (const stream of [process.stdout, process.stderr]) {
-            try { stream.flush && stream.flush(); } catch (e) { /* noop */ }
         }
         return fn();
     } finally {
@@ -1917,26 +2012,22 @@ function adopt(name) {
     // 非空目录明说不删，旧名异形跳过。
     const dir = dataDir();
     const current = path.join(dir, diskName(name));
-    try {
-        const st = fs.statSync(current);
-        if (!st.isFile()) {
-            if (st.isDirectory()) {
-                try { fs.rmdirSync(current); } catch (e) {
-                    throw new Error(current +
-                        ' is a directory; remove it and restart');
-                }
-            } else {
-                fs.unlinkSync(current);
+    // 先 lstat：链接环/链接到目录/FIFO/断链只摘链接本身，
+    // stat 跟随会在环上抛 ELOOP 终局、不自愈。
+    let lst = null;
+    try { lst = fs.lstatSync(current); } catch (e) { /* 不存在 */ }
+    if (lst && lst.isSymbolicLink() && !isFileSync(current)) {
+        try { fs.unlinkSync(current); } catch (e) { /* 下载再报 */ }
+        lst = null;
+    }
+    if (lst && !lst.isFile()) {
+        if (lst.isDirectory()) {
+            try { fs.rmdirSync(current); } catch (e) {
+                throw new Error(current +
+                    ' is a directory; remove it and restart');
             }
-        }
-    } catch (e) {
-        if (e.code === 'ENOENT') {
-            try { fs.lstatSync(current); fs.unlinkSync(current); }
-            catch (err) { /* 不存在/断链已清 */ }
-        } else if (!/is a directory/.test(e.message)) {
-            throw e;
         } else {
-            throw e;
+            fs.unlinkSync(current);
         }
     }
     const dirs = [dir, ...cacheDirs().filter(
@@ -2349,16 +2440,19 @@ async function main() {
     // 先把文件顶部的那些常量写进环境，再让任何东西去读它。
     applyDefaults();
     applyConsoleRelaySettings();
-    try {
-        for (const n of fs.readdirSync(BASE)) {
-            if (n.includes('.part-')) {
-                const f = path.join(BASE, n);
+    for (const dir of new Set([BASE, dataDir()])) {
+        let names = [];
+        try { names = fs.readdirSync(dir); } catch (e) { continue; }
+        for (const n of names) {
+            if (!n.includes('.part-')) continue;
+            try {
+                const f = path.join(dir, n);
                 if (Date.now() - fs.statSync(f).mtimeMs > 3600000) {
                     fs.unlinkSync(f);
                 }
-            }
+            } catch (e) { /* 逐条跳过异形条目 */ }
         }
-    } catch (e) {}
+    }
 
     // 低内存专用档：必须在 moduleKey() / 下载决策之前定下来。
     applyLowMem();
@@ -2426,10 +2520,9 @@ async function main() {
     };
     const superseded = (gen) => state.down || gen !== state.gen;
     const packDigest = (p) => {
-        try {
-            return crypto.createHash('sha256')
-                .update(fs.readFileSync(p)).digest('hex');
-        } catch (e) { return ''; }
+        // 走 hashFileSync 普通文件守卫+分块：FIFO 不冻事件
+        // 循环，17MB 包不整份进内存。
+        try { return hashFileSync(p); } catch (e) { return ''; }
     };
     const scheduleRetry = (gen, failure) => {
         // classic 单例超时/cf_start 失败自重试 20/40/80s×3,
@@ -2472,17 +2565,28 @@ async function main() {
             discard(fetchName);
             failure = 'refused';
         } else if (!fetched) {
-            if (CLEAR_PACK_CACHE) {
-                console.log('Driftline optional asset pack download ' +
-                    'failed; continuing without it');
+            if (state.connectorLib && !superseded(gen)) {
+                // 包缺失/断网：内存缓存副本照常起（撤销不复用）。
+                connector = state.connectorLib;
+                console.log('Driftline connector pack unavailable; ' +
+                    'reusing cached connector copy');
+            } else {
+                if (CLEAR_PACK_CACHE) {
+                    console.log('Driftline optional asset pack download ' +
+                        'failed; continuing without it');
+                }
+                failure = 'download';
             }
-            failure = 'download';
         } else if (!superseded(gen)) {
             // 缓存句柄复用同一副本,禁止每 restart 新映射
             // (team06 P1);包 digest 变化才换副本并明说。
             const digest = packDigest(fetched);
-            if (state.connectorLib && digest &&
-                digest === state.connectorDigest) {
+            if (state.connectorLib &&
+                (!digest || digest === state.connectorDigest)) {
+                if (!digest) {
+                    console.log('Driftline connector pack unreadable; ' +
+                        'reusing cached connector copy');
+                }
                 connector = state.connectorLib;
             } else {
                 try {
@@ -2543,12 +2647,16 @@ async function main() {
         }
         if (connector) {
             const mine = connector;
+            const mineGen = gen;
             watchHost(connector, host, {
-                alive: () => state.connector === mine && !state.down,
+                // 代次验明：缓存副本同体，旧守护不得清新代。
+                alive: () => state.connector === mine &&
+                    mineGen === state.gen && !state.down,
                 onStopped: () => {
                     // 自死清理：cf_stop 清残留并清 connector，
                     // 否则 on 自救因 connector 非空直接返回。
-                    if (state.connector === mine) {
+                    if (mineGen === state.gen &&
+                            state.connector === mine) {
                         state.connector = null;
                         clearPublished();
                         process.env.LINK_FAIL = 'stopped';
@@ -2590,7 +2698,16 @@ async function main() {
             clearPublished();
             process.env.LINK_FAIL = 'off';
             // off 在途重新拉起:直调 cf_stop 闩锁(team06 P2-2)。
-            if (state.starting) cfStop(state.starting).catch(() => { });
+            // 迟到闩锁只打本代：新 on 换代次就放过继任者。
+            if (state.starting) {
+                const latchGen = state.gen;
+                const starting = state.starting;
+                Promise.resolve().then(() => {
+                    if (latchGen === state.gen) {
+                        cfStop(starting).catch(() => { });
+                    }
+                });
+            }
         }
         if (!state.worker) {
             state.worker = true;

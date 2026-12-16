@@ -690,12 +690,13 @@ func lowMemDrainLimit() int64 {
 // 操作员在文件头写 30MB 指的就是 30MiB 那一档）、off。
 // 返回 (字节数, 是否有效)；off 返回 (-1, true)，调用方
 // 以 SetMemoryLimit(MaxInt64) 落地。0/负数/垃圾无效。
-// 注意适用面：这套宽容语法只对 libc-only 值（classic
-// 文件头 setenv）成立，核心自己解析落地；面板 exec 值
-// 在 dlopen 时先被 Go 运行时按它自己的语法解析，30MB/
-// OFF/NaN 在任何核心代码运行前就 fatal 杀宿主，核心
-// 够不着——面板旋钮必须由启动器在 dlopen 前校验清洗
-// （hunt8 team07 P2-1，启动器面挂账）。
+// 注意适用面：这套宽容语法只对 libc-only 值成立，核心
+// 自己解析落地。面板 exec 值在 dlopen 时先被 Go 运行时
+// 按它自己的语法解析，30MB/OFF/NaN 会在任何核心代码
+// 运行前 fatal 杀宿主；启动器因此在 dlopen 前把 exec
+// environ 字符串原地改写成运行时安全拼写（hunt9 team07
+// P2-1：只 unsetenv 改 libc 块无效，运行时读的是 exec
+// 块），live 值保留归一/被拒原样供这里解析与退档。
 func parseGoMemLimit(raw string) (int64, bool) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "off" {

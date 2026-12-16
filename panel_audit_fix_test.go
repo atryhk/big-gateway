@@ -391,9 +391,13 @@ func TestAuditHeyingOfflineAndValidateTouched(t *testing.T) {
 	if s.tunnelRequested() {
 		t.Fatal("OFFLINE must beat TUNNEL_MODE=quick")
 	}
+	// hunt9 team05: the saved/derived switch stays visible
+	// under OFFLINE (form note says hard-off wins now, the
+	// switch applies when offline lifts); hiding it as 0
+	// made TUNNEL_MODE=quick latent and unclearable there.
 	for _, f := range adminFields("secret") {
-		if f.key == "TUNNEL_ENABLE" && s.adminFieldCurrent(f) != "0" {
-			t.Fatal("relay toggle displays on under OFFLINE hard-off")
+		if f.key == "TUNNEL_ENABLE" && s.adminFieldCurrent(f) != "1" {
+			t.Fatal("latent relay switch hidden under OFFLINE")
 		}
 	}
 	t.Setenv("OFFLINE_MODE", "")

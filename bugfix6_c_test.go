@@ -484,7 +484,9 @@ func TestBugfix6CUDPAliasAndRateFirst(t *testing.T) {
 	if s3.udpGameEnabled() {
 		t.Fatal("UDP_MASK=1 must silence")
 	}
-	// Bad-CRC flood spends the processing budget.
+	// Bad-CRC flood spends no processing/reply budget
+	// (hunt9 team04: classification precedes the budgets, so
+	// a forged-source flood cannot starve genuine packets).
 	udpGameLimiter.mu.Lock()
 	savedCounts, savedTotal, savedWindow :=
 		udpGameLimiter.counts, udpGameLimiter.total, udpGameLimiter.window
@@ -507,8 +509,8 @@ func TestBugfix6CUDPAliasAndRateFirst(t *testing.T) {
 		}
 	}
 	good := buildUDPGameRequest(udpGamePing, 2, []byte("12345678"), 64)
-	if reply := s.handleUDPGamePacket(good, addr); reply != nil {
-		t.Fatal("valid packet answered after processing budget spent on flood")
+	if reply := s.handleUDPGamePacket(good, addr); reply == nil {
+		t.Fatal("valid packet starved by bad-CRC flood budget spend")
 	}
 }
 

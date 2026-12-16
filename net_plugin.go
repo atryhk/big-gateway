@@ -169,25 +169,43 @@ func parseRelayWant(body string) (action, gen string) {
 // (case aside) are one digest and pass. Empty/blank entries
 // are skipped in either position (hunt8 team15 P3-5: empty
 // first used to pass, empty last used to refuse).
+//
+// Entries are judged one by one with exact keys, launcher
+// 口径 (hunt9 team15 P3-3/4/6): a malformed unrelated entry
+// (numeric name/digest, null, a string) is skipped instead
+// of poisoning the whole table into a sticky revocation,
+// case-variant keys ("Assets"/"Name"/"SHA256") are unknown
+// fields, and a whitespace-padded digest is NOT trimmed
+// into validity -- only blank entries are skipped, an
+// uppercase digest still folds to lower case.
 func manifestDigest(body []byte, name string) string {
-	var doc struct {
-		Assets []struct {
-			Name   string `json:"name"`
-			SHA256 string `json:"sha256"`
-		} `json:"assets"`
+	fields, ok := exactJSONFields(body)
+	if !ok {
+		return ""
 	}
-	if json.Unmarshal(body, &doc) != nil {
+	rawAssets, ok := fields["assets"]
+	if !ok {
+		return ""
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(rawAssets, &entries) != nil {
 		return ""
 	}
 	found := ""
-	for _, a := range doc.Assets {
-		if a.Name != name {
+	for _, rawEntry := range entries {
+		entry, ok := exactJSONFields(rawEntry)
+		if !ok {
 			continue
 		}
-		digest := strings.ToLower(strings.TrimSpace(a.SHA256))
-		if digest == "" {
+		entryName, ok := exactJSONString(entry, "name")
+		if !ok || entryName != name {
 			continue
 		}
+		rawDigest, ok := exactJSONString(entry, "sha256")
+		if !ok || strings.TrimSpace(rawDigest) == "" {
+			continue
+		}
+		digest := strings.ToLower(rawDigest)
 		if found != "" && digest != found {
 			return ""
 		}
@@ -328,9 +346,12 @@ type netManifestRecord struct {
 	// verified path when the current module cannot be
 	// fetched or the bytes served are the prev module
 	// (publish-window CDN skew); never on cached/expired
-	// fallback, and cleared by any revocation, so it cannot
-	// resurrect a revoked or floor-superseded module once
-	// that event has been seen.
+	// fallback, and cleared by any revocation. It lives
+	// exactly one hop (hunt9 team15 P2-1): a newer counter
+	// re-affirming Digest clears it, so prev cannot outlive
+	// the publish window into an indefinite rollback lane,
+	// and the fresh path re-checks the launcher floor
+	// before honouring it.
 	PrevDigest  string `json:"prev_digest,omitempty"`
 	PrevCounter int64  `json:"prev_counter,omitempty"`
 }
@@ -340,13 +361,88 @@ func (s *runtimeState) netManifestRecordPath() string {
 		"net-manifest-record.json")
 }
 
+// netManifestLatch is the in-process memory of a verified
+// manifest whose record could NOT be persisted (hunt9
+// team15 P2-2). If the record cannot be written (disk
+// full, read-only state dir, permission drift), the old
+// record stays on disk, and without the latch the next
+// attempt -- .sig/manifest blockage falling back, or a
+// replay once the directory is writable again --
+// resurrected a module whose revocation/counter advance
+// had already been verified. The latch only ever holds
+// signature-verified records, so trusting it in-process
+// is the same trust as the disk record;
+// loadNetManifestRecord merges the two (latched wins over
+// an older/conflicting disk record) and best-effort
+// re-persists it, so recovery heals the file and clears
+// the latch. A record that persisted fine is never
+// latched: the disk is its truth, and a stale latch would
+// outlive the state directory it belonged to.
+var (
+	netManifestLatchMu sync.Mutex
+	netManifestLatch   = map[string]netManifestRecord{}
+	// netManifestRecordStoreHook, when set, fails the record
+	// store: a fault-injection seam for tests (read-only
+	// directories do not stop a root test runner). Nil in
+	// production.
+	netManifestRecordStoreHook func() error
+)
+
+func (s *runtimeState) latchNetManifestRecord(rec netManifestRecord) {
+	path := s.netManifestRecordPath()
+	netManifestLatchMu.Lock()
+	defer netManifestLatchMu.Unlock()
+	if cur, ok := netManifestLatch[path]; !ok ||
+		rec.Counter >= cur.Counter {
+		netManifestLatch[path] = rec
+	}
+}
+
+// clearNetManifestLatch drops a latch the disk has caught
+// up with (counter at or past it): persisted state needs
+// no in-process shadow.
+func (s *runtimeState) clearNetManifestLatch(counter int64) {
+	path := s.netManifestRecordPath()
+	netManifestLatchMu.Lock()
+	defer netManifestLatchMu.Unlock()
+	if cur, ok := netManifestLatch[path]; ok &&
+		counter >= cur.Counter {
+		delete(netManifestLatch, path)
+	}
+}
+
 func (s *runtimeState) loadNetManifestRecord() (netManifestRecord, bool) {
+	disk, diskOK := s.loadNetManifestRecordDisk()
+	path := s.netManifestRecordPath()
+	netManifestLatchMu.Lock()
+	latched, latchOK := netManifestLatch[path]
+	netManifestLatchMu.Unlock()
+	if latchOK && (!diskOK || latched.Counter > disk.Counter ||
+		latched.Counter == disk.Counter &&
+			latched.BodySHA != disk.BodySHA) {
+		// Disk is behind (or holds conflicting equal-counter
+		// bytes): the verified-seen record wins, and a
+		// best-effort store heals the file once writable.
+		if s.storeNetManifestRecord(latched) == nil {
+			s.clearNetManifestLatch(latched.Counter)
+		}
+		return latched, true
+	}
+	if diskOK {
+		s.clearNetManifestLatch(disk.Counter)
+		return disk, true
+	}
+	return netManifestRecord{}, false
+}
+
+func (s *runtimeState) loadNetManifestRecordDisk() (netManifestRecord, bool) {
 	raw, err := os.ReadFile(s.netManifestRecordPath())
 	if err != nil {
 		return netManifestRecord{}, false
 	}
 	var rec netManifestRecord
 	if json.Unmarshal(raw, &rec) != nil || rec.Counter <= 0 ||
+		rec.Counter > maxEnvelopeCounter ||
 		!validSHA256Hex(rec.BodySHA) {
 		return netManifestRecord{}, false
 	}
@@ -372,6 +468,11 @@ func (s *runtimeState) loadNetManifestRecord() (netManifestRecord, bool) {
 // floor, and silently losing it reopens the replay window
 // on restart (hunt8 team15 P3-2), so callers fail closed.
 func (s *runtimeState) storeNetManifestRecord(rec netManifestRecord) error {
+	if netManifestRecordStoreHook != nil {
+		if err := netManifestRecordStoreHook(); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -420,14 +521,22 @@ func (s *runtimeState) storeNetManifestRecord(rec netManifestRecord) error {
 // exponent spelling the py launcher refuses must not yield
 // a counter here either.
 func manifestEnvelopeCounter(body []byte) (counter, expires int64) {
-	var env struct {
-		RollbackCounter envelopeInt64 `json:"rollback_counter"`
-		ExpiresAt       envelopeInt64 `json:"expires_at"`
-	}
-	if json.Unmarshal(body, &env) != nil {
+	fields, ok := exactJSONFields(body)
+	if !ok {
 		return 0, 0
 	}
-	return int64(env.RollbackCounter), int64(env.ExpiresAt)
+	// A present-but-malformed field voids both, the old
+	// whole-struct Unmarshal口径; an absent field is 0.
+	for _, key := range []string{"rollback_counter", "expires_at"} {
+		if _, present := fields[key]; present {
+			if _, valid := exactEnvelopeInt(fields, key); !valid {
+				return 0, 0
+			}
+		}
+	}
+	c, _ := exactEnvelopeInt(fields, "rollback_counter")
+	e, _ := exactEnvelopeInt(fields, "expires_at")
+	return int64(c), int64(e)
 }
 
 // checkVerifiedManifest applies the counter gate for a
@@ -439,7 +548,7 @@ func manifestEnvelopeCounter(body []byte) (counter, expires int64) {
 // without a matching index hash, or when the record cannot
 // be persisted (fail closed, with an operator warning).
 func (s *runtimeState) checkVerifiedManifest(body []byte, counter int64, asset, digest string) bool {
-	if counter <= 0 {
+	if counter <= 0 || counter > maxEnvelopeCounter {
 		return false
 	}
 	revoked := !validSHA256Hex(digest)
@@ -477,17 +586,28 @@ func (s *runtimeState) checkVerifiedManifest(body []byte, counter int64, asset, 
 		case counter > prev.Counter && prev.Digest != digest:
 			rec.PrevDigest = prev.Digest
 			rec.PrevCounter = prev.Counter
-		case prev.PrevDigest != "":
-			// Same digest at a newer counter, or the same
-			// manifest re-verified: keep the older prev.
+		case counter == prev.Counter && prev.PrevDigest != "":
+			// The same manifest re-verified (equal counter
+			// passed the byte-equality gate above): still
+			// the same publish window, keep prev. A newer
+			// counter re-affirming the same digest falls
+			// through and clears it -- prev lives one hop,
+			// never across re-affirmations (hunt9 P2-1).
 			rec.PrevDigest = prev.PrevDigest
 			rec.PrevCounter = prev.PrevCounter
 		}
 	}
 	if err := s.storeNetManifestRecord(rec); err != nil {
+		// Latch the unpersisted verified state (hunt9
+		// P2-2): fallback and replay gates honour it for
+		// the rest of the process instead of reopening on
+		// the next attempt, and load heals the file once
+		// the directory is writable again.
+		s.latchNetManifestRecord(rec)
 		operatorWarnf("verified manifest counter %d could not be recorded (%v); refusing the module download rather than reopening the replay window", counter, err)
 		return false
 	}
+	s.clearNetManifestLatch(rec.Counter)
 	return true
 }
 
@@ -541,7 +661,12 @@ func (s *runtimeState) launcherCounterFloor() (int64, string) {
 				}
 				var n int64
 				if json.Unmarshal(v, &n) == nil {
-					if n > 0 {
+					// Past the safe-integer domain is poison,
+					// not a floor (hunt9 P3-5): no envelope
+					// counter can ever reach it, honouring it
+					// bricks the segment forever. Skip to the
+					// next spelling like any junk key.
+					if n > 0 && n <= maxEnvelopeCounter {
 						counter = n
 						break
 					}
@@ -561,7 +686,8 @@ func (s *runtimeState) launcherCounterFloor() (int64, string) {
 					}
 				}
 				if digits {
-					if parsed, err := strconv.ParseInt(str, 10, 64); err == nil && parsed > 0 {
+					if parsed, err := strconv.ParseInt(str, 10, 64); err == nil &&
+						parsed > 0 && parsed <= maxEnvelopeCounter {
 						counter = parsed
 						break
 					}
@@ -636,16 +762,17 @@ func (s *runtimeState) cachedManifestDigest(asset string) (string, bool) {
 	return rec.Digest, true
 }
 
-// expiredVerifiedManifest reports whether body is byte-for-
-// byte the manifest verified before, now past its expiry:
-// reusing its digest is the symmetric counterpart of the
-// launcher index cache, without trusting any new bytes.
-// Revoked and below-floor records never fall back.
-func (s *runtimeState) expiredVerifiedManifest(body []byte, asset string) (string, bool) {
-	_, expires := manifestEnvelopeCounter(body)
-	if expires <= 0 || time.Now().Unix() <= expires {
-		return "", false
-	}
+// recordedVerifiedManifest reports whether body is byte-for-
+// byte the manifest verified before: reusing its recorded
+// digest trusts no new bytes, whatever made verification of
+// this copy fail (expiry, or a corrupt/misaligned .sig over
+// the same bytes -- hunt9 team15 P3-1: blocking .sig could
+// only freeze, but a garbage .sig hard-refused, so CDN
+// publish-window skew killed the node instead of freezing
+// it). Revoked and below-floor records never fall back, and
+// new bytes with a bad signature still hard-refuse: this is
+// freeze-at-verified, never trust-the-new.
+func (s *runtimeState) recordedVerifiedManifest(body []byte, asset string) (string, bool) {
 	rec, ok := s.loadNetManifestRecord()
 	if !ok || rec.Asset != asset || !s.netRecordUsableForFallback(rec) {
 		return "", false
@@ -655,6 +782,17 @@ func (s *runtimeState) expiredVerifiedManifest(body []byte, asset string) (strin
 		return "", false
 	}
 	return rec.Digest, true
+}
+
+// expiredVerifiedManifest is recordedVerifiedManifest for a
+// body now past its expiry: the symmetric counterpart of
+// the launcher index cache.
+func (s *runtimeState) expiredVerifiedManifest(body []byte, asset string) (string, bool) {
+	_, expires := manifestEnvelopeCounter(body)
+	if expires <= 0 || time.Now().Unix() <= expires {
+		return "", false
+	}
+	return s.recordedVerifiedManifest(body, asset)
 }
 
 // openNetPluginStream fetches net-{arch}.so as a stream plus the
@@ -736,7 +874,11 @@ func (s *runtimeState) openNetPluginStreamPrev() (io.ReadCloser, string, string,
 			return nil, "", "", "download"
 		}
 		if !verifyManifest(body, sig) {
-			if digest, ok := s.expiredVerifiedManifest(body, name); ok {
+			// Exact bytes verified before (expired, or a
+			// corrupt/misaligned .sig over them): freeze at
+			// the recorded digest. New bytes failing
+			// verification still hard-refuse below.
+			if digest, ok := s.recordedVerifiedManifest(body, name); ok {
 				stream, want, reason := s.openNetModuleStream(base, name, digest)
 				return stream, want, "", reason
 			}
@@ -782,14 +924,33 @@ func (s *runtimeState) openFreshNetModuleStream(base, name, want string) (io.Rea
 	if rec, ok := s.loadNetManifestRecord(); ok &&
 		rec.Asset == name && !rec.Revoked && rec.Digest == want {
 		prev = rec.PrevDigest
+		// Re-check the cross-segment floor before honouring
+		// prev (hunt9 P2-1): a floor past the recorded
+		// counter (or at it, for different bytes) means a
+		// newer manifest has been seen since prev was
+		// minted, and prev must not outlive that event. A
+		// floor AT the recorded counter with matching bytes
+		// is this very manifest co-verified by the launcher
+		// and does not kill the one hop.
+		if prev != "" {
+			if floor, floorSHA := s.launcherCounterFloor(); floor > rec.Counter ||
+				floor == rec.Counter && floorSHA != rec.BodySHA {
+				prev = ""
+			}
+		}
 	}
 	stream, got, reason := s.openNetModuleStream(base, name, want)
 	if stream != nil {
 		return stream, got, prev, ""
 	}
 	if prev != "" {
-		if stream, got, _ := s.openNetModuleStream(base, name, prev); stream != nil {
-			return stream, got, "", ""
+		if stream, _, _ := s.openNetModuleStream(base, name, prev); stream != nil {
+			// Dual expectation (hunt9 P3-2): the retry may
+			// serve prev bytes or, skew healed, fresh bytes;
+			// the load boundary must accept either. Prev is
+			// the primary want (the retry was issued for it),
+			// fresh rides the alternate slot.
+			return stream, prev, want, ""
 		}
 	}
 	return nil, "", "", reason
@@ -960,12 +1121,26 @@ func (m *netManager) apply(action string) {
 	}
 }
 
+// reachStopped reports the core rt1 latch, nil-safe for
+// test managers built without a runtime.
+func (m *netManager) reachStopped() bool {
+	return m.s != nil && m.s.reachStopped()
+}
+
 func (m *netManager) beginApply(action string) func() {
 	switch action {
 	case "on", "off", "restart":
 	default:
 		// An unknown action must not bump intentSeq: that
 		// killed an in-flight start for a typo in the file.
+		return nil
+	}
+	if action != "off" && m.reachStopped() {
+		// rt1 latched but this manager's shutdown has not
+		// run yet (watcher select double-ready picked the
+		// tick, hunt9 team19 P2-2): m.stopped alone would
+		// let the on/restart through and resurrect the
+		// connector behind the stopped core.
 		return nil
 	}
 	m.applyMu.Lock()
@@ -1099,7 +1274,7 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	// Superseded before we even began (watcher work can run
 	// out of order): do not download or start at all.
 	m.applyMu.Lock()
-	current := seq == m.intentSeq && !m.stopped
+	current := seq == m.intentSeq && !m.stopped && !m.reachStopped()
 	// A newer run already starting/running owns the plugin:
 	// this superseded work's captured stop obligation must
 	// not kill the new connector (乱序 work 误杀). It becomes
@@ -1173,10 +1348,10 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 		}
 		m.loadMu.Unlock()
 	}
-	// Re-check before cf_start: an off that landed during
-	// the download must not see a connector start at all.
+	// Re-check before cf_start: an off (or rt1) that landed
+	// during the download must not see a connector start.
 	m.applyMu.Lock()
-	current = seq == m.intentSeq && !m.stopped
+	current = seq == m.intentSeq && !m.stopped && !m.reachStopped()
 	m.applyMu.Unlock()
 	if !current {
 		m.startMu.Unlock()
@@ -1191,7 +1366,7 @@ func (m *netManager) runStart(seq uint64, plugin netPlugin, needStop bool) {
 	if m.startSeq == seq {
 		m.starting = false
 	}
-	if seq != m.intentSeq || m.stopped {
+	if seq != m.intentSeq || m.stopped || m.reachStopped() {
 		// Superseded while starting: the newer intent
 		// (off, restart, shutdown) owns the state. Stop
 		// a connector this stale start just brought up
@@ -1646,10 +1821,19 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 			// must not resurrect the connector behind
 			// it. Any apply that already landed wins;
 			// the boot decision must also still hold.
+			// rt1 may have landed while this goroutine was
+			// staggered/unscheduled, before the manager's
+			// shutdown ran (hunt9 team19 P2-2): a closed
+			// stopCh or set latch vetoes the initial on.
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
 			m.applyMu.Lock()
 			already := m.intentSeq > 0 || m.stopped
 			m.applyMu.Unlock()
-			if already || !s.connectorInitialStart() {
+			if already || s.reachStopped() || !s.connectorInitialStart() {
 				return
 			}
 			if body, err := os.ReadFile(s.relayWantPath()); err == nil {
@@ -1684,6 +1868,15 @@ func (s *runtimeState) netPluginManager(stopCh <-chan struct{}) {
 			m.shutdown()
 			return
 		case <-ticker.C:
+			// Double-ready select may pick the tick after
+			// rt1 closed stopCh (hunt9 team19 P2-2):
+			// shutdown wins over a queued relay.want.
+			select {
+			case <-stopCh:
+				m.shutdown()
+				return
+			default:
+			}
 			body, err := os.ReadFile(path)
 			if err != nil {
 				continue

@@ -116,6 +116,24 @@ def _glob_body(pattern):
         elif char == "?":
             out.append(r"[^/]")
             i += 1
+        elif char == "[":
+            # 字符类（hunt9 第14队 P2-8）：旧版把 [ 转义成
+            # 字面，config[0-9].json 在 GitHub 真触发、
+            # 新鲜度却判不触发，旧 run 降级发布。minimatch
+            # [!...] 与 [^...] 同为否定，类内不跨 /。
+            end = pattern.find("]", i + 1)
+            if end > i + 1:
+                body = pattern[i + 1:end]
+                negated = body.startswith(("!", "^"))
+                if negated:
+                    body = body[1:]
+                body = body.replace("\\", "\\\\")
+                out.append("[%s%s]" % ("^/" if negated else "",
+                                       body))
+                i = end + 1
+            else:
+                out.append(re.escape(char))
+                i += 1
         elif char == "+" and out:
             out.append("+")
             i += 1
@@ -125,22 +143,36 @@ def _glob_body(pattern):
     return "".join(out) + r"\Z"
 
 
+def _expand_braces(pattern):
+    """minimatch 花括号交替 {a,b} 展开（无嵌套时）。"""
+    match = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
+    if not match:
+        return [pattern]
+    expanded = []
+    for alt in match.group(1).split(","):
+        expanded += _expand_braces(
+            pattern[:match.start()] + alt + pattern[match.end():])
+    return expanded
+
+
 def _matches(patterns, path):
     """GitHub paths 语义子集（与 check_workflow_paths 同口径）。"""
     result = None
     for raw in patterns:
         negated = raw.startswith("!")
         pattern = raw[1:] if negated else raw
-        if "/" not in pattern:
-            body = r"(?:^|.*/)" + _glob_body(pattern)
-        else:
-            body = _glob_body(pattern)
-        if re.match(body, path):
-            result = not negated
+        for expanded in _expand_braces(pattern):
+            if "/" not in expanded:
+                body = r"(?:^|.*/)" + _glob_body(expanded)
+            else:
+                body = _glob_body(expanded)
+            if re.match(body, path):
+                result = not negated
     return bool(result)
 
 
-def decide(sha, head, compare_status, changed_files, patterns):
+def decide(sha, head, compare_status, changed_files, patterns,
+           raw_count=None):
     """(fresh, reason) 纯判定，自测钉住。"""
     if not sha or not head:
         return False, "missing sha/head"
@@ -153,7 +185,11 @@ def decide(sha, head, compare_status, changed_files, patterns):
     if compare_status not in ("ahead", "identical"):
         # diverged/behind/未知：本 run 不在分支历史前进线上。
         return False, "compare status %s" % compare_status
-    if changed_files is None or len(changed_files) >= 300:
+    # 截断按 compare 原始条目数判：rename 双名展开后 150 条
+    # 变 300 名，旧版误判截断跳过发布（hunt9 第14队 P3-6）。
+    if changed_files is None or (
+            raw_count if raw_count is not None
+            else len(changed_files)) >= 300:
         return False, "compare file list truncated/unknown"
     if any(not f for f in changed_files):
         # 空文件名条目无法判定是否触发，fail-closed（旧版按
@@ -216,7 +252,8 @@ def main(argv):
             files = changed_files(compare)
             fresh, reason = decide(
                 sha, head, compare.get("status", ""), files,
-                load_patterns(workflow))
+                load_patterns(workflow),
+                raw_count=len(compare.get("files") or []))
     except Exception as exc:  # 查不清 fail-closed 跳过发布
         fresh, reason = False, "freshness check failed: %s" % (
             type(exc).__name__)

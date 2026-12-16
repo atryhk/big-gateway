@@ -16,9 +16,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 func extractArenaAssets(page string) (shell, css, js string) {
@@ -96,7 +98,15 @@ func materializeArenaAssets(baseDir string) {
 	}
 	dir := filepath.Join(baseDir, "assets")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		consoleLogPush("[warn] 资源目录创建失败，磁盘清单可能与服务不一致：" + err.Error())
 		return
+	}
+	writeFailures := 0
+	var writeFailMu sync.Mutex
+	noteWriteFailure := func() {
+		writeFailMu.Lock()
+		writeFailures++
+		writeFailMu.Unlock()
 	}
 	files := map[string][]byte{
 		"arena.css": arenaCSSBytes, "arena.js": arenaJSBytes,
@@ -106,15 +116,27 @@ func materializeArenaAssets(baseDir string) {
 	write := func(name string, body []byte) {
 		path := filepath.Join(dir, name)
 		_ = os.MkdirAll(filepath.Dir(path), 0o755)
-		// Bounded compare: stat size first, then read at most
-		// the served length. The old whole-file ReadFile read
-		// a pre-placed oversized asset into memory whole.
-		if st, err := os.Stat(path); err == nil &&
+		// Bounded compare: Lstat size first, then read at
+		// most the served length. The old whole-file
+		// ReadFile read a pre-placed oversized asset into
+		// memory whole, and a plain Stat+Open followed a
+		// symlink and could wedge on a FIFO swapped in
+		// after the stat -- the same guard galleryDiskCurrent
+		// already had, now on this write path too.
+		if st, err := os.Lstat(path); err == nil &&
 			st.Mode().IsRegular() && st.Size() == int64(len(body)) {
-			if f, err := os.Open(path); err == nil {
-				cur, rerr := io.ReadAll(
-					io.LimitReader(f, int64(len(body))+1))
-				_ = f.Close()
+			if f, err := os.OpenFile(path,
+				os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+				cur, rerr := func() ([]byte, error) {
+					defer f.Close()
+					if fst, ferr := f.Stat(); ferr != nil ||
+						!fst.Mode().IsRegular() ||
+						fst.Size() != int64(len(body)) {
+						return nil, ferr
+					}
+					return io.ReadAll(io.LimitReader(f,
+						int64(len(body))+1))
+				}()
 				if rerr == nil && bytes.Equal(cur, body) {
 					return
 				}
@@ -126,6 +148,7 @@ func materializeArenaAssets(baseDir string) {
 		tmp, err := os.CreateTemp(filepath.Dir(path),
 			"."+filepath.Base(path)+".tmp-*")
 		if err != nil {
+			noteWriteFailure()
 			return
 		}
 		tmpName := tmp.Name()
@@ -138,6 +161,7 @@ func materializeArenaAssets(baseDir string) {
 		}
 		if werr != nil || os.Rename(tmpName, path) != nil {
 			_ = os.Remove(tmpName)
+			noteWriteFailure()
 		}
 	}
 	for name, body := range files {
@@ -169,14 +193,34 @@ func materializeArenaAssets(baseDir string) {
 	// empty directory squatting on a slug path is cleared
 	// so the write below can land.
 	galleryDir := filepath.Join(dir, "gallery")
-	if entries, err := os.ReadDir(galleryDir); err == nil {
+	// A symlinked assets/ or assets/gallery/ is written
+	// to (a deliberate mount) but never cleaned out:
+	// unknown .png files there belong to whoever the
+	// link points at, and boot used to delete them all.
+	linkedDir := false
+	for _, d := range []string{dir, galleryDir} {
+		if st, err := os.Lstat(d); err == nil &&
+			st.Mode()&os.ModeSymlink != 0 {
+			linkedDir = true
+		}
+	}
+	if entries, err := os.ReadDir(galleryDir); err == nil &&
+		!linkedDir {
 		for _, e := range entries {
 			name := e.Name()
 			slug := strings.TrimSuffix(name, ".png")
 			_, known := galleryExpectedSHA256[slug]
 			switch {
-			case strings.HasPrefix(name, ".") &&
-				strings.Contains(name, ".tmp-"):
+			case !e.IsDir() &&
+				(strings.Contains(name, ".png.tmp-") ||
+					(strings.HasPrefix(name, ".") &&
+						strings.Contains(name, ".tmp-"))):
+				// Both temp spellings: the engine's
+				// dot-prefixed .slug.png.tmp-* and the
+				// launcher/retired slug.png.tmp-*
+				// (no dot prefix), whose rename-failure
+				// leaks used to accumulate forever
+				// because cleanup never matched them.
 				_ = os.Remove(filepath.Join(galleryDir, name))
 			case strings.HasSuffix(name, ".png") && !known &&
 				!e.IsDir():
@@ -219,6 +263,14 @@ func materializeArenaAssets(baseDir string) {
 		}(slug)
 	}
 	wg.Wait()
+	if writeFailures > 0 {
+		// Silent missing pictures used to leave the disk
+		// listing disagreeing with the served library
+		// with no trace; one summary line per run.
+		consoleLogPush("[warn] 资源落盘失败 " +
+			strconv.Itoa(writeFailures) +
+			" 个文件，磁盘清单可能与服务不一致")
+	}
 }
 
 // Lobby assets shared byte-for-byte with the launcher fallback

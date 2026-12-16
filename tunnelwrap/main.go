@@ -275,11 +275,15 @@ func tunnelTransitionCap(raw, tier string, limit int64) (memLimit int64, procs i
 //	knobLeave  a valid exec-time value, already applied by
 //	           the runtime at dlopen: leave it alone.
 //
-// A garbage exec-time GOMEMLIMIT never reaches here (the
-// runtime fatals at dlopen -- only the launcher can sanitize
-// panel knobs before mapping, hunt8 team07 P2-1); garbage
-// GOGC/GOMAXPROCS exec values are silently ignored by the
-// runtime, so they land in knobTier and get the default/tier.
+// A garbage exec-time GOMEMLIMIT never reaches here: the
+// launcher rewrites the exec-time environ string in place
+// to a runtime-safe spelling before mapping (hunt9 team07
+// P2-1: libc unsetenv alone left the exec block the Go
+// runtime actually reads untouched, and dlopen still
+// fatalled). The live value keeps the operator's intent
+// (normalised, or the rejected spelling for the tier/clear
+// branches below); garbage GOGC/GOMAXPROCS exec values are
+// likewise rewritten, so they land in knobTier here.
 const (
 	knobTier = iota
 	knobApply
@@ -604,6 +608,16 @@ func tunnelProtocol() string {
 	return "http2"
 }
 
+// appliedUpstreamProxy is the value applyUpstreamProxy last
+// published into the standard proxy variables, so a later
+// cf_start can refresh its own publish when the console
+// changes UPSTREAM_PROXY (hunt9 team06 P3-7: init-only
+// translation + an adopt fingerprint without the proxy
+// swallowed the change until process restart). A variable
+// the operator set themselves is never overwritten: only
+// empty slots and our own previous publish are updated.
+var appliedUpstreamProxy string
+
 // applyUpstreamProxy translates the one documented knob into the three standard
 // variables the connector reads. Anything already set wins.
 func applyUpstreamProxy() {
@@ -615,10 +629,12 @@ func applyUpstreamProxy() {
 		"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
 		"https_proxy", "http_proxy", "all_proxy",
 	} {
-		if getenvAny(key) == "" {
+		if cur := getenvAny(key); cur == "" ||
+			(appliedUpstreamProxy != "" && cur == appliedUpstreamProxy) {
 			_ = envSet(key, proxy)
 		}
 	}
+	appliedUpstreamProxy = proxy
 }
 
 // registerBuildInfoOnce registers the build_info gauge with Prometheus
@@ -699,8 +715,23 @@ func start(localURL string) int {
 	if token == "" && strings.HasSuffix(domainFP, ".trycloudflare.com") {
 		domainFP = ""
 	}
-	fpSum := sha256.Sum256([]byte(token + "\x00" + domainFP + "\x00" + proto + "\x00" + localURL))
+	// The fingerprint covers every input a restart must
+	// pick up: token/domain/proto/url plus the upstream
+	// proxy and the low-memory decision. Without the last
+	// two, a console change to either was adopted away and
+	// the cached copy kept the init-time caps/proxy until
+	// process restart (hunt9 team06 P3-7).
+	proxyFP := firstEnv("UPSTREAM_PROXY", "TUNNEL_PROXY")
+	lowMemFP := getenvLive("LOW_MEM") + "/" + getenvLive("RESOURCE_TIER")
+	fpSum := sha256.Sum256([]byte(token + "\x00" + domainFP + "\x00" + proto + "\x00" + localURL +
+		"\x00" + proxyFP + "\x00" + lowMemFP))
 	fingerprint := hex.EncodeToString(fpSum[:])
+	// Refresh this runtime's caps/proxy for the current
+	// decision on every start, not only at dlopen init:
+	// the cached-copy form reuses this runtime across
+	// console changes.
+	tuneLowMemRuntime()
+	applyUpstreamProxy()
 
 	mu.Lock()
 	startSeq++
@@ -972,6 +1003,30 @@ func start(localURL string) int {
 		}
 	}()
 
+	// Final latch re-check before launch (hunt9 team06
+	// P3-6): a cf_stop that landed after the singleton
+	// check -- during redirect/tunnel.Init -- closed quit
+	// and bumped gen; launching anyway reported success for
+	// a connector already told to die. Roll back instead;
+	// connectorExited's gen-tagged cleanup is mirrored
+	// here because the goroutine never runs.
+	if stopLatched() {
+		closeQuit(quitCh)
+		mu.Lock()
+		current := gen == myGen
+		if current {
+			running = false
+			quit = nil
+			if done == myDone {
+				done = nil
+			}
+		}
+		mu.Unlock()
+		restoreStdioIfGen(myGen)
+		releaseConnectorSingleton(myGen)
+		close(myDone)
+		return 1
+	}
 	go func() {
 		defer close(myDone)
 		runConnectorApp(app, args, quitCh)
@@ -1259,6 +1314,7 @@ func redirectStdioToPipeFull(myGen int) (func(), bool) {
 	// to. Registered before the drain starts so no early line is lost.
 	consoleMu.Lock()
 	consoleFd = -1
+	consoleGen = myGen
 	for _, sv := range kept {
 		if sv.fd == 1 {
 			consoleFd = sv.dup
@@ -1280,6 +1336,7 @@ func redirectStdioToPipeFull(myGen int) (func(), bool) {
 		// drain() can never write to a closed or reused descriptor.
 		consoleMu.Lock()
 		consoleFd = -1
+		consoleGen = 0
 		consoleMu.Unlock()
 		for _, s := range kept {
 			_ = unix.Dup2(s.dup, s.fd)
@@ -1365,8 +1422,13 @@ var (
 	// consoleMu serialises forwarding against redirect/restore, so a
 	// line is never written to a descriptor that is being closed or
 	// has already been reused for something else.
-	consoleMu     sync.Mutex
-	consoleFd     = -1 // saved original stdout, while fd 1 is the pipe
+	consoleMu sync.Mutex
+	consoleFd = -1 // saved original stdout, while fd 1 is the pipe
+	// consoleGen is the connector generation that saved
+	// consoleFd; a stale drain must not forward its buffered
+	// lines into a newer generation's console (hunt9
+	// team06 P3-8).
+	consoleGen    int
 	consoleWindow time.Time
 	consoleCount  int
 )
@@ -1377,12 +1439,20 @@ var (
 // log line. Errors are ignored: a console that cannot be written is
 // not a reason to stall the drain and fill the pipe.
 func forwardDriftlineLine(line string) {
+	forwardDriftlineLineGen(line, 0)
+}
+
+// forwardDriftlineLineGen is forwardDriftlineLine scoped to
+// the drain's generation: gen 0 is the unscoped test shape;
+// a real drain forwards only while its generation still owns
+// the saved console descriptor.
+func forwardDriftlineLineGen(line string, gen int) {
 	if len(line) > 256 || !driftlineLinePattern.MatchString(line) {
 		return
 	}
 	consoleMu.Lock()
 	defer consoleMu.Unlock()
-	if consoleFd < 0 {
+	if consoleFd < 0 || (gen != 0 && consoleGen != gen) {
 		return
 	}
 	now := time.Now()
@@ -1644,7 +1714,7 @@ func drain(pipeR *os.File, myGen int) {
 					seg, data = data[:idx], data[idx+1:]
 					if !overflow && len(line)+len(seg) <= lineCap {
 						line = append(line, seg...)
-						forwardDriftlineLine(strings.TrimRight(string(line), "\r"))
+						forwardDriftlineLineGen(strings.TrimRight(string(line), "\r"), myGen)
 					}
 					line, overflow = line[:0], false
 					continue
@@ -1910,29 +1980,95 @@ func armAsyncRestore(doneCh chan struct{}, gen int) {
 	}
 }
 
+// acquireConnectorSingletonProbe flocks the singleton
+// without re-tagging an existing hold of this copy: the
+// residual-restore path used to acquire with sentinel gen
+// -1, which overwrote a live start's singletonGen and then
+// released the flock under its running connector (hunt9
+// team06 P2-1). probeHeld=true means this call took a fresh
+// hold (tagged -1) and the caller must release it; an
+// already-held lock keeps its generation untouched.
+// ok=false means another copy holds the connector.
+func acquireConnectorSingletonProbe() (ok, probeHeld bool) {
+	fd, haveFd := connectorSingletonFd()
+	if !haveFd {
+		return true, false // degraded, as in acquire
+	}
+	singletonMu.Lock()
+	already := singletonHeld
+	singletonMu.Unlock()
+	if already {
+		// Our own hold (residual or live): same-fd flock
+		// would succeed trivially and proves nothing about
+		// this copy's connector; the caller's mu/stdioMu
+		// re-check is the guard. Do not re-tag.
+		return true, false
+	}
+	err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		singletonMu.Lock()
+		singletonHeld = true
+		singletonGen = -1
+		singletonMu.Unlock()
+		return true, true
+	}
+	if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
+		noteSingletonDegraded(err)
+		return true, false // degraded, see acquire
+	}
+	return false, false
+}
+
 // restoreResidualStdio restores a leftover redirect whose
 // generation no longer matches the current gen, but only
-// when no other copy holds the singleton: restoring our
-// saved descriptors over another copy's live redirect
-// would put its connector output on the console. Acquiring
-// the flock (same-fd re-entry succeeds for our own hold)
-// proves no other copy is mid-connector; the sentinel gen
-// -1 cannot collide with a real generation.
+// when no connector of this copy is running or starting
+// and no other copy holds the singleton. The old shape
+// proved only the cross-copy half (same-fd flock re-entry
+// always succeeds) and restored unconditionally: a cf_stop
+// already-tail racing a fresh cf_start restored the live
+// connector's fd 1/2 to the real console, orphaned its
+// registration capture, and unlocked the singleton under
+// it (hunt9 team06 P2-1). Now the residual generation is
+// captured first, and the restore happens under mu+stdioMu
+// after re-checking that nothing claimed the descriptors
+// meanwhile -- a start either claimed before the re-check
+// (running/startInFlight/g_stdioGen moved: abort, leaving
+// its redirect and singleton tag untouched) or claims
+// after the restore (mu held across it).
 func restoreResidualStdio() {
+	mu.Lock()
+	busy := running || startInFlight > 0
+	mu.Unlock()
+	if busy {
+		return
+	}
 	stdioMu.Lock()
+	residualGen := g_stdioGen
 	hasResidual := g_restoreStdio != nil
 	stdioMu.Unlock()
 	if !hasResidual {
 		return
 	}
-	if !acquireConnectorSingleton(-1, time.Now(),
-		func() bool { return false }) {
+	ok, probeHeld := acquireConnectorSingletonProbe()
+	if !ok {
 		return // another copy owns the connector now
 	}
+	mu.Lock()
 	stdioMu.Lock()
+	if running || startInFlight > 0 || g_stdioGen != residualGen {
+		stdioMu.Unlock()
+		mu.Unlock()
+		if probeHeld {
+			releaseConnectorSingleton(-1)
+		}
+		return
+	}
 	restoreStdioLocked()
 	stdioMu.Unlock()
-	releaseConnectorSingleton(-1)
+	mu.Unlock()
+	if probeHeld {
+		releaseConnectorSingleton(-1)
+	}
 }
 
 func cfStopWaitFor(doneCh chan struct{}, oldGen int, timeout time.Duration) int {

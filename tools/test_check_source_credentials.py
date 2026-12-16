@@ -270,3 +270,104 @@ class Hunt8ShapesTest(unittest.TestCase):
         self.assertIn("secret-env-literal", self.cats(
             "tools/test_check_source_credentials.py",
             "EDGE_" + "TOKEN=abcdefghijklmnop1234\n"))
+
+
+class Hunt9CredentialsTest(unittest.TestCase):
+    """hunt9 第20队 P2-1/2/3：别名名/带符号短口令/裸凭据包。"""
+
+    def cats(self, rel, text):
+        return {cat for cat, _n in scan_text(rel, text)}
+
+    def test_alias_names(self):
+        long_value = "A1" * 21
+        for name in ("SUB_TOKEN", "ARGO_AUTH", "TUNNEL_TOKEN",
+                     "HY2_OBFS_PWD", "SUB_PATH_RANDOM",
+                     "HONEYPOT_TOKEN", "ACCESS_TOKEN_PREV"):
+            self.assertIn("secret-env-literal", self.cats(
+                "README.md", "%s: %s\n" % (name, long_value)),
+                name)
+        self.assertIn("uuid-literal", self.cats(
+            "README.md",
+            "UID: 123e4567-e89b-42d3-a456-426614174001\n"))
+        # WS_GUID 是 WebSocket 常量，不是身份凭据。
+        self.assertNotIn("uuid-literal", self.cats(
+            "retired_node.go",
+            "const WS_GUID = "
+            "'258EAFA5-E914-47DA-95CA-C5AB0DC85B11';\n"))
+
+    def test_alias_table_reconciles_with_core(self):
+        # 扫描名表与 core.go envAliases 秘密项对账，防漂移。
+        import os
+        import re
+        from tools.check_source_credentials import (
+            SECRET_ENV_NAMES)
+        root = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        with open(os.path.join(root, "core.go"),
+                  encoding="utf-8") as fh:
+            core = fh.read()
+        block = re.search(r"var envAliases = map\[string\]"
+                          r"\[\]string\{(.*?)\n\}", core, re.S)
+        self.assertIsNotNone(block)
+        secret_canonical = {"TUNNEL_SECRET", "ACCESS_TOKEN",
+                            "API_PATH_SEED", "NOTIFY_TOKEN",
+                            "UDP_MASK_KEY"}
+        for canonical, aliases in re.findall(
+                r'"([A-Z_]+)":\s*\{([^}]*)\}', block.group(1)):
+            if canonical in secret_canonical:
+                self.assertIn(canonical, SECRET_ENV_NAMES)
+                for alias in re.findall(r'"([A-Z_]+)"', aliases):
+                    self.assertIn(alias, SECRET_ENV_NAMES, alias)
+
+    def test_symbol_and_short_passwords(self):
+        for text in ("ADMIN_" + "PASSWORD: P@ssw0rd!2026xyz"
+                     "ABCDE12345\n",
+                     "ADMIN_" + "PASSWORD: Abcd1234efgh\n",
+                     'ADMIN_' + 'PASSWORD: "P@ss' + 'w0rd!2026"\n',
+                     "ACCESS_TOKEN: Ab3Ab3Ab3Ab3Ab3Ab3\n",
+                     "HY2_PASSWORD: Ab3Ab3Ab3Ab3Ab3Ab3\n"):
+            self.assertIn("secret-env-literal",
+                          self.cats("README.md", text), text)
+        self.assertIn("secret-env-literal", self.cats(
+            "x.go", 'UDP_MASK_KEY = "0123456789abcdef"\n'))
+        # 占位符不误伤。
+        self.assertNotIn("secret-env-literal", self.cats(
+            "README.md", "ADMIN_PASSWORD: your-password-here\n"))
+
+    def test_bare_credential_packs(self):
+        cases = [
+            ("node-share-link",
+             "vless://123e4567-e89b-42d3-a456-426614174001"
+             "@host:443#x\n"),
+            ("node-share-link",
+             "hysteria2://somepassword123@host:443\n"),
+            ("node-share-link", "vmess://" + "QUJD" * 10 + "\n"),
+            ("doc-bare-uuid",
+             "id 123e4567-e89b-42d3-a456-426614174001 end\n"),
+            ("tg-bot-token",
+             "https://api.telegram.org/bot123456789:"
+             + "A" * 35 + "/sendMessage\n"),
+            ("auth-header",
+             "Authorization: Bearer " + "C3" * 21 + "\n"),
+            ("auth-header",
+             "Cookie: session=" + "D4" * 21 + "\n"),
+            ("url-userinfo",
+             "https://admin:realpassword99@host/\n"),
+            ("url-token-query",
+             "https://host/x?token=" + "E5" * 20 + "\n"),
+        ]
+        for cat, text in cases:
+            self.assertIn(cat, self.cats("README.md", text), text)
+
+    def test_carrier_forms_and_affixes(self):
+        long_value = "F6" * 21
+        for text in ("MY_EDGE_TOKEN=" + long_value + "\n",
+                     "EDGE_TOKEN_2=" + long_value + "\n",
+                     '$env:EDGE_' + 'TOKEN="' + long_value + '"\n',
+                     "setx EDGE_TOKEN " + long_value + "\n",
+                     "<EDGE_TOKEN>" + long_value
+                     + "</EDGE_TOKEN>\n",
+                     '{"EDGE\\u005fTOKEN": "' + long_value
+                     + '"}\n'):
+            self.assertIn("secret-env-literal",
+                          self.cats("notes.txt", text), text)

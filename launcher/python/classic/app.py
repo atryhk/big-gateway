@@ -230,21 +230,114 @@ _ALIAS_OF = {
     "UDP_LAX": ("HY2_INSECURE",), "UDP_BRUTAL": ("HY2_BRUTAL",),
     "UDP_UP_MBPS": ("HY2_UP_MBPS",), "UDP_DOWN_MBPS": ("HY2_DOWN_MBPS",),
 }
+
+def _rewrite_exec_environ(name, raw, safe):
+    # Go 运行时 dlopen 时读 exec 期 environ 块,不是 libc
+    # environ:unsetenv/归一都够不着它(hunt9 team07 P2-1
+    # 实证 GOMEMLIMIT=30MB 清洗后 dlopen 仍 fatal)。把 exec
+    # 字符串原地改写成等长内安全拼写(safe + NUL),运行时
+    # 解析到的就是 safe;live 值另行归一,供核心/隧道按
+    # 操作员意图落地。改写失败返回 False,调用方 re-exec。
+    if len(safe) > len(raw):
+        return False
+    payload = safe.encode() + b"\x00"
+    try:
+        environ = ctypes.POINTER(ctypes.c_char_p).in_dll(
+            ctypes.CDLL(None), "environ")
+        i = 0
+        while environ[i]:
+            entry = environ[i].decode("utf-8", "surrogateescape")
+            if entry == name + "=" + raw:
+                addr = ctypes.cast(
+                    environ, ctypes.POINTER(ctypes.c_void_p))[i]
+                ctypes.memmove(addr + len(name) + 1, payload,
+                               len(payload))
+                return True
+            i += 1
+    except Exception:
+        pass
+    try:
+        needle = (name + "=" + raw).encode(
+            "utf-8", "surrogateescape") + b"\x00"
+        for line in open("/proc/self/maps"):
+            if "[stack]" not in line:
+                continue
+            lo, hi = (int(x, 16)
+                      for x in line.split()[0].split("-"))
+            fd = os.open("/proc/self/mem", os.O_RDWR)
+            try:
+                idx = os.pread(fd, hi - lo, lo).find(needle)
+                if idx >= 0:
+                    os.pwrite(fd, payload,
+                              lo + idx + len(name) + 1)
+                    return True
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+    return False
+
+def _knob_runtime_safe(name, raw, ok):
+    # exec 拼写本身已被 Go 运行时接受且与意图一致时不用改:
+    # 归一值原样,或 GOMEMLIMIT 的整数+KiB/MiB/GiB/TiB/B。
+    v = raw.strip()
+    if ok is None or raw != v:
+        return False
+    if v == ok:
+        return True
+    return name == "GOMEMLIMIT" and re.fullmatch(
+        r"[0-9]+(B|KiB|MiB|GiB|TiB)", v) is not None
+
+def _knob_exec_safe_spelling(name, raw):
+    if name == "GOMEMLIMIT":
+        return "off" if len(raw) >= 3 else "9"
+    if name == "GOGC":
+        return "40" if len(raw) >= 2 else "4"
+    return "2"
+
+def _knob_reexec(fatal):
+    # 原地改写失败(非 Linux/无 proc)时的兜底:带清洗后
+    # env re-exec 自身一次;防环标记在场则只明说不循环。
+    if os.environ.get("_DRIFTLINE_KNOB_REEXEC") == "1":
+        print("Driftline config: panel knob(s) %s could not be "
+              "made safe for the engine runtime; it may refuse "
+              "to load" % ",".join(fatal), flush=True)
+        return
+    try:
+        import sys
+        os.environ["_DRIFTLINE_KNOB_REEXEC"] = "1"
+        os.execve(sys.executable, [sys.executable] + sys.argv,
+                  os.environ)
+    except Exception:
+        print("Driftline config: panel knob(s) %s could not be "
+              "made safe for the engine runtime; it may refuse "
+              "to load" % ",".join(fatal), flush=True)
+
 def _sanitize_panel_knobs():
-    # 面板 env 旋钮垃圾 dlopen 时 fatal 杀宿主:校验/归一/
-    # 封顶,垃圾 unset 明说(与文件头同口径)。
+    # 面板 env 旋钮 dlopen 时被 Go 运行时按 exec environ
+    # 解析,垃圾 fatal/天文 GOMAXPROCS 杀宿主:exec 字符串
+    # 原地改写安全拼写,live 校验/归一/封顶(与文件头同
+    # 口径 _knob_value),垃圾退档并明说(hunt9 team07 P2-1)。
+    fatal = []
     for name in ("GOMEMLIMIT", "GOGC", "GOMAXPROCS"):
         raw = os.environ.get(name, "")
         if not raw.strip():
             continue
         knob = _knob_value(name, raw)
+        if not _knob_runtime_safe(name, raw, knob):
+            if not _rewrite_exec_environ(
+                    name, raw, _knob_exec_safe_spelling(name, raw)):
+                fatal.append(name)
         if knob is None:
             print("Driftline config: %s=%r in the panel "
                   "environment is not a valid value; "
                   "ignoring it" % (name, raw), flush=True)
-            os.environ.pop(name, None)
+            if not (name == "GOMEMLIMIT" and len(raw.strip()) < 3):
+                os.environ.pop(name, None)
         else:
             os.environ[name] = knob
+    if fatal:
+        _knob_reexec(fatal)
 
 def apply_defaults():
     """把上面那些常量写进环境变量。
@@ -534,9 +627,10 @@ def _parse_low_mem(raw):
         return True, True
     if text in ("0", "false", "off", "no", "n"):
         return False, True
-    if text.isascii() and text.isdigit() and len(text) <= 9 \
-            and int(text) > 0:
-        return True, True
+    if re.fullmatch(r"[+-]?\d+", text):
+        n = int(text)
+        if 0 < n <= (1 << 63) - 1:
+            return True, True
     return False, False
 
 
@@ -605,7 +699,8 @@ def _tunnel_forced_by_env():
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
         return flag in {"1", "true", "yes", "on"}
-    return any(env(name) for name in ("TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_DOMAIN"))
+    return any(env(name) for name in ("TUNNEL_SECRET", "ARGO_AUTH",
+               "TUNNEL_TOKEN", "PUBLIC_HOST", "ARGO_DOMAIN"))
 
 
 def apply_low_mem():
@@ -658,7 +753,8 @@ def tunnel_requested():
     flag = env("TUNNEL_ENABLE").lower()
     if flag:
         return flag in {"1", "true", "yes", "on"}
-    for name in ("TUNNEL_SECRET", "PUBLIC_HOST", "ARGO_DOMAIN"):
+    for name in ("TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN",
+                 "PUBLIC_HOST", "ARGO_DOMAIN"):
         if env(name):
             return True
     built = settings()
@@ -667,7 +763,9 @@ def tunnel_requested():
     flag = built.get("TUNNEL_ENABLE", "").lower()
     if flag:
         return flag in {"1", "true", "yes", "on"}
-    return False
+    # 存量别名凭据对（无控制台标记）与核心同口径认。
+    return any(built.get(name) for name in
+               ("TUNNEL_SECRET", "ARGO_AUTH", "TUNNEL_TOKEN"))
 
 
 def _no_egress_hard():
@@ -2359,6 +2457,10 @@ def adopt(name):
     """
     work = data_dir()
     current = os.path.join(work, disk_name(name))
+    if os.path.islink(current) and not os.path.isfile(current):
+        # 链接环/链接到目录/FIFO/断链：只摘链接本身让下载落盘。
+        try: os.unlink(current)
+        except OSError: pass
     if os.path.isdir(current):
         # dest 被目录占位：空目录直接清掉让下载落盘；非空目录
         # 不是我们的文件，明说不删，免得 replace 失败重试到死。
@@ -2854,14 +2956,20 @@ def main():
     apply_console_relay_settings()
     # 清扫上轮被杀残留的唯一名 .part（只清 1 小时前，
     # 不碰双进程重叠时另一实例在途的）。
-    try:
-        for _n in os.listdir(_BASE):
-            if ".part-" in _n:
-                _p = os.path.join(_BASE, _n)
+    for _dir in {_BASE, data_dir()}:
+        try:
+            _names = os.listdir(_dir)
+        except OSError:
+            continue
+        for _n in _names:
+            if ".part-" not in _n:
+                continue
+            try:
+                _p = os.path.join(_dir, _n)
                 if time.time() - os.path.getmtime(_p) > 3600:
                     os.unlink(_p)
-    except OSError:
-        pass
+            except OSError:
+                continue
 
     # 低内存专用档：必须在 module_key() / 下载决策之前定下来，因为它会
     # 改变“拉不拉隧道模块”这个判断，也决定核心用哪一档堆比例。
@@ -2948,12 +3056,9 @@ def main():
             return state["down"] or gen != state["gen"]
 
     def _pack_digest(path):
+        # 走 _hash_file 的普通文件守卫：FIFO 不打开阻塞。
         try:
-            h = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    h.update(chunk)
-            return h.hexdigest()
+            return _hash_file(path)
         except OSError:
             return ""
 
@@ -3011,10 +3116,18 @@ def main():
             discard(fetch_name)
             failure = "refused"
         elif not fetched:
-            if _CLEAR_PACK_CACHE:
-                print("Driftline optional asset pack download failed; "
-                      "continuing without it", flush=True)
-            failure = "download"
+            with relay_lock:
+                connector = state.get("connector_lib")
+            if connector is not None and not _superseded(gen):
+                # 包文件缺失/断网：内存缓存副本照常起（撤销不复用）。
+                print("Driftline connector pack unavailable; "
+                      "reusing cached connector copy", flush=True)
+            else:
+                connector = None
+                if _CLEAR_PACK_CACHE:
+                    print("Driftline optional asset pack download failed; "
+                          "continuing without it", flush=True)
+                failure = "download"
         elif not _superseded(gen):
             # 缓存句柄复用同一副本:每 restart 新映射永不
             # dlclose,Go runtime+memfd 单调泄漏(team06 P1)。
@@ -3023,7 +3136,11 @@ def main():
             with relay_lock:
                 cached = state.get("connector_lib")
                 cached_digest = state.get("connector_digest", "")
-            if cached is not None and digest and digest == cached_digest:
+            if cached is not None and (not digest
+                    or digest == cached_digest):
+                if not digest:
+                    print("Driftline connector pack unreadable; "
+                          "reusing cached connector copy", flush=True)
                 connector = cached
             else:
                 try:
@@ -3099,11 +3216,13 @@ def main():
             if connector is not None:
                 mine = connector
 
-                def _on_stopped(mine=mine):
+                def _on_stopped(mine=mine, gen=gen):
                     # 自死清理（watch 持 relay_lock 调用）：
                     # cf_stop 清 stdio 残留并清 connector，
                     # 否则 on 自救因 connector 非空直接返回。
-                    if state.get("connector") is mine:
+                    # 代次验明：缓存副本同体，旧守护不得清新代。
+                    if gen == state["gen"] and \
+                            state.get("connector") is mine:
                         state["connector"] = None
                         _clear_published_locked()
                         os.environ[_m("LINK_FAIL")] = "stopped"
@@ -3117,8 +3236,9 @@ def main():
                     target=watch_host,
                     args=(connector, host),
                     kwargs={
-                        "alive": lambda c=connector: (
+                        "alive": lambda c=connector, g=gen: (
                             state["connector"] is c
+                            and g == state["gen"]
                             and not state["down"]),
                         "lock": relay_lock,
                         "on_stopped": _on_stopped,
@@ -3171,6 +3291,7 @@ def main():
             state["desired"] = action
             state["retry"] = 0
             starting = state.get("starting")
+            latch_gen = state["gen"]
             if action == "off":
                 _clear_published_locked()
                 os.environ[_m("LINK_FAIL")] = "off"
@@ -3180,7 +3301,11 @@ def main():
         if action == "off" and starting is not None:
             # off 在途重新拉起:对在途 connector 直调 cf_stop 闩锁,
             # 不等 worker 串行排到它(team06 P2-2)。
-            def _latch(lib=starting):
+            def _latch(lib=starting, gen=latch_gen):
+                # 迟到闩锁只打本代：新 on 已换代次就放过继任者。
+                with relay_lock:
+                    if gen != state["gen"]:
+                        return
                 try:
                     lib.cf_stop.restype = ctypes.c_int
                     lib.cf_stop()

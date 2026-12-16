@@ -88,6 +88,51 @@ func normalizeRelayHost(raw string) string {
 	return v
 }
 
+// tempRelayHostValue reports whether a raw configured/environ
+// value names a temporary quick-tunnel hostname after the same
+// normalisation relayHost applies. isTempRelayHost alone only
+// suffix-matches the raw spelling, so a scheme/path, trailing
+// dots or upper case (https://old.trycloudflare.com/,
+// old.trycloudflare.com..) slipped past every temp check while
+// normalizeRelayHost still turned it into the dead temp name
+// (hunt9 team02 P2-2). Every temp judgement on a raw value
+// goes through here; isTempRelayHost stays for values that
+// are already normalised hostnames.
+func tempRelayHostValue(raw string) bool {
+	host := normalizeRelayHost(raw)
+	return host != "" && isTempRelayHost(host)
+}
+
+// relayHostCandidate judges one raw hostname value from one
+// source. live marks the live environ (libc): the connector
+// publishes its temporary hostname there in canonical form
+// (lowercase, no scheme, no trailing dot), and that publish
+// is the registration evidence warming relies on. A temp
+// name in any other shape is not that publish:
+//
+//   - a non-canonical spelling (scheme/path/case/trailing
+//     dots) is operator/panel residue from a previous run,
+//     never the running connector's output;
+//   - a temp name from a non-live source (boot snapshot,
+//     sealed settings, profile, compiled defaults) is
+//     configuration, and a temporary hostname is never
+//     configuration -- after clearPublished envUnsets the
+//     residue, the snapshot copy used to resurrect it under
+//     warming and publish a dead entrance (hunt9 team02
+//     P2-1).
+//
+// Fixed hostnames pass from every source, normalised.
+func relayHostCandidate(raw string, live bool) string {
+	host := normalizeRelayHost(raw)
+	if host == "" {
+		return ""
+	}
+	if isTempRelayHost(host) && (!live || strings.TrimSpace(raw) != host) {
+		return ""
+	}
+	return host
+}
+
 // relayHost reads the configured relay hostname.
 //
 // Both spellings are checked separately rather than through the alias chain:
@@ -110,23 +155,81 @@ func (s *runtimeState) relayHost() string {
 	// name was never registered and must not shadow it.
 	if s.relayConsoleOwned() &&
 		strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET")) != "" {
-		if host := normalizeRelayHost(s.configuredRelayValue("PUBLIC_HOST")); host != "" {
+		// Configured values are not a live publish: a temp
+		// name here (any spelling) is residue and must not
+		// shadow the live quick hostname in the environ.
+		if host := relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false); host != "" {
 			return host
 		}
 	}
 	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
 		if v, ok := envFromLibc(key); ok {
-			if host := normalizeRelayHost(v); host != "" {
+			if host := relayHostCandidate(v, true); host != "" {
 				return host
 			}
 		}
 		// libc held nothing usable: fall through to the snapshot, the sealed
-		// profile and the compiled defaults.
-		if host := normalizeRelayHost(s.getEnv(key, "")); host != "" {
+		// profile and the compiled defaults. A temp name from
+		// those layers is residue the clear already removed
+		// from the environ, not registration evidence.
+		if host := relayHostCandidate(s.getEnv(key, ""), false); host != "" {
 			return host
 		}
 	}
 	return ""
+}
+
+// republishConfiguredFixedHost mirrors a configured fixed
+// token+host pair back into the live environ in canonical
+// form when the environ copy is missing or non-canonical.
+//
+// The thin manager's clearPublishedHostLocked (net_plugin.go,
+// outside this fix's file scope) compares the configured
+// value to the published hostname as raw strings, so a panel
+// fixed hostname spelled Fixed.Example.COM,
+// https://fixed.example.com/ or fixed.example.com. is
+// envUnset on the first off/restart; cf_start then sees a
+// token with no domain and refuses, and every watchdog
+// restart repeats the same death (hunt9 team02 P2-3). The
+// core still knows the configured pair (snapshot/settings),
+// so republishing it here lets the next start -- manual or
+// watchdog -- see both halves; the manager's next clear
+// has no published host left to mis-compare and keeps it.
+//
+// Pair-only on purpose: a host-only fixed name must never
+// overwrite the live quick hostname in the environ, and a
+// configured temp name (any spelling) is residue, not a
+// pair half. No-op when the environ already carries the
+// canonical pair.
+//
+// It also clears non-canonical temp spellings out of the
+// environ itself: the manager/launcher residue clears only
+// suffix-match the raw value, so a variant spelling stayed
+// for cf_start to read as a fixed domain. A canonical temp
+// name is the live publish and is never touched here.
+func (s *runtimeState) republishConfiguredFixedHost() {
+	for _, key := range []string{"PUBLIC_HOST", "ARGO_DOMAIN"} {
+		if v := environValueOf(key); v != "" &&
+			tempRelayHostValue(v) && v != normalizeRelayHost(v) {
+			_ = envUnset(key)
+		}
+	}
+	secret := strings.TrimSpace(s.configuredRelayValue("TUNNEL_SECRET"))
+	if secret == "" {
+		return
+	}
+	host := relayHostCandidate(s.configuredRelayValue("PUBLIC_HOST"), false)
+	if host == "" {
+		return
+	}
+	if environValueOf("PUBLIC_HOST") == host &&
+		environValueOf("TUNNEL_SECRET") == secret {
+		return
+	}
+	publishRelayEnv(map[string]string{
+		"TUNNEL_SECRET": secret,
+		"PUBLIC_HOST":   host,
+	})
 }
 
 // linkFailure 是宿主报告连接器缺失的原因。
@@ -204,7 +307,7 @@ func linkSuppressesRelay(reason, domain string) bool {
 		return true
 	}
 	if reason == "warming" {
-		return !isTempRelayHost(domain)
+		return !tempRelayHostValue(domain)
 	}
 	return false
 }
@@ -227,6 +330,11 @@ func (s *runtimeState) adoptRelayHost() {
 	if disabled && !s.currentForm().wantConnector {
 		return
 	}
+	// Heal a mis-cleared non-canonical fixed pair back into
+	// the environ before judging the link, so the next
+	// connector start sees both halves (see
+	// republishConfiguredFixedHost).
+	s.republishConfiguredFixedHost()
 	host := s.relayHost()
 	// 宿主已经说了连接器没在跑（hard），或还没跑起来（warming：
 	// 固定域名先到、连接器未确认）。这时候环境里的域名要么是
@@ -268,7 +376,7 @@ func (s *runtimeState) adoptRelayHost() {
 		// (see above): restore the up flag an earlier one-size
 		// suppression cleared, instead of waiting for a name
 		// change that will never come.
-		if s.linkFailure() == "warming" && isTempRelayHost(held) {
+		if s.linkFailure() == "warming" && tempRelayHostValue(held) {
 			s.mu.Lock()
 			if gen == s.linkGen {
 				s.tunnelUp = true

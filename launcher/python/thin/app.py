@@ -114,21 +114,126 @@ def _session_refresh(handler):
     sid = _session_cookie(handler)
     if sid: _human_touch("c:" + sid)
 _tier = os.environ.get("RESOURCE_TIER", "").strip().lower()
-# LOW_MEM 拼写与核心 parseLowMemRaw 对齐并归一成 1/0：true/on/
-# yes/y/正整数开，false/off/no/n/0 关；看不懂的值挡住 tier
-# 退回自动（与核心同序），不让 tier 顶替。
-_lm = os.environ.get("LOW_MEM", "").strip().lower()
-if _lm in ("1", "true", "on", "yes", "y") or (_lm.isascii() and _lm.isdigit() and len(_lm) <= 9 and int(_lm) > 0):
-    os.environ["LOW_MEM"] = "1"
-elif _lm in ("0", "false", "off", "no", "n"):
-    os.environ["LOW_MEM"] = "0"
-if not _lm and _tier in ("strict", "128", "roomy", "full"):
-    os.environ["LOW_MEM"] = "1" if _tier in ("strict", "128") else "0"
+def _parse_low_mem_spelling(raw):
+    # (值, 是否显式, 是否垃圾):与核心 parseLowMemRaw 同口径,
+    # 含 +1/1234567890 正整数显式开、00/-1/看不懂为垃圾。
+    text = (raw or "").strip().lower()
+    if not text:
+        return False, False, False
+    if text in ("1", "true", "on", "yes", "y"):
+        return True, True, False
+    if text in ("0", "false", "off", "no", "n"):
+        return False, True, False
+    if re.fullmatch(r"[+-]?\d+", text):
+        n = int(text)
+        if 0 < n <= (1 << 63) - 1:
+            return True, True, False
+    return False, False, True
+# 预热门本地决定(hunt9 team07 P2-2/P2-3):显式 LOW_MEM/tier
+# 归一写回 environ(面板决定);未定档/空/垃圾时只用本地变量
+# 按 内存门决定预热/keep/绘制帽,绝不注入 LOW_MEM=1——
+# 注入会压过控制台关档(核心证据第三条不成立时被当面板
+# 显式开,关不掉),空/垃圾值在场也不再绕过门。
+_low_mem_local, _lm_explicit, _lm_garbage = \
+    _parse_low_mem_spelling(os.environ.get("LOW_MEM", ""))
+if _lm_explicit:
+    os.environ["LOW_MEM"] = "1" if _low_mem_local else "0"
+elif not _lm_garbage and _tier in ("strict", "128", "roomy", "full"):
+    _low_mem_local = _tier in ("strict", "128")
+    _lm_explicit = True
+    os.environ["LOW_MEM"] = "1" if _low_mem_local else "0"
+else:
+    _low_mem_local = None
+
+def _rewrite_exec_environ(name, raw, safe):
+    # Go 运行时 dlopen 时读 exec 期 environ 块,不是 libc
+    # environ:unsetenv/归一都够不着它(hunt9 team07 P2-1
+    # 实证 GOMEMLIMIT=30MB 清洗后 dlopen 仍 fatal)。把 exec
+    # 字符串原地改写成等长内安全拼写(safe + NUL),运行时
+    # 解析到的就是 safe;live 值另行归一,供核心/隧道按
+    # 操作员意图落地。改写失败返回 False,调用方 re-exec。
+    if len(safe) > len(raw):
+        return False
+    payload = safe.encode() + b"\x00"
+    try:
+        environ = ctypes.POINTER(ctypes.c_char_p).in_dll(
+            ctypes.CDLL(None), "environ")
+        i = 0
+        while environ[i]:
+            entry = environ[i].decode("utf-8", "surrogateescape")
+            if entry == name + "=" + raw:
+                addr = ctypes.cast(
+                    environ, ctypes.POINTER(ctypes.c_void_p))[i]
+                ctypes.memmove(addr + len(name) + 1, payload,
+                               len(payload))
+                return True
+            i += 1
+    except Exception:
+        pass
+    try:
+        needle = (name + "=" + raw).encode(
+            "utf-8", "surrogateescape") + b"\x00"
+        for line in open("/proc/self/maps"):
+            if "[stack]" not in line:
+                continue
+            lo, hi = (int(x, 16)
+                      for x in line.split()[0].split("-"))
+            fd = os.open("/proc/self/mem", os.O_RDWR)
+            try:
+                idx = os.pread(fd, hi - lo, lo).find(needle)
+                if idx >= 0:
+                    os.pwrite(fd, payload,
+                              lo + idx + len(name) + 1)
+                    return True
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+    return False
+
+def _knob_runtime_safe(name, raw, ok):
+    # exec 拼写本身已被 Go 运行时接受且与意图一致时不用改:
+    # 归一值原样,或 GOMEMLIMIT 的整数+KiB/MiB/GiB/TiB/B。
+    v = raw.strip()
+    if ok is None or raw != v:
+        return False
+    if v == ok:
+        return True
+    return name == "GOMEMLIMIT" and re.fullmatch(
+        r"[0-9]+(B|KiB|MiB|GiB|TiB)", v) is not None
+
+def _knob_exec_safe_spelling(name, raw):
+    if name == "GOMEMLIMIT":
+        return "off" if len(raw) >= 3 else "9"
+    if name == "GOGC":
+        return "40" if len(raw) >= 2 else "4"
+    return "2"
+
+def _knob_reexec(fatal):
+    # 原地改写失败(非 Linux/无 proc)时的兜底:带清洗后
+    # env re-exec 自身一次;防环标记在场则只明说不循环。
+    if os.environ.get("_DRIFTLINE_KNOB_REEXEC") == "1":
+        print("Driftline config: panel knob(s) %s could not be "
+              "made safe for the engine runtime; it may refuse "
+              "to load" % ",".join(fatal), flush=True)
+        return
+    try:
+        import sys
+        os.environ["_DRIFTLINE_KNOB_REEXEC"] = "1"
+        os.execve(sys.executable, [sys.executable] + sys.argv,
+                  os.environ)
+    except Exception:
+        print("Driftline config: panel knob(s) %s could not be "
+              "made safe for the engine runtime; it may refuse "
+              "to load" % ",".join(fatal), flush=True)
 
 def _sanitize_go_knobs():
-    # 面板 env 旋钮垃圾在 dlopen 时被 Go 运行时 fatal 杀宿主
-    # (GOMEMLIMIT=30MB/NaN/OFF),核心代码够不着:映射前先
-    # 校验,合法拼写归一字节/封顶,垃圾 unset 并明说。
+    # 面板 env 旋钮在 dlopen 时被 Go 运行时按 exec environ
+    # 解析:GOMEMLIMIT=30MB/NaN/OFF 直接 fatal 杀宿主,
+    # GOMAXPROCS 天文数字按百万 P 分配。映射前校验:exec
+    # 字符串原地改写成安全拼写,live 合法拼写归一字节/
+    # 封顶供核心/隧道落地,垃圾退档位并明说。
+    fatal = []
     for name in ("GOMEMLIMIT", "GOGC", "GOMAXPROCS"):
         raw = os.environ.get(name, "")
         if not raw.strip():
@@ -156,19 +261,30 @@ def _sanitize_go_knobs():
                 ok = str(n)
             if name == "GOMAXPROCS" and n >= 1:
                 ok = str(min(n, 1024))
+        if not _knob_runtime_safe(name, raw, ok):
+            if not _rewrite_exec_environ(
+                    name, raw, _knob_exec_safe_spelling(name, raw)):
+                fatal.append(name)
         if ok is None:
             print("Driftline config: %s=%r in the panel environment "
                   "is not a valid value; ignoring it" % (name, raw),
                   flush=True)
-            os.environ.pop(name, None)
+            # 短于 "off" 的被拒 GOMEMLIMIT(如 "1")exec 只能
+            # 改成一位数字,运行时仍吃小限额:live 保留被拒
+            # 原样,核心/隧道的清除分支据此清掉它。其余被拒
+            # 值 exec 已改安全拼写,live unset 退档位/默认。
+            if not (name == "GOMEMLIMIT" and len(raw.strip()) < 3):
+                os.environ.pop(name, None)
         else:
             os.environ[name] = ok
+    if fatal:
+        _knob_reexec(fatal)
 _sanitize_go_knobs()
 def _mem_cap_low():
     # 预热门内存上限档:显式 LOW_MEM/tier 未定档时,128MB
     # 自动档也进低内存门(不预热/keep=2),与核心同上限。
     try:
-        entries = open("/proc/self/" + "cg" + "roup").read().splitlines()
+        entries = open("/proc/self/cgroup").read().splitlines()
     except OSError:
         entries = []
     cands = []
@@ -178,16 +294,16 @@ def _mem_cap_low():
             continue
         root = None
         if f[1] == "":
-            root, leaf = "/sys/fs/" + "cg" + "roup", "memory.max"
+            root, leaf = "/sys/fs/cgroup", "memory.max"
         elif "memory" in f[1].split(","):
-            root, leaf = "/sys/fs/" + "cg" + "roup/memory", "memory.limit_in_bytes"
+            root, leaf = "/sys/fs/cgroup/memory", "memory.limit_in_bytes"
         if root:
             parts = [p for p in f[2].split("/") if p and p not in (".", "..")]
             for d in range(len(parts), -1, -1):
                 cands.append(os.path.join(root, *parts[:d], leaf))
     if not cands:
-        cands = ["/sys/fs/" + "cg" + "roup/memory.max",
-                 "/sys/fs/" + "cg" + "roup/memory/memory.limit_in_bytes"]
+        cands = ["/sys/fs/cgroup/memory.max",
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
     for c in cands:
         try:
             raw = open(c).read().strip()
@@ -197,8 +313,8 @@ def _mem_cap_low():
         if 0 < val <= (160 << 20):
             return True
     return False
-if "LOW_MEM" not in os.environ and _mem_cap_low():
-    os.environ["LOW_MEM"] = "1"
+if _low_mem_local is None:
+    _low_mem_local = _mem_cap_low()
 def _score_allowed(key):
     """收分限速：每客户端 60 秒最多 6 次。"""
     now = time.time()
@@ -496,8 +612,8 @@ _gallery_lock = threading.Lock()
 # 全局绘制帽+缓存驻留帽：不同图并行冷绘制曾叠出几十 MB
 # 画布中间态；低内存 1 路绘制、只留 2 张，宽裕 2 路/12 张。
 _gallery_draw_cap = threading.Semaphore(
-    1 if os.environ.get("LOW_MEM") == "1" else 2)
-_gallery_keep = 2 if os.environ.get("LOW_MEM") == "1" else 12
+    1 if _low_mem_local else 2)
+_gallery_keep = 2 if _low_mem_local else 12
 _GAL_PAL = (((10,18,38),(24,64,110),(117,228,255)),
     ((16,10,40),(70,40,120),(255,158,94)),
     ((6,26,30),(16,90,92),(140,255,210)),
@@ -569,16 +685,21 @@ def _gallery_disk(slug, data):
             if os.path.isfile(dest) and not os.path.islink(dest) \
                     and st.st_size == len(data):
                 with open(dest, "rb") as fh:
-                    if fh.read() == data: return
+                    if fh.read(len(data) + 1) == data: return
         except OSError:
             pass
         tmp = dest + ".tmp-%d-%s" % (os.getpid(), os.urandom(4).hex())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        if _GALLERY_GATE():
-            os.unlink(tmp); return
-        os.replace(tmp, dest)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            if _GALLERY_GATE():
+                os.unlink(tmp); return
+            os.replace(tmp, dest)
+        except OSError:
+            # dest 是目录等失败必清 tmp，远程轮转不填盘。
+            try: os.unlink(tmp)
+            except OSError: pass
     except OSError:
         pass
 def _gallery_png(item):
@@ -587,6 +708,7 @@ def _gallery_png(item):
         lock = _gallery_locks.setdefault(item[0], threading.Lock())
     with lock:
         if item[0] in _gallery_cache:
+            _gallery_disk(item[0], _gallery_cache[item[0]])
             return _gallery_cache[item[0]]
         with _gallery_draw_cap:
             data = _draw_gallery_png(item)
@@ -598,7 +720,7 @@ def _gallery_png(item):
 def _gallery_prewarm():
     # 后台预热：低内存不预热（首访按需画）；引擎上线后立即
     # 停，启动器不再与引擎抢绘制/覆写落盘图。
-    if os.environ.get("LOW_MEM") == "1":
+    if _low_mem_local:
         return
     def run():
         time.sleep(2)
@@ -690,7 +812,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Allow", "POST, OPTIONS" if path == "/api/score"
                          else "GET, HEAD, OPTIONS")
         self.end_headers()
-    do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+    do_PUT = do_DELETE = do_PATCH = do_TRACE = _method_not_allowed
     def do_OPTIONS(self):
         path = self.path.split("?", 1)[0]
         self.send_response(200)
@@ -700,12 +822,30 @@ class Handler(BaseHTTPRequestHandler):
                          if path == "/api/score"
                          else "GET, HEAD, OPTIONS")
         self.end_headers()
+    def _score_body(self):
+        # 体帽 4096 真执法：超帽 413 不截断接受；chunked 同帽。
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = b""
+            while True:
+                size = int(self.rfile.readline(64).split(b";")[0], 16)
+                if size == 0:
+                    self.rfile.readline(64); return out
+                if len(out) + size > 4096: return None
+                out += self.rfile.read(size); self.rfile.read(2)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length < 0 or length > 4096: return None
+        return self.rfile.read(length)
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/api/score":
             self._method_not_allowed(); return
         try:
-            length = max(0, min(int(self.headers.get("Content-Length") or 0), 4096))
-            data = json.loads(self.rfile.read(length) or b"{}")
+            raw = self._score_body()
+            if raw is None:
+                self.close_connection = True
+                self.send_response(413)
+                self.send_header("Content-Length", "0"); self.end_headers()
+                return
+            data = json.loads(raw or b"{}")
             if not isinstance(data["name"], str): raise ValueError
             name = _sanitize_name(data["name"])
             if isinstance(data["score"], bool) or not isinstance(data["score"], int):
@@ -1133,10 +1273,18 @@ def _prev_engine_path(name, cached):
         pass
     return ""
 def _prev_candidate(name, cached):
-    # 记录丢失时合格 .prev 本体作候选试 boot 并补记。
+    # 记录丢失时合格 .prev 本体作候选试 boot 并补记；已撤销
+    # 或记录属异 arch/异名时不认领未知本体（身份边界）。
+    if cached.get("_revoked_engine") == name:
+        print("Driftline previous engine was revoked; not using it",
+              flush=True)
+        return "", ""
     prev = _prev_engine_path(name, cached)
     if prev:
         return prev, cached["_prev_engine"][len(name) + 1:]
+    rec = cached.get("_prev_engine", "")
+    if rec and not rec.startswith(name + ":"):
+        return "", ""
     fh = _prev_file_hash()
     return (ENGINE + ".prev", fh) if fh else ("", "")
 _verified = []  # [name, sha256, fd] 本轮已校验引擎
@@ -1182,15 +1330,28 @@ def _persist_verified():
         try: os.unlink(tmp)
         except OSError: pass
 def _provisional_prev(name, want, fd):
-    # .prev 本体已有不同合格 ELF 绝不预写顶掉；缺失
-    # 才暂存本轮。ENGINE 对上记录不算已落盘。
+    # .prev 本体已有不同合格 ELF 绝不预写顶掉；缺失/损坏时
+    # 先保磁盘已校验旧 ENGINE，坏新版不写成 .prev 丢旧版。
     _verified[:] = [[name, want, fd]]
     fh = _prev_file_hash()
     if fh and fh != want:
         return
-    if fh == want and _cached_manifest().get(
-            "_prev_engine") == name + ":" + want:
+    cached = _cached_manifest()
+    if fh == want and cached.get("_prev_engine") == name + ":" + want:
         return
+    if not fh:
+        rec = cached.get("_prev_engine", "")
+        known = {(cached.get(name) or "").lower(),
+                 rec[len(name) + 1:] if rec.startswith(name + ":") else ""}
+        try:
+            cur = _sha256(ENGINE) if os.path.isfile(ENGINE) else ""
+        except OSError:
+            cur = ""
+        if cur and cur != want and cur in known:
+            _verified[:] = [[name, cur, _hold_engine_fd(ENGINE)]]
+            _persist_verified()
+            _verified[:] = [[name, want, fd]]
+            return
     _persist_verified()
 def _sha256(path):
     if not os.path.isfile(path):
@@ -1205,7 +1366,12 @@ def _is_elf(path):
         if not os.path.isfile(path) or os.path.getsize(path) < 4096:
             return False
         with open(path, "rb") as fh:
-            return fh.read(4) == b"\x7fELF"
+            head = fh.read(20)
+        # e_machine 须与本机一致：异 arch 本体不当已验证版。
+        mach = 183 if platform.machine().lower() in ("aarch64", "arm64") else 62
+        return head[:4] == b"\x7fELF" and len(head) == 20 and \
+            int.from_bytes(head[18:20],
+                           "big" if head[5] == 2 else "little") == mach
     except OSError:
         return False
 def _prev_file_hash():
@@ -1391,7 +1557,7 @@ def _engine_answering(wait=10):
                     chunk = conn.recv(2048 - len(data))
                     if not chunk: break
                     data += chunk
-                    if b'"game"' in data: break
+                    if re.search(rb'"game"\s*:\s*"driftline"', data): break
                 if re.search(rb'"game"\s*:\s*"driftline"', data):
                     return True
         except OSError:
@@ -1433,6 +1599,11 @@ def _update_off_path():
     except Exception:
         name = ""
     cached = _cached_manifest() if name else {}
+    if name and cached.get("_revoked_engine") == name:
+        _supply_kind[0] = "disabled_corrupt"
+        raise RuntimeError("resource update disabled and the "
+                           "installed engine was revoked; "
+                           "serving game only")
     want = (cached.get(name) or "").lower()
     if want and os.path.isfile(ENGINE) and _sha256(ENGINE) == want:
         _verified[:] = [[name, want, _hold_engine_fd(ENGINE)]]
@@ -1598,6 +1769,7 @@ def main():
                 if _engine_state[0] != "fallback":
                     _scores[:] = _load_scores()
                     _engine_state[0] = "fallback"
+                    _gallery_cache.clear(); _gallery_prewarm()
             fails += 1
             kind = _supply_kind[0]
             # 退避封顶 300 秒：校验拒绝类曾封顶 3600，供给
@@ -1610,7 +1782,10 @@ def main():
                             "disabled_corrupt", "boot_pending"):
                 print("Driftline resource update: %s (attempt %d); serving game only, retry in %ds"
                       % (exc, fails, wait), flush=True)
-            if not srv._drift_serving:
+            # 慢 boot 在途未达永挂线不重绑陪等，免迟到 bind
+            # 撞游戏面确定性失败；永挂明说后才陪等服务。
+            hang = _boot_pending and _boot_pending[0][1].get("hang_logged")
+            if not srv._drift_serving and (kind != "boot_pending" or hang):
                 for _try in range(5):
                     try:
                         srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

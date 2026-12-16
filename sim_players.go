@@ -26,6 +26,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,7 +229,12 @@ func (s *runtimeState) snapshot(now time.Time) simSnapshot {
 
 	// Bot scores land through the real score store, after the
 	// lock, at a capped rate: the board must be checkable against
-	// driftline.json, never seeded.
+	// driftline.json, never seeded. Chronological order:
+	// an out-of-order batch could flip the budget day back
+	// and reset it (see simMaybeScore's forward-only roll).
+	sort.SliceStable(departed, func(i, j int) bool {
+		return departed[i].leave.Before(departed[j].leave)
+	})
 	for _, b := range departed {
 		s.simMaybeScore(st, cfg, b, now)
 	}
@@ -324,12 +330,41 @@ func (st *driftlineState) simAdvanceLocked(seed int64, cfg simConfig, now time.T
 			step = rem
 		}
 		sim.lastTick = sim.lastTick.Add(step)
-		departed = append(departed, sim.step(cfg, sim.lastTick, step, humans)...)
+		// The human count is evidence about NOW, not
+		// about the whole catch-up window: applying the
+		// crowd-yield to every historical step yielded
+		// bots at backdated leave times (a full room
+		// arriving after two idle hours made bots depart
+		// two hours ago, with score timestamps to
+		// match). Yield therefore applies only at the
+		// final step, and target pressure only over
+		// the last ten minutes (the room hysteresis
+		// scale): long-idle history simulates the empty
+		// room, while a five-minute poll cadence still
+		// feels the humans holding the room throughout.
+		pressureHumans, yieldHumans := 0, 0
+		if !sim.lastTick.Before(now.Add(-10 * time.Minute)) {
+			pressureHumans = humans
+		}
+		if !sim.lastTick.Before(now) {
+			yieldHumans = humans
+		}
+		departed = append(departed, sim.stepYield(cfg, sim.lastTick, step, pressureHumans, yieldHumans)...)
 	}
 	return departed
 }
 
+// step advances one tick with the crowd both pressuring
+// the target and forcing yield departures.
 func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans int) []simBot {
+	return sim.stepYield(cfg, now, dt, humans, humans)
+}
+
+// stepYield is step with the two human pressures split:
+// humans presses the arrival target, yieldHumans forces
+// immediate departures at this tick (catch-up passes it
+// only on the final step, see simAdvanceLocked).
+func (sim *simState) stepYield(cfg simConfig, now time.Time, dt time.Duration, humans, yieldHumans int) []simBot {
 	// Departures first: sessions end on their own schedule; when
 	// humans crowd in, bots leave faster (yield, never vanish).
 	var departed []simBot
@@ -347,7 +382,7 @@ func (sim *simState) step(cfg simConfig, now time.Time, dt time.Duration, humans
 	// snapshot cap used to hide the excess while bots kept
 	// their slots, so a full human room still carried bots
 	// that no surface admitted to.
-	if excess := humans + len(sim.bots) - driftlineCapacity; excess > 0 {
+	if excess := yieldHumans + len(sim.bots) - driftlineCapacity; excess > 0 {
 		// Earliest-leaving bots go first.
 		for excess > 0 && len(sim.bots) > 0 {
 			earliest := 0
@@ -568,7 +603,13 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	}
 	st.mu.Lock()
 	day := local.Format("2006-01-02")
-	if st.sim != nil && st.sim.scoreDay != day {
+	// Forward-only day roll: a past-day departure
+	// processed after a new day opened (concurrent
+	// snapshot batches landing out of order) used to flip
+	// scoreDay back and reset the new day's budget.
+	pastDay := st.sim != nil && st.sim.scoreDay != "" &&
+		day < st.sim.scoreDay
+	if st.sim != nil && !pastDay && st.sim.scoreDay != day {
 		st.sim.scoreDay = day
 		st.sim.scoresToday = 0
 	}
@@ -576,10 +617,12 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 	// departure burst cannot concentrate the day's bot scores
 	// into one second (and the 24/day budget spreads over the
 	// day instead of burning out by mid-morning).
-	over := st.sim == nil || st.sim.scoresToday >= 24 ||
+	over := st.sim == nil || pastDay || st.sim.scoresToday >= 24 ||
 		(!st.sim.lastScoreAt.IsZero() &&
 			b.leave.Sub(st.sim.lastScoreAt) < 20*time.Minute)
+	var prevLastScoreAt time.Time
 	if !over {
+		prevLastScoreAt = st.sim.lastScoreAt
 		st.sim.scoresToday++
 		st.sim.lastScoreAt = b.leave
 	}
@@ -608,7 +651,11 @@ func (s *runtimeState) simMaybeScore(st *driftlineState, cfg simConfig, b simBot
 		}
 		if st.sim != nil &&
 			st.sim.lastScoreAt.Equal(b.leave) {
-			st.sim.lastScoreAt = time.Time{}
+			// Restore the previous spacing anchor, not
+			// zero: clearing it let the next departed
+			// bot score immediately, concentrating
+			// scores the spacing exists to spread.
+			st.sim.lastScoreAt = prevLastScoreAt
 		}
 		st.mu.Unlock()
 	}

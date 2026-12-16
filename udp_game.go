@@ -238,27 +238,66 @@ type udpGameRateLimiter struct {
 	window time.Time
 	counts map[string]int
 	total  int
-	// procWindow/procCount are the lock-free processing
-	// budget (see udpGameProcessGlobal): window start as
-	// UnixNano, count of DLG1-shaped packets admitted to
-	// processing in it.
+	// procState is the lock-free processing budget (see
+	// udpGameProcessGlobal), packed as window-index<<32 |
+	// attempts. The window index counts elapsed windows
+	// since procEpoch, a monotonic-clock reading: keying
+	// the window on UnixNano wall time meant a clock
+	// rollback (NTP step, VM snapshot restore) froze an
+	// exhausted window until the wall clock caught up --
+	// an hour of silent game replies while the status
+	// line still claimed the port answers. One packed
+	// atomic also removes the reset race between the
+	// window CAS winner zeroing the count and losers
+	// incrementing it. procWindow/procCount mirror the
+	// packed state for observability (and older pins).
+	procEpoch  time.Time
+	procState  atomic.Uint64
 	procWindow atomic.Int64
 	procCount  atomic.Int64
 }
 
-// processAllow is the cheap front gate: one atomic increment
-// per DLG1-shaped packet, no lock, no address parsing, no
+// processAllow is the cheap front gate: one atomic CAS per
+// DLG1-shaped packet, no lock, no address parsing, no
 // settings lookup. Past the budget the packet is dropped
-// before any of that work happens, gate on or off.
+// before any of that work happens, gate on or off. now
+// carries a monotonic reading on the production path
+// (time.Now in the handler), and Sub against procEpoch
+// uses it, so wall-clock steps do not move the window.
+// udpGameLimiterEpoch is the monotonic origin for
+// zero-value limiters (tests): Sub against the zero Time
+// saturates the duration and every window looks alike.
+var udpGameLimiterEpoch = time.Now()
+
 func (r *udpGameRateLimiter) processAllow(now time.Time) bool {
-	win := now.UnixNano()
-	start := r.procWindow.Load()
-	if win-start >= int64(udpGameRateWindow) {
-		if r.procWindow.CompareAndSwap(start, win) {
-			r.procCount.Store(0)
+	epoch := r.procEpoch
+	if epoch.IsZero() {
+		epoch = udpGameLimiterEpoch
+	}
+	elapsed := now.Sub(epoch)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	win := uint32(elapsed / udpGameRateWindow)
+	for {
+		state := r.procState.Load()
+		if uint32(state>>32) != win {
+			if r.procState.CompareAndSwap(state,
+				uint64(win)<<32|1) {
+				r.procWindow.Store(int64(win))
+				r.procCount.Store(1)
+				return true
+			}
+			continue
+		}
+		count := uint32(state)
+		if r.procState.CompareAndSwap(state,
+			uint64(win)<<32|uint64(count+1)) {
+			r.procWindow.Store(int64(win))
+			r.procCount.Store(int64(count + 1))
+			return count < udpGameProcessGlobal
 		}
 	}
-	return r.procCount.Add(1) <= udpGameProcessGlobal
 }
 
 func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
@@ -284,7 +323,8 @@ func (r *udpGameRateLimiter) allow(addr net.Addr, now time.Time) bool {
 	return true
 }
 
-var udpGameLimiter = &udpGameRateLimiter{counts: make(map[string]int)}
+var udpGameLimiter = &udpGameRateLimiter{counts: make(map[string]int),
+	procEpoch: time.Now()}
 
 // handleUDPGamePacket answers one diverted datagram, or returns
 // nil to stay silent (disabled, rate-limited, or not a game packet
@@ -312,11 +352,31 @@ func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standa
 		string(pkt[0:4]) != udpGameMagic || pkt[4] != udpGameVersion {
 		return nil
 	}
+	// Type shape before any budget: the standalone path
+	// used to charge invalid types (type=99) against the
+	// global processing budget, so 1000 junk packets a
+	// second starved legitimate pings from other
+	// addresses. The shared-socket overlay already
+	// filters types; the handler now agrees.
+	switch pkt[5] {
+	case udpGamePing, udpGameJoin, udpGameHeartbeat:
+	case udpGameRooms:
+		if len(pkt) < udpGameRoomsMinRequest {
+			return nil
+		}
+	default:
+		return nil
+	}
 	now := time.Now()
 	if !udpGameLimiter.processAllow(now) {
 		return nil
 	}
-	if addr != nil && !udpGameLimiter.allow(addr, now) {
+	// Classify (CRC over at most 512 bytes, bounded by the
+	// processing budget) before the reply limiter, so a
+	// bad-CRC flood cannot spend the global reply budget
+	// either; only valid packets charge it.
+	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)
+	if !ok {
 		return nil
 	}
 	if standalone {
@@ -326,8 +386,7 @@ func (s *runtimeState) handleUDPGamePacketGate(pkt []byte, addr net.Addr, standa
 	} else if !s.udpGameEnabled() {
 		return nil
 	}
-	typ, seq, nonce, ok := classifyUDPGamePacket(pkt)
-	if !ok {
+	if addr != nil && !udpGameLimiter.allow(addr, now) {
 		return nil
 	}
 	if (typ == udpGameJoin || typ == udpGameHeartbeat) && addr != nil {

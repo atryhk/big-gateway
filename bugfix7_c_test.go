@@ -577,14 +577,18 @@ func TestBugfix7CUDPDisplayCap(t *testing.T) {
 	}
 }
 
-// Sniff releases binary bodies without filling 64 KiB.
+// Sniff releases binary bodies after the 4 KiB decision
+// window (hunt9 team09: the verdict must not depend on
+// chunking) without filling the 64 KiB sniff cap.
 func TestBugfix7CMediaSniffBinaryEarly(t *testing.T) {
-	body := &slowBinaryReader{data: []byte{0, 1, 2, 3}}
+	data := make([]byte, 4<<10)
+	data[1], data[2], data[3] = 1, 2, 3
+	body := &slowBinaryReader{data: data}
 	done := make(chan struct{})
 	go func() {
 		prefix, isPlaylist, err :=
 			mediaReadSniffPrefix(body, nil)
-		if err != nil || isPlaylist || len(prefix) != 4 {
+		if err != nil || isPlaylist || len(prefix) != 4<<10 {
 			t.Errorf("sniff = %d bytes playlist=%v err=%v",
 				len(prefix), isPlaylist, err)
 		}

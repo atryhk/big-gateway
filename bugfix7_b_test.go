@@ -224,13 +224,14 @@ func TestBugfix7BNotifyLastSourceLayer(t *testing.T) {
 		t.Fatalf("environ-forged last-send record accepted: %q", sig)
 	}
 	// Sealed record survives filter even when the panel
-	// environment also carries the name.
+	// environment also carries the name (with its own
+	// values; an exact stock copy strips, hunt9 team01).
 	layer := map[string]string{
 		"NOTIFY_LAST_SIG": "sealed-sig",
-		"NOTIFY_LAST_AT":  "1234567890",
+		"NOTIFY_LAST_AT":  "1234567891",
 	}
 	kept, _, _, _, _, _, _ := s2.filterSettingsLayer(layer, nil)
-	if kept["NOTIFY_LAST_SIG"] != "sealed-sig" || kept["NOTIFY_LAST_AT"] != "1234567890" {
+	if kept["NOTIFY_LAST_SIG"] != "sealed-sig" || kept["NOTIFY_LAST_AT"] != "1234567891" {
 		t.Fatalf("sealed last-send record stripped by filter: %v", kept)
 	}
 }

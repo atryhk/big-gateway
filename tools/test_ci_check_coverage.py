@@ -152,3 +152,59 @@ class Hunt8ExecutionSemanticsTest(unittest.TestCase):
             with open(os.path.join(directory, "main.yml"), "w") as fh:
                 fh.write(body)
             self.assertEqual(called_scripts(tmp), set())
+
+
+class Hunt9ExecutionSemanticsTest(unittest.TestCase):
+    """hunt9 第14队 P2-3/P2-4：条件体计数与 shell 状态残留。"""
+
+    def test_conditional_bodies_do_not_count(self):
+        for run in (
+                "if [ \"$GITHUB_EVENT_NAME\" = pull_request ]; then\n"
+                "python3 tools/check_x.py\nfi\n",
+                "if [ -f x ]; then python3 tools/check_x.py; fi\n",
+                "for i in; do\npython3 tools/check_x.py\ndone\n",
+                "for f in $files; do\npython3 tools/check_x.py\ndone\n",
+                "while read x; do\npython3 tools/check_x.py\n"
+                "done < /dev/null\n",
+                "case $x in\na) python3 tools/check_x.py ;;\nesac\n",
+                "false && python3 tools/check_x.py; echo ok\n",
+                "test -f /nonexistent && python3 tools/check_x.py\n"
+                "echo ok\n",
+                "if [ -f x ]; then\n  exit 0\nfi\n"
+                "python3 tools/check_x.py\n"):
+            self.assertEqual(called_in_run(run), set(), run)
+        # 恒真体/字面非空 for 列表/链式真调用仍计数。
+        for run in ("if true; then\npython3 tools/check_x.py\nfi\n",
+                    "for f in a b; do\npython3 tools/check_x.py\n"
+                    "done\n",
+                    "cd tools && python3 check_x.py\n",
+                    "python3 tools/check_a.py && "
+                    "python3 tools/check_x.py\n"):
+            self.assertIn("check_x.py", called_in_run(run), run)
+
+    def test_shell_state_mutations_poison(self):
+        for prefix in ("set +ex", "set +euo pipefail",
+                       "builtin set +e", ". tools/evil.sh",
+                       "source tools/evil.sh",
+                       "export PATH=\"$PWD/stubbin:$PATH\"",
+                       "export PYTHONPATH=$PWD/stub",
+                       "cd stubdir", "pushd stubdir",
+                       "hash -p /bin/true python3",
+                       "python3() ( return 0 )",
+                       "trap 'exit 0' 0", "trap 'exit 0' err",
+                       "trap 'exit 0' exit"):
+            run = prefix + "\npython3 tools/check_x.py\n"
+            self.assertEqual(called_in_run(run), set(), run)
+        # set -euo pipefail 是开 errexit，不毒化。
+        self.assertIn("check_x.py", called_in_run(
+            "set -euo pipefail\npython3 tools/check_x.py\n"))
+
+    def test_matrix_exclude_removes_leg(self):
+        from tools.ci_check_coverage import _step_gating
+        job = {"strategy": {"matrix": {
+            "variant": ["full", "lite"],
+            "exclude": [{"variant": "full"}]}}}
+        self.assertFalse(_step_gating(
+            {"if": "matrix.variant == 'full'"}, job))
+        self.assertTrue(_step_gating(
+            {"if": "matrix.variant == 'lite'"}, job))

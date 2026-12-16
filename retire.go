@@ -6,7 +6,9 @@ package main
 import "C"
 
 import (
+	"io"
 	"os"
+	"syscall"
 	"path/filepath"
 	"strings"
 	"time"
@@ -122,6 +124,26 @@ var retireTimer *time.Timer
 // retirement already left the right manifest, there is nothing to
 // do and the file keeps its honest older timestamp. A manifest that
 // does not exist is never invented.
+// readBoundedRegular reads at most limit bytes from a regular
+// file without ever blocking on a FIFO swapped in after a
+// stat: O_NONBLOCK open, fstat regular check, bounded read.
+func readBoundedRegular(path string, limit int64) ([]byte, bool) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		return nil, false
+	}
+	return body, true
+}
+
 func writeManifestIfChanged(manifest, body string) {
 	// A symlinked manifest is the operator's file elsewhere:
 	// never write through the link. An oversized manifest is
@@ -131,11 +153,19 @@ func writeManifestIfChanged(manifest, body string) {
 		info.IsDir() || info.Size() > 1<<20 {
 		return
 	}
-	current, err := os.ReadFile(manifest)
-	if err != nil || string(current) == body {
+	current, ok := readBoundedRegular(manifest, 1<<20)
+	if !ok || string(current) == body {
 		return
 	}
-	_ = os.WriteFile(manifest, []byte(body), 0o644)
+	// O_NOFOLLOW: a link swapped in after the Lstat is not
+	// written through.
+	f, err := os.OpenFile(manifest,
+		os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(body)
+	_ = f.Close()
 }
 
 func retireLauncher(target string) {
@@ -162,7 +192,10 @@ func retireLauncher(target string) {
 	}
 	// Already retired (a second start, or a restart that reused the file).
 	// The marker is the header line the templates carry.
-	if body, err := os.ReadFile(target); err == nil {
+	if !info.Mode().IsRegular() || info.Size() > 4<<20 {
+		return
+	}
+	if body, ok := readBoundedRegular(target, 4<<20); ok {
 		if isRetiredScript(string(body)) {
 			return
 		}
@@ -192,13 +225,27 @@ func retireLauncher(target string) {
 	 * The fallback writes a sibling and renames over the target, for
 	 * filesystems where the in-place write itself fails.
 	 */
-	done := os.WriteFile(target, []byte(script), 0o755) == nil
+	done := false
+	if f, err := os.OpenFile(target,
+		os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o755); err == nil {
+		_, werr := f.WriteString(script)
+		done = werr == nil && f.Close() == nil
+	}
 	if !done {
-		tmp := target + ".new"
-		if err := os.WriteFile(tmp, []byte(script), 0o755); err == nil {
-			if err := os.Rename(tmp, target); err == nil {
-				done = true
-			} else {
+		// Unique O_EXCL sibling: a pre-planted target+".new"
+		// symlink is never written through or renamed over.
+		if f, err := os.CreateTemp(filepath.Dir(target),
+			"."+filepath.Base(target)+".new-*"); err == nil {
+			tmp := f.Name()
+			_, werr := f.WriteString(script)
+			cerr := f.Close()
+			if werr == nil && cerr == nil {
+				_ = os.Chmod(tmp, 0o755)
+				if err := os.Rename(tmp, target); err == nil {
+					done = true
+				}
+			}
+			if !done {
 				_ = os.Remove(tmp)
 			}
 		}

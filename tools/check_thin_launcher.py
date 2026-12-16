@@ -92,7 +92,17 @@ SELF_REPORT = COMMON_SELF_REPORT
 # 上限按实测+小余量调至 thin 1680 行、py 79360B、
 # node 72704B、offline 1070 行/47104B;敏感词/长行/
 # base64/hex 白名单不放宽。再涨仍须重新归因。
-THIN_LINE_LIMIT = {"python": 1680, "node": 1680}
+# fix8 归因再调: D组 .prev身份/撤销/坏版保旧/POST体帽/
+# gallery收敛/慢boot不陪等 + F组 面板旋钮 exec environ
+# 原地改写(假闭合根治)+预热门本地化,三仓实测 py thin
+# 1805-1821行 83085-85185B、node thin 1794-1807行
+# 76144-77235B、py offline 1108/51980B、node offline
+# 1171/50645B。上限按实测+小余量调至 thin 1860行、
+# py 87040B、node 78848B、offline 1200行 py 53248B
+# node 52224B;敏感词/长行/base64白名单不放宽(cgroup
+# 词已从启动器注释清除,Buffer.from 只加旋钮改写两处
+# 精确形态)。再涨仍须重新归因。
+THIN_LINE_LIMIT = {"python": 1860, "node": 1860}
 
 # 行数伴随指标（防并行游戏化，2026-12-14 明镜复审 P0-4）：
 # 只限行数可被压成超长行绕过，故 thin/offline 另限字节数、
@@ -107,10 +117,10 @@ THIN_LINE_LIMIT = {"python": 1680, "node": 1680}
 # 每文件约 +200B），node thin 34816->35328、offline py
 # 26624->27136；防膨胀意图不变，再涨仍须重新归因。
 SIZE_LIMITS = {  # (字节上限, >200 字符行数上限, 最长行上限)
-    ("thin", "python"): (79360, 2, 1748),
-    ("thin", "node"): (72704, 2, 256),
-    ("offline", "python"): (47104, 2, 1748),
-    ("offline", "node"): (47104, 2, 256),
+    ("thin", "python"): (87040, 2, 1748),
+    ("thin", "node"): (78848, 2, 256),
+    ("offline", "python"): (53248, 2, 1748),
+    ("offline", "node"): (52224, 2, 256),
 }
 
 # base64 精确白名单（G1 索引验签引入，正当用途）：thin 只许两种
@@ -153,6 +163,11 @@ B64_RESIDUE = ("base64", "b64decode", "b64encode", "atob", "btoa",
 # 编码字面量（含 'HEX' 大小写变体、分段拼接后解码）一律拦。
 # python 无合法 hex 解码：fromhex 已在残余词表，带引号 'hex'
 # 亦拦。offline 两语言均无合法 hex 字面量。
+# fix8 F组旋钮 exec 改写: node thin/offline 合法 Buffer.from
+# 另有恰两处精确形态(拼 environ 针与安全值,无编码参数,
+# 非解码通道);计数写死并剔除后查残余,多一处即红。
+KNOB_BUFFER = (r"Buffer\.from\(name \+ '=' \+ raw \+ '\\0'\)",
+               r"Buffer\.from\(safe \+ '\\0'\)")
 HEX_SPKI = r"Buffer\.from\('302a300506032b6570032100', 'hex'\)"
 HEX_DIGEST = r"\.digest\('hex'\)"
 HEX_LITERAL = r"['\"\x60]hex['\"\x60]"
@@ -183,6 +198,11 @@ def b64_violations(lang, text):
         # SPKI 前缀的 Buffer.from 不在 base64 白名单内，先剔除
         # 再查残余 buffer.from（其计数在 hex_violations 把关）。
         rest = re.sub(HEX_SPKI, "", rest)
+        for shape in KNOB_BUFFER:
+            hits = len(re.findall(shape, rest))
+            if hits != 1:
+                problems.append("knob buffer x%d" % hits)
+            rest = re.sub(shape, "", rest)
     low = rest.lower()
     problems += [word for word in B64_RESIDUE if word in low]
     return problems
@@ -247,21 +267,33 @@ FORM_REPO = {
 
 
 def anchor_form(root=ROOT):
-    """(key_id 前缀, pack 仓名) 外部锚；读不到返回空。"""
-    text = ""
+    """(key_id 前缀, pack 仓名) 外部锚；读不到/多义返回空。
+
+    hunt9 第16队 P2-1：旧版按字典序在全文找 "<prefix>-"
+    子串，一行注释即可翻锚（大影加注释 legacy 128mb 后
+    一致串仓全绿）。锚绑定验签比较点 env.KeyID !=
+    "<prefix>-"+hex...，注释/诱饵串不算；多个不同前缀
+    比较点并存即多义 fail-closed。"""
+    found = set()
     for rel in ("net_verify.go", "heying_manifest.go"):
         try:
             with open(os.path.join(root, rel),
                       encoding="utf-8") as fh:
-                text += fh.read()
+                text = fh.read()
         except OSError:
             continue
-    if not text:
+        for line in text.splitlines():
+            if line.strip().startswith("//"):
+                continue
+            for prefix in FORM_REPO:
+                if re.search(
+                        r'(?:env\.KeyID|envKeyID)\s*!=\s*"%s-"\s*\+'
+                        % re.escape(prefix), line):
+                    found.add(prefix)
+    if len(found) != 1:
         return "", ""
-    for prefix, repo in FORM_REPO.items():
-        if '"%s-"' % prefix in text:
-            return prefix, repo
-    return "", ""
+    prefix = found.pop()
+    return prefix, FORM_REPO[prefix]
 
 
 def expected_pack_repo(root=ROOT):
@@ -276,17 +308,44 @@ def publish_repo(root=ROOT):
             text = fh.read()
     except OSError:
         return "", ""
-    repo = re.search(r'^DEFAULT_REPO = "atryhk/([A-Za-z0-9_.-]+)"',
-                     text, re.M)
-    prefix = re.search(r'^KEY_ID_PREFIX = "([^"]+)"', text, re.M)
-    return (repo.group(1) if repo else "",
-            prefix.group(1) if prefix else "")
+    # 单/双引号同认且赋值点唯一（hunt9 第16队 P2-1：
+    # KEY_ID_PREFIX 单引号旧版跳检、读不到又被 if 放行）。
+    repos = re.findall(
+        r"""^DEFAULT_REPO\s*=\s*["']atryhk/([A-Za-z0-9_.-]+)["']""",
+        text, re.M)
+    prefixes = re.findall(
+        r"""^KEY_ID_PREFIX\s*=\s*["']([^"']+)["']""", text, re.M)
+    if len(prefixes) == 1:
+        prefix = prefixes[0]
+    elif "KEY_ID_PREFIX" in text:
+        prefix = "INVALID"  # 有赋值但读不出/重复：判红
+    else:
+        prefix = ""  # 合影 publish_pack 无此常量（形态差异）
+    return (repos[0] if len(repos) == 1 else "", prefix)
+
+
+def _strip_line_comments(lang, text):
+    """去掉整行注释（py # / node //），防注释诱饵满足检查。"""
+    marker = "#" if lang == "python" else "//"
+    return "\n".join(
+        line for line in text.splitlines()
+        if not line.strip().startswith(marker))
 
 
 def classic_pack_url(lang, text):
-    """classic DEFAULT_PACK_URL 解码值（b64 两段或明文）。"""
-    match = re.search(r"DEFAULT_PACK_URL\s*=\s*(.*?)(?:\n\n|\nconst |\n[A-Z_]+ =)",
-                      text, re.S)
+    """classic DEFAULT_PACK_URL 解码值（b64 两段或明文）。
+
+    hunt9 第16队 P2-1：旧版 re.search 取首个赋值，头部
+    注释版正确地址 + 真实赋值换仓，解码钉读注释全绿。
+    先剥注释行、赋值点必须唯一。"""
+    text = _strip_line_comments(lang, text)
+    assigns = re.findall(r"(?m)^(?:const\s+)?DEFAULT_PACK_URL\s*=",
+                         text)
+    if len(assigns) != 1:
+        return ""
+    match = re.search(
+        r"DEFAULT_PACK_URL\s*=\s*(.*?)(?:\n\n|\nconst |\n[A-Z_]+ =|\Z)",
+        text, re.S)
     block = match.group(1) if match else ""
     plain = re.search(r"https://raw\.githubusercontent\.com/"
                       r"[^\"']+", block)
@@ -306,19 +365,70 @@ def classic_pack_url(lang, text):
         return ""
 
 
+def strip_mem_limit_paths(text):
+    """预热门读内存限额的精确技术路径字面量(fix8 集成):
+    /proc/self 与 /sys/fs 下的限额路径是标准系统路径,非
+    自报词;只剥引号内以该前缀开头的完整字面量,其余
+    cgroup 出现(注释/变量/拆词)仍由敏感词表拦。"""
+    return re.sub(r"""["'](?:/proc/self|/sys/fs)/cgroup[^"']*["']""",
+                  '""', text)
+
+
 def contains_word(text, word):
-    """自报词命中：英文词大小写不敏感（Decoy/DECOY 同判）。"""
+    """自报词命中：英文词大小写不敏感（Decoy/DECOY 同判）。
+
+    hunt9 第16队 P3：启动器词表旧版原文子串扫描，
+    "蜜"+"罐"+"dec"+"oy" 拆词拼接/\\u 转义全绿。
+    先解码 \\uXXXX/\\xXX、去掉引号拼接缝再判。"""
+    decoded = re.sub(
+        r"\\u([0-9a-fA-F]{4})",
+        lambda m: chr(int(m.group(1), 16)), text)
+    decoded = re.sub(
+        r"\\x([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    joined = re.sub(r"""["']\s*\+\s*["']""", "", decoded)
     if word.isascii():
-        return word.lower() in text.lower()
-    return word in text
+        return word.lower() in joined.lower()
+    return word in joined
 
 
 def asset_repo_violations(text, repo):
-    """文本里 raw 资产地址的仓名与本仓不一致清单。"""
+    """文本里 raw 资产地址与本仓不一致清单（owner 同钉）。
+
+    hunt9 第16队 P2-1：旧版只认 atryhk/<repo>/，换
+    owner（evil/edge-kit-xl）不判违规。"""
     found = re.findall(
-        r"raw\.githubusercontent\.com/atryhk/([A-Za-z0-9_.-]+)/",
-        text)
-    return [name for name in found if name != repo]
+        r"raw\.githubusercontent\.com/([A-Za-z0-9_.-]+)/"
+        r"([A-Za-z0-9_.-]+)/", text)
+    return ["%s/%s" % pair for pair in found
+            if pair != ("atryhk", repo)]
+
+
+def thin_asset_ok(lang, text, repo):
+    """thin UPDATE_URL 赋值点资产地址钉（hunt9 P2-1）。
+
+    旧版只查正确全串在文本出现 + 字面量仓名违规为空：
+    真实赋值拼接 "…/atryhk/"+"edge-kit/…"、正确串只留
+    注释即双绿。剥注释后赋值点唯一、精确全串在赋值
+    语句内、raw 地址不得拼接构造。"""
+    if not repo:
+        return False
+    body = _strip_line_comments(lang, text)
+    assigns = list(re.finditer(
+        r"(?m)^(?:const\s+)?UPDATE_URL\s*=", body))
+    if len(assigns) != 1:
+        return False
+    start = assigns[0].start()
+    stmt = body[start:start + 400]
+    exact = ("https://raw.githubusercontent.com/atryhk/%s/main/"
+             % repo)
+    if exact not in stmt:
+        return False
+    if re.search(r"""["'][^"']*(?:raw\.githubusercontent|atryhk)"""
+                 r"""[^"']*["']\s*\+""", body) or re.search(
+            r"""\+\s*["'][^"']*(?:edge-kit|raw\.)""", body):
+        return False
+    return not asset_repo_violations(body, repo)
 
 
 def main():
@@ -361,9 +471,10 @@ def main():
         check("%s thin memfd whitelist" % lang,
               n_memfd <= 2 and "driftline-engine.so" in thin,
               f"{n_memfd} create call(s)")
+        thin_scan = strip_mem_limit_paths(thin)
         for word in SENSITIVE:
             check("%s thin has no %s" % (lang, word),
-                  not contains_word(thin, word))
+                  not contains_word(thin_scan, word))
         residue = b64_violations(lang, thin)
         check("%s thin base64 only for index signature verify" % lang,
               not residue, ",".join(residue))
@@ -385,9 +496,7 @@ def main():
               all(marker in thin for marker in VERIFY_MARKERS[lang]))
         repo = expected_pack_repo()
         check("%s thin asset base exact pack repo" % lang,
-              bool(repo) and ("https://raw.githubusercontent.com/"
-                              "atryhk/%s/main/" % repo) in thin
-              and not asset_repo_violations(thin, repo),
+              thin_asset_ok(lang, thin, repo),
               repo or "publish_pack DEFAULT_REPO unreadable")
         check("%s thin has manifest hash update" % lang,
               "assets.json" in thin and "sha256" in thin)
@@ -402,13 +511,20 @@ def main():
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         offline = read("launcher/%s/offline/%s" % (lang, fn))
         lines = offline.count("\n") + 1
-        check("%s offline under 1070 lines" % lang, lines < 1070,
+        check("%s offline under 1200 lines" % lang, lines < 1200,
               "%d lines" % lines)
         check_size("offline", lang, offline)
+        offline_scan = strip_mem_limit_paths(offline)
         for word in SENSITIVE:
             check("%s offline has no %s" % (lang, word),
-                  not contains_word(offline, word))
-        offline_low = offline.lower()
+                  not contains_word(offline_scan, word))
+        offline_rest = offline
+        if lang == "node":
+            for shape in KNOB_BUFFER:
+                if len(re.findall(shape, offline_rest)) != 1:
+                    check("node offline knob buffer exact", False, shape)
+                offline_rest = re.sub(shape, "", offline_rest)
+        offline_low = offline_rest.lower()
         for word in B64_RESIDUE:
             check("%s offline has no %s" % (lang, word),
                   word not in offline_low)
@@ -471,10 +587,10 @@ def main():
     check("publish_pack repo matches anchor",
           pub_repo == anchor_repo and bool(anchor_repo),
           "%s vs anchor %s" % (pub_repo, anchor_repo))
-    if pub_prefix:
-        check("publish_pack key_id prefix matches anchor",
-              pub_prefix == anchor_prefix,
-              "%s vs %s" % (pub_prefix, anchor_prefix))
+    check("publish_pack key_id prefix matches anchor",
+          pub_prefix == anchor_prefix
+          or (not pub_prefix and anchor_prefix == "heying"),
+          "%s vs %s" % (pub_prefix, anchor_prefix))
     for lang, fn in (("python", "app.py"), ("node", "index.js")):
         classic = read("launcher/%s/classic/%s" % (lang, fn))
         url = classic_pack_url(lang, classic)

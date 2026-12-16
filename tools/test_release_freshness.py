@@ -103,3 +103,29 @@ class Hunt8FreshnessTest(unittest.TestCase):
         self.assertTrue(_matches(["tools/*.py"], "tools/x.py"))
         self.assertTrue(_matches(["**.go"], "a/b.go"))
         self.assertTrue(_matches(["**.go"], "b.go"))
+
+
+class Hunt9FreshnessTest(unittest.TestCase):
+    def test_character_class_and_braces_match(self):
+        # hunt9 第14队 P2-8：字符类在 GitHub 真触发，新鲜度
+        # 旧版转义成字面判不触发，旧 run 降级发布。
+        from tools.release_freshness import _matches
+        self.assertTrue(_matches(["config[0-9].json"],
+                                 "config1.json"))
+        self.assertFalse(_matches(["config[0-9].json"],
+                                  "configx.json"))
+        self.assertTrue(_matches(["config[!0-9].json"],
+                                 "configx.json"))
+        self.assertTrue(_matches(["*.{go,mod}"], "go.mod"))
+        self.assertFalse(decide(
+            "a", "b", "ahead", ["config1.json"],
+            ["config[0-9].json"])[0])
+
+    def test_rename_double_names_not_truncation(self):
+        files = []
+        for i in range(150):
+            files += ["new%d.md" % i, "old%d.md" % i]
+        self.assertTrue(decide("a", "b", "ahead", files,
+                               ["**.go"], raw_count=150)[0])
+        self.assertFalse(decide("a", "b", "ahead", files,
+                                ["**.go"], raw_count=300)[0])
